@@ -48,6 +48,12 @@ A git-native skill for unattended work preparation and human–agent convergence
 
 See [plugins/tsugu/skills/tsugu/README.md](plugins/tsugu/skills/tsugu/README.md) for full documentation.
 
+### wingman
+
+Talk with a Claude Code session by voice, from a different device. Claude Code and the device with the microphone and the speaker often run on different machines, so wingman serves a token-gated HTTPS page on the LAN. A local ASR backend changes your speech into text for the session. The session answers with the full text on the page and a short spoken version from a local TTS backend. Nothing starts until you run `/wingman:start`. Three slash commands: `/wingman:init`, `/wingman:start`, `/wingman:stop`.
+
+See [plugins/wingman/skills/wingman/README.md](plugins/wingman/skills/wingman/README.md) for full documentation.
+
 ## Install
 
 ```bash
