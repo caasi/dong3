@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "caasi's plugin collection for Claude Code",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [
@@ -49,6 +49,12 @@
       "name": "dataflow",
       "source": "./plugins/dataflow",
       "description": "Explore an unfamiliar codebase together with the user, one step at a time, through its data flow and its types",
+      "version": "0.1.0"
+    },
+    {
+      "name": "wingman",
+      "source": "./plugins/wingman",
+      "description": "Talk with a Claude Code session from another device: a token-gated HTTPS page on the LAN, a local ASR backend for your speech, and a short spoken reply through a local TTS backend. Starts nothing until /wingman:start",
       "version": "0.1.0"
     }
   ]

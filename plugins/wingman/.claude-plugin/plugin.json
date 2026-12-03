@@ -1,0 +1,16 @@
+{
+  "name": "wingman",
+  "description": "Talk with a Claude Code session from another device: a token-gated HTTPS page on the LAN records speech, a local ASR backend turns it into text, and the session answers with full text on the page and a short spoken version through a local TTS backend",
+  "author": {
+    "name": "caasi"
+  },
+  "homepage": "https://github.com/caasi/dong3",
+  "repository": "https://github.com/caasi/dong3",
+  "license": "MIT",
+  "keywords": ["voice", "channel", "asr", "tts", "lan"],
+  "defaultEnabled": false,
+  "skills": "./skills/",
+  "channels": [
+    { "server": "wingman", "displayName": "wingman" }
+  ]
+}

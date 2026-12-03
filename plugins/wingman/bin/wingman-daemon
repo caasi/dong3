@@ -1,0 +1,37 @@
+#!/usr/bin/env node
+// Show or end the wingman daemon of a data directory.
+//
+// Usage: wingman-daemon status|stop <data dir>
+//   wingman-daemon stop ~/.claude/plugins/data/wingman-caasi-dong3
+//
+// stop asks the daemon to exit, as a session with a newer daemon does: it stops its backends,
+// releases the port, and exits. A session that still runs starts a new daemon at once.
+import net from 'node:net'
+import path from 'node:path'
+import readline from 'node:readline'
+
+const [cmd, data] = process.argv.slice(2)
+if (!['status', 'stop'].includes(cmd) || !data) {
+  console.error('usage: wingman-daemon status|stop <data dir>')
+  process.exit(2)
+}
+const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+
+const c = net.connect(path.join(data, 'daemon.sock'))
+let h = null
+c.on('error', () => { if (h) return; console.log('wingman daemon: not running.'); process.exit(cmd === 'status' ? 3 : 0) })
+readline.createInterface({ input: c }).on('error', () => {}).once('line', async l => {
+  h = JSON.parse(l)
+  if (cmd === 'status') {
+    console.log(`wingman daemon: running, pid ${h.pid}, version ${h.version}, ${h.sessions} session(s). Log: ${path.join(data, 'daemon.log')}`)
+    c.destroy()
+    return
+  }
+  c.end(JSON.stringify({ exit: true }) + '\n')
+  // The daemon stops its backends before it exits: wait for the process, not for the socket.
+  for (const end = Date.now() + 15000; Date.now() < end; await new Promise(r => setTimeout(r, 100))) {
+    if (!alive(h.pid)) { console.log(`wingman daemon: stopped (pid ${h.pid}).`); process.exit(0) }
+  }
+  console.log(`wingman daemon: pid ${h.pid} still runs after 15 s. See ${path.join(data, 'daemon.log')}.`)
+  process.exit(1)
+})

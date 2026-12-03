@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Make a local CA and a server certificate for the wingman page, with openssl.
+#
+# Usage: wingman-tls <dir> <address or name>...
+#   wingman-tls "$CLAUDE_PLUGIN_DATA/tls" 192.168.1.10
+#
+# The output of `hostname` is always added to the names. The script writes into <dir>:
+#   ca.pem, ca-key.pem          the local CA. Kept when it exists: the voice device trusts it.
+#   server.pem, server-key.pem  the server certificate. Made again when the names change, or when
+#                               it expires within 30 days.
+#   server.names                the names of the current server certificate.
+#
+# Only ca.pem goes to the voice device. The two key files stay on this machine.
+set -euo pipefail
+
+if [ "$#" -lt 2 ]; then
+  echo "usage: $0 <dir> <address or name>..." >&2
+  exit 2
+fi
+dir=$1
+shift
+
+umask 077
+mkdir -p "$dir"
+cd "$dir"
+
+# One name per line, sorted, so that the same names in a different order do not make a new certificate.
+names=$(printf '%s\n' "$@" "$(hostname)" | sort -u)
+
+new_ca=no
+if [ ! -s ca.pem ] || [ ! -s ca-key.pem ]; then
+  openssl genrsa -out ca-key.pem 2048 2>/dev/null
+  cat > ca.cnf <<'EOF'
+[req]
+distinguished_name = dn
+[dn]
+[v3_ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+EOF
+  openssl req -x509 -new -key ca-key.pem -sha256 -days 3650 -subj "/CN=wingman local CA $(hostname)" \
+    -config ca.cnf -extensions v3_ca -out ca.pem
+  rm -f ca.cnf
+  chmod 644 ca.pem
+  new_ca=yes
+fi
+# The CA key signs certificates that the voice device trusts for any name: owner only, also when it existed.
+chmod 600 ca-key.pem
+# The user compares this with the fingerprint that the voice device shows before trusting the CA.
+echo "tls: CA fingerprint (SHA-256): $(openssl x509 -noout -fingerprint -sha256 -in ca.pem | cut -d= -f2)"
+
+if [ "$new_ca" = no ] && [ -s server.pem ] && [ -s server-key.pem ] && [ "$(cat server.names 2>/dev/null)" = "$names" ] \
+  && openssl x509 -checkend 2592000 -noout -in server.pem >/dev/null; then
+  chmod 600 server-key.pem  # owner only, also when it existed
+  echo "tls: kept the certificates in $PWD"
+  exit 0
+fi
+
+san=""
+while IFS= read -r n; do
+  # An address has only digits and dots (IPv4) or has a colon (IPv6); anything else is a DNS name.
+  case $n in
+    *:*) kind=IP ;;
+    *[!0-9.]*) kind=DNS ;;
+    *) kind=IP ;;
+  esac
+  san="$san${san:+,}$kind:$n"
+done <<< "$names"
+
+# Apple devices refuse a server certificate that is valid for more than 825 days, or that has no
+# extendedKeyUsage serverAuth.
+cat > server.ext <<EOF
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = $san
+EOF
+openssl genrsa -out server-key.pem 2048 2>/dev/null
+chmod 600 server-key.pem  # genrsa keeps the mode of a file that exists
+openssl req -new -key server-key.pem -subj "/CN=wingman $(hostname)" -out server.csr
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -set_serial "0x$(openssl rand -hex 16)" \
+  -days 825 -sha256 -extfile server.ext -out server.pem 2>/dev/null
+rm -f server.csr server.ext
+chmod 644 server.pem
+printf '%s\n' "$names" > server.names
+echo "tls: new server certificate in $PWD for $san"

@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+// wingman daemon: holds the LAN HTTPS port for every wingman session of one data directory,
+// forwards /<id>/... to the Unix socket of the session that registered <id>, and owns the
+// ASR and TTS backends. Sessions connect to <data>/daemon.sock (JSON lines); the first session
+// that finds no daemon starts one. The daemon exits GRACE_MS after the last connection closes.
+//
+// The numbered rules are the ones checked with TLA+ (Daemon.tla, RULES.md of the design spike).
+// Each one is required: without it a checked property fails.
+//
+// A session runs this file from a copy, <data>/daemon/daemon-v<N>.mjs (rule 8), so it can use
+// Node built-ins only: no node_modules, no file next to the plugin.
+//
+// Usage: node daemon-v<N>.mjs <data dir> <plugin root>
+import https from 'node:https'
+import http from 'node:http'
+import net from 'node:net'
+import fs from 'node:fs'
+import path from 'node:path'
+import readline from 'node:readline'
+import { spawn, execFileSync } from 'node:child_process'
+import { pipeline } from 'node:stream'
+
+// Increase this number in every change to this file. A session that brings a higher number makes
+// the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
+const DAEMON_VERSION = 6
+
+// The exit codes that a session reads when the daemon that it started cannot bind the port.
+const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
+
+const [DATA, ROOT] = process.argv.slice(2)
+const SOCK = path.join(DATA, 'daemon.sock'), SESSIONS = path.join(DATA, 'sessions')
+const GRACE_MS = Number(process.env.WINGMAN_GRACE_MS) || 10000  // rule 5: much longer than the 100 ms connect retry of a session
+const STOP_MS = 5000  // a backend that ignores SIGTERM this long gets SIGKILL, so the port does not stay held
+// A backend that ends by itself starts again after these waits; after RESTARTS in RESTART_WINDOW_MS the daemon gives up.
+const BACKOFF_MS = (process.env.WINGMAN_BACKOFF_MS || '2000,10000,30000').split(',').map(Number)
+const RESTARTS = 5, RESTART_WINDOW_MS = 5 * 60000
+
+const log = (...a) => console.log(new Date().toISOString(), `[${process.pid}]`, ...a)
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const line = o => JSON.stringify(o) + '\n'
+
+let cfg, cert, key
+try {
+  cfg = JSON.parse(fs.readFileSync(path.join(DATA, 'config.json'), 'utf8'))
+  cert = fs.readFileSync(cfg.tls.cert)
+  key = fs.readFileSync(cfg.tls.key)
+} catch (e) {
+  log(`cannot read the configuration: ${e.message}`)
+  process.exit(1)
+}
+
+const listen = (server, ...where) => new Promise(resolve => {
+  server.once('error', resolve)
+  server.listen(...where, () => { server.off('error', resolve); resolve(null) })
+})
+
+// --- the HTTPS port
+
+const routes = new Map()  // id -> the Unix socket of the session that registered it
+
+// The sessions of a daemon that ended register again within a moment (rule 4). In that moment a
+// 404 would make the page give up (EventSource stops at an HTTP error), so a young daemon waits.
+let born = Infinity
+async function route(id) {
+  for (const end = born + 3000; !routes.has(id) && Date.now() < end;) await sleep(100)
+  return routes.get(id)
+}
+
+// The id pattern is also the guard that keeps a request path out of the file system.
+async function proxy(req, res) {
+  const url = new URL(req.url, 'https://x')
+  // The same file twice: /ca.crt is for phones, which expect the .crt name and the x509-ca-cert type for a CA.
+  const caType = { '/ca.pem': 'application/x-pem-file', '/ca.crt': 'application/x-x509-ca-cert' }[url.pathname]
+  if (caType) {
+    const ca = cfg.tls.ca
+    if (ca && fs.existsSync(ca)) res.writeHead(200, { 'Content-Type': caType }).end(fs.readFileSync(ca))
+    else res.writeHead(404).end()
+    return
+  }
+  const m = /^\/([0-9a-f]{12})(\/.*)?$/.exec(url.pathname)
+  if (!m) { res.writeHead(404).end(); return }
+  if (!m[2]) { res.writeHead(301, { Location: `/${m[1]}/${url.search}` }).end(); return }  // relative URLs need the slash
+  const sock = await route(m[1])
+  if (!sock) { res.writeHead(404).end(); return }
+  const up = http.request({ socketPath: sock, path: m[2] + url.search, method: req.method, headers: req.headers }, r => {
+    res.writeHead(r.statusCode, r.headers)
+    pipeline(r, res, () => {})  // when the session ends, its SSE and audio streams end at the page too
+  })
+  up.on('error', () => {
+    if (!res.headersSent) res.writeHead(404).end()
+    else res.destroy()
+  })
+  res.on('close', () => { if (!res.writableFinished) up.destroy() })  // the page left: end the SSE or audio stream
+  req.pipe(up)
+}
+
+// One bad request must not end the process: every session on the port depends on the daemon.
+// A request target that is not a URL is 400; any other throw or rejection is 500.
+const guard = fn => async (req, res) => {
+  try {
+    await fn(req, res)
+  } catch (e) {
+    if (res.headersSent) res.destroy()
+    else res.writeHead(e.code === 'ERR_INVALID_URL' ? 400 : 500).end()
+  }
+}
+
+// Rule 1: the port first. A daemon that cannot bind it exits at once, and touches no socket file.
+const web = https.createServer({ cert, key }, guard(proxy))
+const bindErr = await listen(web, cfg.port, cfg.host)
+if (bindErr) {
+  log(`cannot bind ${cfg.host}:${cfg.port}: ${bindErr.code || bindErr.message}`)
+  process.exit({ EADDRINUSE: EXIT_IN_USE, EADDRNOTAVAIL: EXIT_NOT_AVAIL }[bindErr.code] ?? 1)
+}
+
+// A session can ask for one more address, for example its Tailscale address (/wingman:start tailnet). While
+// the address is open, it serves the page of every session: the token of each session still guards its page.
+// It closes when the last session that asked for it leaves. One more address for each session: a new one replaces it.
+const extra = new Map()  // address -> { s: its HTTPS server, err: a promise of the listen error or null, users: session ids, waiting: count }
+const alsoOf = new Map()  // session id -> the address it asked for
+async function serveAlso(id, addr) {
+  if (alsoOf.get(id) === addr) return null  // asked again: the pages that use it stay connected
+  if (addr === cfg.host) { release(id); return null }
+  // The old address stays until the new one listens: a failed switch keeps the URL that the user has.
+  if (!net.isIP(addr)) return `wingman cannot also serve "${addr}": it is not an IP address.`
+  let e = extra.get(addr)
+  if (!e) {  // in the map before the listen ends, so that a second session waits for the same listen
+    const s = https.createServer({ cert, key }, guard(proxy))
+    extra.set(addr, e = { s, err: listen(s, cfg.port, addr), users: new Set(), waiting: 0 })
+  }
+  e.waiting++
+  const err = await e.err
+  e.waiting--
+  if (err) {
+    if (extra.get(addr) === e) extra.delete(addr)
+    return `wingman cannot also serve ${addr}:${cfg.port}: ${err.code || err.message}. The page stays on ${alsoOf.get(id) ?? cfg.host}.`
+  }
+  if (!routes.has(id)) {  // the session left while the listen ran: a session that still waits keeps the address
+    if (!e.users.size && !e.waiting) close(addr, e)
+    return null
+  }
+  release(id)
+  if (!e.users.size) log(`also serving ${addr}:${cfg.port}`)
+  e.users.add(id)
+  alsoOf.set(id, addr)
+  return null
+}
+function release(id) {
+  const addr = alsoOf.get(id), e = extra.get(addr)
+  alsoOf.delete(id)
+  if (e?.users.delete(id) && !e.users.size) close(addr, e)
+}
+function close(addr, e) {
+  extra.delete(addr)
+  e.s.closeAllConnections()
+  e.s.close()
+  log(`stopped serving ${addr}:${cfg.port}`)
+}
+const served = (id, addr) => addr === cfg.host || alsoOf.get(id) === addr ? addr : null
+
+// --- backends (rules 10 to 12): only the daemon that holds the port starts or stops them.
+// A backend is found by its exact command line, so no pid file is needed.
+
+const expand = a => a.replaceAll('${CLAUDE_PLUGIN_ROOT}', ROOT).replaceAll('${CLAUDE_PLUGIN_DATA}', DATA)
+const commandLine = name => cfg[name]?.command?.length ? cfg[name].command.map(expand).join(' ') : null
+
+function procs() {
+  return execFileSync('ps', ['-ww', '-eo', 'pid=,pgid=,args=']).toString().split('\n')
+    .map(l => /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(l)).filter(Boolean)
+    .map(m => ({ pid: Number(m[1]), pgid: Number(m[2]), args: m[3].trim() }))
+}
+
+async function answers(url) {
+  try { await fetch(url, { signal: AbortSignal.timeout(2000) }); return true } catch { return false }  // any HTTP status counts
+}
+
+// The backends that this daemon started or adopted: name -> { pgid, restarts (times) }. A program
+// with a different command line that answers on the URL is not watched: it is not ours to start.
+const watched = {}
+const watch = (name, pgid) => { watched[name] = { pgid, restarts: watched[name]?.restarts ?? [] } }
+
+// Everything after the await is synchronous, and spawn() returns only after the exec of the
+// child (measured: ps shows the new command line at once). So two sessions that register together
+// start a backend once, and the scan of the exit sees every backend that an ensure started.
+async function ensure(name) {
+  const args = cfg[name]?.command?.length ? cfg[name].command.map(expand) : null
+  if (!args) return null
+  const up = await answers(cfg[name].url)
+  if (exiting) return null  // rule 10: the exit can have stopped the backends already
+  const found = procs().find(p => p.args === args.join(' '))
+  if (found) {  // rule 11: adopt it
+    watch(name, found.pgid)
+    return up ? null : `${name}: still loading (pid ${found.pid}).`
+  }
+  if (up) return null
+  const logPath = path.join(DATA, `${name}.log`), out = fs.openSync(logPath, 'a')
+  const child = spawn(args[0], args.slice(1), { detached: true, stdio: ['ignore', out, out], cwd: DATA })
+  fs.closeSync(out)
+  child.on('error', () => {})  // a missing command: child.pid is undefined, reported below
+  if (!child.pid) return `${name}: could not start ${args[0]}. Run /wingman:init.`
+  child.unref()
+  watch(name, child.pid)  // detached: its own process group
+  log(`${name}: started (pid ${child.pid})`)
+  return `${name}: started (pid ${child.pid}). A model can take a minute to load. Log: ${logPath}`
+}
+
+const ensureAll = () => Promise.all(['asr', 'tts'].map(ensure)).then(n => n.filter(Boolean), e => [`backends: ${e.message}`])
+
+const alive = pgid => { try { process.kill(-pgid, 0); return true } catch { return false } }
+
+// Rule 12: every process group whose command line matches, also one that a person started by hand.
+// The whole group: a launcher such as uv runs the backend as its child.
+async function stopBackends() {
+  const want = ['asr', 'tts'].map(commandLine).filter(Boolean)
+  const all = procs(), own = all.find(p => p.pid === process.pid)?.pgid
+  const groups = new Set(all.filter(p => want.includes(p.args)).map(p => p.pgid))
+  await Promise.all([...groups].filter(g => g > 1 && g !== own).map(async g => {
+    try { process.kill(-g, 'SIGTERM') } catch { return }
+    for (const end = Date.now() + STOP_MS; Date.now() < end; await sleep(100)) if (!alive(g)) { log(`backend group ${g}: stopped`); return }
+    try { process.kill(-g, 'SIGKILL') } catch {}
+    log(`backend group ${g}: killed after ${STOP_MS} ms`)
+  }))
+}
+
+// A watched backend that ended by itself starts again after a wait. Never in the exit: the exit stops them (rule 12).
+function restart(name, w) {
+  w.restarts = w.restarts.filter(t => Date.now() - t < RESTART_WINDOW_MS)
+  if (w.restarts.length >= RESTARTS) {
+    delete watched[name]
+    const note = `${name}: the backend ended ${RESTARTS + 1} times in 5 minutes, so wingman does not start it again. Its log: ${path.join(DATA, `${name}.log`)}`
+    log(note)
+    for (const c of conns) if (c.registered) c.write(line({ note }))
+    return
+  }
+  const wait = BACKOFF_MS[Math.min(w.restarts.length, BACKOFF_MS.length - 1)]
+  log(`${name}: backend group ${w.pgid} ended; start it again in ${wait} ms`)
+  w.pending = true
+  setTimeout(async () => {
+    w.restarts.push(Date.now())
+    await ensure(name).then(n => n && log(n), e => log(`${name}: ${e.message}`))
+    if (watched[name] === w) delete watched[name]  // nothing started or adopted: another program answers, or the exit began
+  }, wait)
+}
+setInterval(() => {
+  if (exiting) return
+  for (const [name, w] of Object.entries(watched)) if (!w.pending && !alive(w.pgid)) restart(name, w)
+}, 1000)
+
+// --- the control socket
+
+const conns = new Set()
+let grace, exiting = null
+
+// Rule 3: the grace runs whenever no connection is open, from the first listen on.
+// A daemon whose spawner ended before it connected must not run forever.
+function idle() {
+  clearTimeout(grace)
+  if (!conns.size && !exiting) grace = setTimeout(() => { log('no session: exit'); exit() }, GRACE_MS)
+}
+
+// Rules 6 and 7: the control server first (close() unlinks daemon.sock by name), then the backends,
+// then the port. After the port is released, a next daemon can own the name daemon.sock, so
+// nothing after that step may close or unlink it.
+function exit() {
+  return exiting ??= (async () => {
+    clearTimeout(grace)
+    ctl.close()
+    for (const c of conns) c.destroy()
+    await stopBackends().catch(e => log(`stop backends: ${e.message}`))
+    const all = [web, ...[...extra.values()].map(e => e.s)]
+    for (const s of all) s.closeAllConnections()
+    await Promise.all(all.map(s => new Promise(r => s.close(r))))
+    log('exit')
+    process.exit(0)
+  })()
+}
+
+// The files of a session that ended: its socket, the url file that holds its token, and the files of its drop zone.
+const forget = id => {
+  for (const ext of ['sock', 'url']) fs.rmSync(path.join(SESSIONS, `${id}.${ext}`), { force: true })
+  fs.rmSync(path.join(DATA, 'drops', id), { recursive: true, force: true })
+}
+
+function connection(c) {
+  if (exiting) { c.destroy(); return }
+  conns.add(c)
+  clearTimeout(grace)
+  const ids = []
+  c.on('error', () => {})
+  c.write(line({ version: DAEMON_VERSION, pid: process.pid, sessions: routes.size }))
+  readline.createInterface({ input: c }).on('error', () => {}).on('line', async text => {
+    let m
+    try { m = JSON.parse(text) } catch { c.destroy(); return }
+    if (m.exit) { log('exit requested'); exit(); return }  // rule 9: a session with a newer version asks
+    if (m.serve && ids.length) {  // a running session asks for one more address: /wingman:start tailnet after /wingman:start
+      const id = ids[ids.length - 1], err = await serveAlso(id, m.serve)
+      if (!c.destroyed) c.write(line({ served: served(id, m.serve), notes: err ? [err] : [] }))
+      return
+    }
+    if (!m.register) return
+    const { id, sock } = m.register
+    if (!/^[0-9a-f]{12}$/.test(id) || sock !== path.join(SESSIONS, `${id}.sock`)) {
+      c.write(line({ ok: false, error: `bad register message: ${text}` }))
+      return
+    }
+    routes.set(id, sock)
+    ids.push(id)
+    c.registered = true
+    log(`session ${id}: registered (version ${m.register.version})`)
+    const { also } = m.register, alsoErr = also ? await serveAlso(id, also) : null
+    const notes = [...(alsoErr ? [alsoErr] : []), ...await ensureAll()]
+    // cert: the certificate that this daemon serves; the file can be newer (init ran while the daemon runs)
+    if (!c.destroyed) c.write(line({ ok: true, version: DAEMON_VERSION, cfg, cert: cert.toString(), notes, also: also ? served(id, also) : null }))
+  })
+  c.on('close', () => {
+    conns.delete(c)
+    for (const id of ids) {
+      routes.delete(id)
+      if (!exiting) release(id)
+      // The session closed the connection itself: it stopped or ended. A connection that the daemon
+      // closed in its exit belongs to a session that registers again with the next daemon.
+      if (!exiting) { forget(id); log(`session ${id}: left`) }
+    }
+    idle()
+  })
+}
+
+// Rule 2: only now, while it holds the port. A daemon that was killed leaves its socket file.
+fs.rmSync(SOCK, { force: true })
+const ctl = net.createServer(connection)
+const umask = process.umask(0o077)  // the socket is owner only from its first moment: it can end the daemon
+const ctlErr = await listen(ctl, SOCK)
+process.umask(umask)
+if (ctlErr) {
+  log(`cannot listen on ${SOCK}: ${ctlErr.message}`)
+  process.exit(1)
+}
+born = Date.now()
+log(`version ${DAEMON_VERSION}: serving ${cfg.host}:${cfg.port}`)
+idle()
+
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { log(sig); exit() })
+// An uninstall deletes the data directory: then nothing can reach this daemon any more.
+setInterval(() => { if (!fs.existsSync(DATA)) exit() }, 5000)

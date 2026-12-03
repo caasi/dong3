@@ -1,0 +1,138 @@
+---
+description: Set up wingman on this machine - probe the hardware, then make the TLS certificate, install the ASR and TTS backends, and write the configuration
+---
+
+# /wingman:init
+
+You do the setup yourself. The user gives one yes to one plan. Ask the user only when the plan needs a decision that you cannot make from the facts.
+
+Read `${CLAUDE_PLUGIN_ROOT}/skills/wingman/README.md` and `${CLAUDE_PLUGIN_ROOT}/skills/wingman/references/backends.md` first.
+
+The data directory of wingman is `${CLAUDE_PLUGIN_DATA}`. Below, `<data>` means this directory. Put every file that you make under `<data>`. If the data directory above is not an absolute path, list `~/.claude/plugins/data/wingman-*`. Each name is `wingman-<marketplace>`; use the directory of the marketplace that this install comes from (`claude plugin list` shows it). Ask the user only if more than one directory can be the one.
+
+Do not call the wingman `start` tool during init. The `start` tool starts the page and the backends when `config.json` exists.
+
+Do not choose or change the model of the session.
+
+## 1. Probe the machine
+
+Do these steps without a question to the user.
+
+1. Find the operating system and the CPU: `uname -sm`. On macOS, also run `sysctl -n machdep.cpu.brand_string` and `sysctl -n hw.memsize`. On Linux, also run `nproc` and `free --giga`.
+2. Find the GPU: `nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader`. If the command is not found, there is no NVIDIA GPU. On macOS, `uname -m` gives `arm64` on Apple Silicon.
+3. Find the free disk space: `df -h` on the file system of `<data>`.
+4. Find the tools: `command -v uv python3 openssl git node npm`. Record the version of each tool that is found.
+5. Make sure that `${CLAUDE_PLUGIN_ROOT}/node_modules` exists. If it does not exist, add `npm ci` in `${CLAUDE_PLUGIN_ROOT}` to the plan. A marketplace that was added from a local path does not install the Node.js dependencies.
+6. Find the LAN addresses: `ip -brief address` on Linux, `ifconfig` on macOS. Use the private IPv4 addresses (`10.*`, `172.16.*` to `172.31.*`, `192.168.*`). Leave out the addresses of a container bridge (for example `docker0`). If the machine has a Tailscale address (`100.64.*` to `100.127.*`), add it too.
+7. Read `<data>/config.json` if it exists. Use its values as the default for each step below.
+8. Look for backends that already answer. Send a request to each ASR and TTS URL in `config.json`, and to `http://127.0.0.1:52148/` (ASR) and `http://127.0.0.1:52145` (TTS):
+
+   ```bash
+   curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 2 <url>
+   ```
+
+   Any status other than `000` means that a program answers. Find the program with `lsof -i tcp:<port> -sTCP:LISTEN` and `ps -ww -o args= -p <pid>`. If it is an ASR or TTS backend, offer in the plan to use it with no install.
+9. Make sure that the port of the page is free, or that wingman uses it: `lsof -i tcp:<port> -sTCP:LISTEN`. The default port is `52146`. If a different program uses it, choose a free port.
+
+## 2. Choose the backends
+
+Ask the user one question with two parts:
+
+- The language that they will speak to wingman and want to hear. If `config.json` already has `language`, give that value as the default answer. If the user does not answer this part, use the value in `config.json`. If there is none, use the language of the conversation.
+- How the session refers to itself in replies: `I` (the plain first person, the default), `model` (the name of the model, for example Opus), or a name that the user gives. If `config.json` already has `self`, give that value as the default answer. If the user does not answer this part, use the value in `config.json`. If there is none, use the default.
+
+The user's answer decides. Say in the plan which values you chose. This is the only question before the plan.
+
+**ASR** (`backends/asr.py`, a Whisper-family model with Hugging Face Transformers):
+
+| Machine | Model | Arguments |
+|---|---|---|
+| NVIDIA GPU, language Taiwan Mandarin | `MediaTek-Research/Breeze-ASR-25` | `--device cuda --language zh` |
+| NVIDIA GPU, a different language | `openai/whisper-large-v3-turbo` | `--device cuda --language <code>` |
+| Apple Silicon | The model of the GPU row for the language | `--device mps --language <code>`. Not measured: if it fails, use `--device cpu`. |
+| CPU only | `openai/whisper-small` | `--device cpu --language <code>`. Tell the user that it is slow: Breeze-ASR-25 on a CPU took about 40 seconds for one utterance. |
+
+**TTS** (`backends/tts.py`, CosyVoice 3, model `FunAudioLLM/Fun-CosyVoice3-0.5B-2512`):
+
+- With an NVIDIA GPU, use `--fp16`.
+- On the development machine, CosyVoice used about 4.7 GB and Breeze-ASR-25 about 4.8 GB of GPU memory. If the free GPU memory is less than the sum, tell the user. Then propose a smaller ASR model, or ASR on the CPU.
+- Without an NVIDIA GPU, the speed of CosyVoice is not measured. Tell the user that the speech can come too slowly to use. Give these alternatives: a different TTS program that obeys the contract in `references/backends.md`, a TTS backend on a different machine of the LAN, or no TTS. With no TTS, the page shows each reply as text, with a TTS error.
+
+**The voice.** By default, use `asset/zero_shot_prompt.wav` from the CosyVoice checkout. Its transcript is `希望你以后能够做的比我还好呦。`. The plugin includes no voice file. Tell the user in one sentence that any voice is possible: a recording of 5 to 15 seconds of clear speech, and its exact words.
+
+If the hardware cannot operate a backend, say so plainly. Do not install it.
+
+## 3. Show one plan
+
+Show one plan with these items:
+
+- The LAN addresses for the certificate, the address that the page listens on, and the port.
+- Each download: what it is, its size, and its directory under `<data>`. Get the size of a model from the Hugging Face API. Do not guess a size:
+
+  ```bash
+  curl --silent 'https://huggingface.co/api/models/<id>?blobs=true' | python3 -c 'import json,sys; print(sum(s.get("size") or 0 for s in json.load(sys.stdin)["siblings"]) / 1e9, "GB")'
+  ```
+
+- The Python environments that you make with `uv`, and the packages in each.
+- The ASR model, the TTS model and the voice, each with the hardware fact from step 1 that is the reason for it.
+- Each backend that you use with no install.
+- The only step that the user must do by hand: trust the CA certificate on the voice device (section 5).
+
+Wait for one yes. The yes covers the whole plan. If the user changes an item, show the changed plan again.
+
+## 4. Do the plan
+
+Do each item. If a step fails, stop that item, read the error, and tell the user. Without a yes, try one other method at most.
+
+1. **Node.js dependencies.** If they are missing, run `npm ci` in `${CLAUDE_PLUGIN_ROOT}`.
+2. **TLS.** Make the local CA and the server certificate:
+
+   ```bash
+   bash ${CLAUDE_PLUGIN_ROOT}/bin/wingman-tls <data>/tls <address>...
+   ```
+
+   The script keeps an existing CA, because the voice device already trusts it. It makes a new server certificate only when the addresses change, or when the current one expires within 30 days.
+3. **ASR.** Make the environment and download the model:
+
+   ```bash
+   uv venv --python 3.12 <data>/asr-venv
+   uv pip install --python <data>/asr-venv/bin/python torch transformers soundfile
+   uvx --from huggingface_hub hf download <model id> --local-dir <data>/models/<model name>
+   ```
+
+   Add `opencc` to the packages only if you use `--opencc`.
+4. **TTS.** Clone CosyVoice, make its environment, and download the model:
+
+   ```bash
+   git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git <data>/CosyVoice
+   uv venv --python 3.10 <data>/tts-venv
+   uv pip install --python <data>/tts-venv/bin/python -r <data>/CosyVoice/requirements.txt
+   uvx --from huggingface_hub hf download FunAudioLLM/Fun-CosyVoice3-0.5B-2512 --local-dir <data>/models/Fun-CosyVoice3-0.5B
+   ```
+
+   The CosyVoice README uses Python 3.10. If a package of `requirements.txt` does not install, tell the user which package and the error.
+5. **Configuration.** Write `<data>/config.json`. The format is in the README, section "Configuration". For the plain first person, leave out `self`. Write each backend command as a list of arguments. For the directory of the plugin, write the placeholder that the `command` example in the README uses, not the path. wingman replaces the placeholder when it starts the backend. The path changes with each plugin update, so a written path stops working. For a backend that you use with no install, leave out `command`. Then wingman does not start or stop it.
+6. **Test each backend that you installed.** Run its command in the background, with its output to a file. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. Then stop the backend. wingman starts it again at `/wingman:start`.
+
+## 5. Tell the user the remaining steps
+
+1. Messages from the page reach a session only when Claude Code was started with the channel flag. Give the user the command:
+
+   ```bash
+   claude --dangerously-load-development-channels plugin:wingman@caasi-dong3
+   ```
+
+   If the plugin came from a different marketplace, use its name after `@` (`claude plugin list` shows it). A later change to `config.json` takes effect when the wingman daemon starts again: after the last session stops, the daemon exits in about 10 seconds, and the next `/wingman:start` reads the file again.
+2. Run `/wingman:start`. It starts each configured backend that does not answer, and it shows the URL of the page.
+3. Trust the CA on the voice device. While wingman runs, the CA certificate is at `https://<address>:<port>/ca.pem`. A phone or a tablet uses the same file at `https://<address>:<port>/ca.crt`. The browser shows a warning for this first download, because the device does not trust the CA yet.
+
+   Show the user the SHA-256 fingerprint of the CA: the `tls: CA fingerprint (SHA-256):` line of `wingman-tls`, or the output of `openssl x509 -noout -fingerprint -sha256 -in <data>/tls/ca.pem`. Tell the user to compare it with the SHA-256 fingerprint that the device shows for the downloaded certificate, before they trust it. If the two are different, the file is not this CA, and the user must not trust it.
+
+   Give only the steps for the device of the user:
+   - **macOS:** Open the file. Keychain Access opens. Open the certificate `wingman local CA`, expand `Trust`, and set `When using this certificate` to `Always Trust`. Or run `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem`.
+   - **iOS and iPadOS:** Open the `/ca.crt` URL in Safari and allow the download of the profile. In Settings, install the profile under `General` > `VPN & Device Management`. Then turn on the certificate under `General` > `About` > `Certificate Trust Settings`.
+   - **Android:** Download the `/ca.crt` URL. In Settings, install it as a `CA certificate`. On most devices, the menu is `Security` > `Encryption & credentials` > `Install a certificate`. Some devices use different menu names.
+   - **Linux (this machine):** Chrome uses the NSS store: `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n wingman -i <data>/tls/ca.pem`. Firefox has its own store: import the file in its settings, under `Certificates`.
+   - **Windows:** Open the file, select `Install Certificate`, and put it in `Trusted Root Certification Authorities`.
+
+Note: only `ca.pem` (also served as `/ca.crt`) goes to a device. The files `ca-key.pem` and `server-key.pem` stay on this machine.
