@@ -100,10 +100,28 @@ function imageUri(file) {
 // The TTS backend keeps the speech of each session apart by ?s= (references/backends.md).
 const tts = p => `${running.cfg.tts.url.replace(/\/$/, '')}${p}?s=${running.id}`
 
+// The daemon starts the TTS backend with the session, and its model takes a while to load, so the first reply
+// can come before the port is open. A refused connection is tried again until TTS_WAIT_MS has passed. Each text
+// waits for the one before it: a retry must not put the second reply before the first.
+const TTS_WAIT_MS = 90000
+// /say only queues the text, so it answers at once. A backend that holds the request must not stop all later speech.
+const SAY_TIMEOUT_MS = 10000
+let saying = Promise.resolve()
 function say(text) {
-  const req = http.request(tts('/say'), { method: 'POST' }, res => res.resume())
-  req.on('error', e => broadcast({ kind: 'error', text: `TTS: ${e.message}` }))
-  req.end(text)
+  const r = running, url = tts('/say'), until = Date.now() + TTS_WAIT_MS
+  // A text belongs to the session that said it: after a stop it is dropped, also when a new session started since.
+  const post = () => new Promise(done => {
+    if (running !== r) return done()
+    const req = http.request(url, { method: 'POST' }, res => { res.resume(); done() })
+    req.setTimeout(SAY_TIMEOUT_MS, () => req.destroy(new Error(`no answer to /say in ${SAY_TIMEOUT_MS / 1000} s (timeout)`)))
+    req.on('error', e => {
+      if (running !== r) return done()
+      if (e.code === 'ECONNREFUSED' && Date.now() < until) return setTimeout(() => post().then(done), 1000)
+      broadcast({ kind: 'error', text: `TTS: ${e.message}` }); done()
+    })
+    req.end(text)
+  })
+  saying = saying.then(post)
 }
 
 async function deliver(text, via) {
