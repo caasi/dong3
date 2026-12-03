@@ -48,11 +48,18 @@ To show an image on the page, give the `reply` tool `images`: a list of paths of
 - wingman reads files only. It never fetches a URL. To show a web image, download it to a file first. To show a drawing, write it to a file first, for example as SVG.
 - If wingman cannot use an image, the tool returns an error that names the file. The text is sent anyway. Do not send the text again.
 
-## `alert` and `level`
+## `level`
 
-Set `alert: true` only when the user must decide or act now. Examples: a decision that you wait for, an approval. The page then plays a warning sound and shows the reply in amber. Do not set `alert` for an ordinary reply.
+Leave `level` out for an ordinary reply. The page plays one soft beep. Otherwise, set one of these values:
 
-Set `level: "error"` when something failed: a command, a build, a test, a tool. The page then plays the same warning sound and shows the reply in red with an `ERROR` label. If you give both, the error frame wins.
+| `level` | When | The page |
+|---|---|---|
+| `progress` | A status update while work runs. | Dimmer, with a dashed edge. One soft beep. The speech is not spoken. |
+| `done` | Work that the user asked for is finished. | A double beep. |
+| `attention` | The user must decide or act now: a decision that you wait for, an approval. | Amber, with an `ATTENTION` label and a warning sound. |
+| `error` | Something failed: a command, a build, a test, a tool. | Red, with an `ERROR` label and the warning sound. |
+
+Note: wingman does not check the value. The page shows an unknown value, for example a typo, as an ordinary reply.
 
 ## The drop zone
 

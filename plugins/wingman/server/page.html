@@ -73,7 +73,7 @@ body>#log{width:100%;padding-inline:max(1rem,(100% - 50em)/2)}
 .dbg{color:var(--muted);font-size:.8em;padding:0 .2rem;text-shadow:none}
 .reply>:first-child,.reply>.t+*{margin-top:0}.reply>:last-child{margin-bottom:0}
 /* the time of a message: first child, floated to the top right, so the text flows around it.
-   The colour of its message, dimmer: green for the user, amber for an alert, red for an error. */
+   The colour of its message, dimmer: green for the user, amber for attention, red for an error. */
 #log .t{float:right;margin-left:.75em;font-size:.7rem;font-weight:400;letter-spacing:0;color:inherit;opacity:.65;text-shadow:none}
 .reply p{margin:.4em 0}.reply :is(h1,h2,h3,h4){line-height:1.3;margin:.9em 0 .4em;color:var(--hud);letter-spacing:.05em}
 .reply h1{font-size:1.2em;border-bottom:1px solid var(--line);padding-bottom:.2em}.reply h2{font-size:1.1em}.reply :is(h3,h4){font-size:1em}
@@ -94,10 +94,13 @@ hr{border:0;border-top:1px solid var(--line)}
 @media (max-width:30em){body{padding:.6rem 0;gap:.6rem;font-size:14px}.panel{padding:.7rem .8rem .8rem}.user{max-width:92%}}
 
 /* a reply that needs the user's attention: amber, apart from the green of ordinary replies */
-#log .reply.alert{color:var(--amber);text-shadow:0 0 3px rgb(255 182 39/.45);border-color:var(--amber);border-left-width:3px;background:#1a1204}
-#log .reply.alert :is(h1,h2,h3,h4,a,th){color:var(--amber)}
+/* a progress reply is not spoken: dimmer, smaller, a dashed edge, and no label, so it does not ask for attention.
+   Dim it with the muted colour, not with opacity: opacity also dims the time stamp and quotes below 4.5:1 (WCAG AA). */
+#log .reply.progress{color:var(--muted);font-size:.9em;border-left-style:dashed}
+#log .reply.attention{color:var(--amber);text-shadow:0 0 3px rgb(255 182 39/.45);border-color:var(--amber);border-left-width:3px;background:#1a1204}
+#log .reply.attention :is(h1,h2,h3,h4,a,th){color:var(--amber)}
 /* the warning triangle is an inline SVG (no file, nothing fetched): a text glyph like ⚠ renders too small in monospace fonts */
-#log .reply.alert::before{content:'ATTENTION';display:block;font-weight:700;letter-spacing:.1em;margin:-.7rem -1rem .6rem;padding:.2rem 1rem .2rem 2.6rem;
+#log .reply.attention::before{content:'ATTENTION';display:block;font-weight:700;letter-spacing:.1em;margin:-.7rem -1rem .6rem;padding:.2rem 1rem .2rem 2.6rem;
   background:var(--amber) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2 23 21H1z' fill='%23020a04'/%3E%3Cpath d='M11 9h2v6h-2zm0 8h2v2h-2z' fill='%23ffb627'/%3E%3C/svg%3E") no-repeat 1rem center/1.3em;
   color:var(--bg);text-shadow:none}
 /* an error: the frame of an ATTENTION reply, but red, with a stop sign (an octagon with an X) */
@@ -128,7 +131,7 @@ const visible=()=>document.visibilityState==='visible';
 // The reply can quote untrusted text: DOMPurify removes any HTML that could run.
 const md=s=>DOMPurify.sanitize(marked.parse(s));
 // at: the time the server sent the message; the page's own lines use the time of the page.
-// An error needs the user as much as an alert reply does: it plays ALERT, except in the replayed history (quiet).
+// An error needs the user as much as an attention reply does: it plays ALERT, except in the replayed history (quiet).
 const add=(cls,text,at=Date.now(),quiet=false)=>{ if(over) return; const d=document.createElement('div');d.className=cls;
   if(cls==='reply') d.innerHTML=md(text); else d.textContent=text;
   const w=new Date(at), t=document.createElement('time'), p2=n=>String(n).padStart(2,'0');
@@ -173,10 +176,12 @@ es.onmessage=e=>{const m=JSON.parse(e.data);
   // Images are data URIs from the session, in img elements only: an SVG in an img cannot run a script.
   for(const src of m.images||[]) if(/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/.test(src)){
     const i=document.createElement('img'); i.className='shown'; i.alt='image from Claude'; i.src=src; d.append(i) }
-  // An error reply (level: error) wins over alert; both have a frame and the ALERT cue.
-  if(m.kind==='reply'){ const frame=m.level==='error'?'error':m.alert?'alert':''; if(frame) d.classList.add(frame);
+  // attention and error have a frame and the ALERT cue. progress plays REPLY but has no speech, so it leaves muted as it is.
+  if(m.kind==='reply'){ const lv=m.level; if(['progress','attention','error'].includes(lv)) d.classList.add(lv);
     if(m.replay) return;  // history: no cue, and the speech stays muted
-    muted=false; playCue(frame?'ALERT':'REPLY') }};
+    if(lv!=='progress') muted=false;
+    const cue={attention:'ALERT',error:'ALERT',done:'DONE'};  // an own key only: "constructor" is a level too
+    playCue(Object.hasOwn(cue,lv)?cue[lv]:'REPLY') }};
 
 let ctx, next=0, playing=[], muted=false;
 const speaking=()=>next>ctx.currentTime;
@@ -252,13 +257,14 @@ async function listen(){
     }
   };
 }
-// Three cues with a generic fighter-jet cockpit feel, synthesized here (no sound files).
-// ACK: three low beeps when the speech is recognized. ALERT: an alternating two-tone, four low-high pairs without a gap, only for a reply with alert:true. REPLY: one soft beep for each other reply.
+// Four cues with a generic fighter-jet cockpit feel, synthesized here (no sound files).
+// ACK: three low beeps when the speech is recognized. ALERT: an alternating two-tone, four low-high pairs without a gap, for a reply with level attention or error. REPLY: one soft beep for an ordinary or a progress reply. DONE: REPLY twice, for level done.
 // Each cue is [wave, [Hz, seconds]...]; 0 Hz is a gap. Beep 105 ms, gap 95 ms.
 const CUES={
   ACK:['triangle',[[240,.105],[0,.095],[240,.105],[0,.095],[240,.105]]],
   ALERT:['square',Array(4).fill([[700,.105],[1050,.105]]).flat()],  // 4 low-high pairs, no gap
   REPLY:['sine',[[660,.09]],.08,.012],  // one soft beep for an ordinary reply: quiet sine, slow edges
+  DONE:['sine',[[660,.09],[0,.07],[660,.09]],.08,.012],  // REPLY twice: done is an ordinary reply too
 };
 function playCue(name){
   if(!ctx||over) return;
