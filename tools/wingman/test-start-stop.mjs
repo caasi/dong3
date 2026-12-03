@@ -1,0 +1,638 @@
+#!/usr/bin/env node
+// Checks the start and stop of wingman sessions and of the wingman daemon that holds the port:
+// - idle until the start tool (an enabled plugin's MCP server runs in every session);
+// - one URL per session, each gated by its own token, events only to their own session;
+// - two sessions share one daemon; the daemon starts each backend once, and adopts a backend that runs;
+// - a daemon killed with SIGKILL: the sessions start a new one and register again, so the URLs stay valid;
+// - a session with a newer daemon replaces an older running daemon;
+// - the daemon exits after the grace when the last session left, and stops the backends that run its commands.
+// Fake ASR and TTS backends (small Node servers) stand in for the real ones.
+// Usage: node tools/wingman/test-start-stop.mjs   (needs npm ci in plugins/wingman, bash and openssl)
+import { spawn, execFileSync } from 'node:child_process'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import https from 'node:https'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import tls from 'node:tls'
+import { fileURLToPath } from 'node:url'
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const PLUGIN = path.join(REPO, 'plugins/wingman')
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wingman-test-'))
+const DATA = path.join(tmp, 'data'), TLS = path.join(DATA, 'tls')
+execFileSync('bash', [path.join(PLUGIN, 'bin/wingman-tls'), TLS, '127.0.0.1'], { stdio: 'ignore' })
+const CA = fs.readFileSync(path.join(TLS, 'ca.pem'))
+
+const GRACE = 1500  // the grace of the daemon in this test (10 s by default)
+const freePort = () => new Promise(resolve => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
+})
+const [port, asrPort, ttsPort] = [await freePort(), await freePort(), await freePort()]
+const listening = p => new Promise(resolve => {
+  const c = net.connect(p, '127.0.0.1')
+  c.on('connect', () => { c.destroy(); resolve(true) }).on('error', () => resolve(false))
+})
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+async function until(what, check, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await check()) return
+  assert.fail(`timed out: ${what}`)
+}
+
+// The fake backends: ASR answers every POST with "hello"; TTS records each /say and /audio, and holds /audio open.
+// POST /mode?s=<id>&audio=die makes the next /audio of that session send a little, then break; audio=500 makes it fail.
+// A third argument delays the listen (a model that loads). SIGTERM ends it after 1500 ms (a backend that takes time to stop).
+const FAKE = path.join(tmp, 'fake.mjs')
+fs.writeFileSync(FAKE, `
+import http from 'node:http'
+const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x')
+  if (mode === 'asr') { req.resume(); req.on('end', () => res.end(req.method === 'POST' ? 'hello' : '')); return }
+  if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
+  if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio })); return }
+  if (u.pathname === '/mode') { modes[u.searchParams.get('s')] = u.searchParams.get('audio'); res.writeHead(204).end(); return }
+  if (u.pathname === '/audio') {
+    const s = u.searchParams.get('s'), m = modes[s]; delete modes[s]
+    audio.push(s)
+    if (m === '500') { res.writeHead(500).end('TTS error text, not audio'); return }
+    if (m === 'die') { res.writeHead(200); res.write('\\x01\\x00'); setTimeout(() => res.socket.destroy(), 300); return }
+    res.writeHead(200); return
+  }
+  res.writeHead(404).end()
+})
+server.on('error', () => process.exit(1))
+setTimeout(() => server.listen(Number(port), '127.0.0.1'), Number(delay))
+process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500))
+`)
+const backend = (mode, p, ...more) => [process.execPath, FAKE, mode, String(p), ...more]
+const asrCmd = backend('asr', asrPort, '1500'), ttsCmd = backend('tts', ttsPort)
+fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({
+  host: '127.0.0.1', port, language: 'English',
+  tls: { cert: path.join(TLS, 'server.pem'), key: path.join(TLS, 'server-key.pem'), ca: path.join(TLS, 'ca.pem') },
+  asr: { url: `http://127.0.0.1:${asrPort}/`, command: asrCmd },
+  tts: { url: `http://127.0.0.1:${ttsPort}`, command: ttsCmd },
+}))
+
+// HTTPS client that trusts only the test CA.
+function request(url, { method = 'GET', body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, ca: CA }, res => {
+      let data = ''
+      res.on('data', c => data += c).on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }))
+    })
+    req.on('error', reject).end(body)
+  })
+}
+const status = url => request(url).then(r => r.status, () => 0)
+// Raw bytes over TLS, for requests that a normal client refuses to send. Resolves with the status line,
+// or '' when cut: it sends the text, then drops the connection.
+function raw(text, { cut = false } = {}) {
+  return new Promise(resolve => {
+    let data = ''
+    const s = tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, () => {
+      s.write(text)
+      if (cut) setTimeout(() => { s.destroy(); resolve('') }, 300)
+    })
+    s.on('data', d => data += d).on('close', () => resolve(data.split('\r\n')[0])).on('error', () => {})
+  })
+}
+// A stream that the test watches: `closed` turns true when it ends or breaks.
+function stream(url) {
+  const st = { closed: false, status: 0 }
+  st.req = https.get(url, { ca: CA }, res => { st.status = res.statusCode; res.resume().on('close', () => st.closed = true) })
+  st.req.on('error', () => st.closed = true)
+  return st
+}
+function sse(url) {
+  // complete events only: the part after the last blank line can still be arriving
+  const ev = { text: '', data: () => ev.text.split('\n\n').slice(0, -1).filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6))) }
+  ev.req = https.get(url, { ca: CA }, res => res.on('data', c => ev.text += c))
+  ev.req.on('error', () => {})
+  return ev
+}
+
+// A minimal MCP client over stdio.
+function session(cwd, server = path.join(PLUGIN, 'server/voice.mjs')) {
+  fs.mkdirSync(cwd, { recursive: true })
+  const child = spawn(process.execPath, [server], {
+    cwd, stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200' },
+  })
+  let buf = '', id = 0
+  const waiting = new Map(), channel = []  // channel: the params of each notifications/claude/channel
+  child.stdout.on('data', d => {
+    buf += d
+    for (let i; (i = buf.indexOf('\n')) >= 0;) {
+      const msg = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1)
+      if (msg.method === 'notifications/claude/channel') channel.push(msg.params)
+      waiting.get(msg.id)?.(msg); waiting.delete(msg.id)
+    }
+  })
+  const rpc = (method, params = {}) => new Promise(resolve => {
+    waiting.set(++id, resolve)
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+  })
+  return {
+    child, channel,
+    async init() {
+      await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+    },
+    call: async (name, args = {}) => (await rpc('tools/call', { name, arguments: args })).result,
+  }
+}
+const SESSIONS = path.join(DATA, 'sessions')
+const sessionFiles = () => { try { return fs.readdirSync(SESSIONS) } catch { return [] } }
+const sockets = () => sessionFiles().filter(f => f.endsWith('.sock'))
+const procs = () => execFileSync('ps', ['-ww', '-eo', 'pid=,args=']).toString().split('\n')
+  .map(l => /^\s*(\d+)\s(.*)$/.exec(l)).filter(Boolean).map(m => ({ pid: Number(m[1]), args: m[2].trim() }))
+const daemons = () => procs().filter(p => p.args.startsWith(`${process.execPath} ${path.join(DATA, 'daemon')}/daemon-v`)).map(p => p.pid)
+const asrs = () => procs().filter(p => p.args === asrCmd.join(' ')).map(p => p.pid)
+// The first line that the daemon sends on daemon.sock, or null when no daemon answers.
+const hello = () => new Promise(resolve => {
+  const c = net.connect(path.join(DATA, 'daemon.sock'))
+  let t = ''
+  c.on('data', d => { t += d; if (t.includes('\n')) { c.destroy(); resolve(JSON.parse(t.split('\n')[0])) } }).on('error', () => resolve(null))
+})
+const daemonGone = what => until(`${what}: the daemon exits`, async () => !daemons().length && !(await hello()), GRACE + 8000)
+// The last session ended without the stop tool: the same cleanup as stop, then exit 0; the daemon follows after the grace.
+async function endsClean(s, what) {
+  await until(`${what}: the server exits`, () => s.child.exitCode !== null || s.child.signalCode !== null)
+  assert.equal(s.child.exitCode, 0, `${what}: exit 0 after the cleanup`)
+  assert.deepEqual(sessionFiles(), [], `${what}: socket and url file removed`)
+  await daemonGone(what)
+  assert.equal(await listening(port), false, `${what}: port released`)
+  assert.deepEqual(asrs(), [], `${what}: the daemon stopped the ASR backend`)
+}
+const WINGMAN_DAEMON = path.join(PLUGIN, 'bin/wingman-daemon')
+const daemonLog = () => { try { return fs.readFileSync(path.join(DATA, 'daemon.log'), 'utf8') } catch { return '' } }
+const MARK = /^const DAEMON_VERSION = (\d+)$/m
+const VERSION = Number(MARK.exec(fs.readFileSync(path.join(PLUGIN, 'server/daemon.mjs'), 'utf8'))[1])
+
+// started by the test, not by wingman, with a command line that is not the configured one: wingman must not stop it.
+// Its own process group, like a backend that wingman starts, so a wrong group kill would reach it.
+const tts = spawn(process.execPath, backend('tts', ttsPort, '0').slice(1), { stdio: 'ignore', detached: true })
+const a = session(path.join(tmp, 'proj-alpha')), b = session(path.join(tmp, 'proj-beta')), c = session(path.join(tmp, 'proj-gamma'))
+const d = session(path.join(tmp, 'proj-delta')), e = session(path.join(tmp, 'proj-epsilon'))
+const all = [a, b, c, d, e]
+let byHand
+try {
+  await until('fake TTS listens', () => listening(ttsPort))
+  for (const s of all) await s.init()
+
+  assert.equal(await listening(port), false, 'port must be closed before start')
+  assert.deepEqual(sockets(), [], 'no socket before start')
+  assert.equal((await a.call('reply', { text: 'x', speech: 'x' })).isError, true, 'reply must fail before start')
+  assert.equal(await listening(asrPort), false, 'no backend started before start')
+  assert.deepEqual(daemons(), [], 'no daemon before start')
+  console.log('ok: idle before start')
+
+  // Two sessions start at the same time: each finds no daemon and starts one. One binds the port; the other exits.
+  fs.mkdirSync(SESSIONS, { mode: 0o755 })  // made by someone else, with a wider mode
+  const URL_RE = new RegExp(`https://127\\.0\\.0\\.1:${port}/([0-9a-f]{12})/\\?t=([0-9a-f]{32})`)
+  const [sa, sb] = await Promise.all([a.call('start'), b.call('start', { name: 'beta <b>' })])
+  assert.ok(!sa.isError, sa.content[0].text)
+  assert.ok(!sb.isError, sb.content[0].text)
+  const started = [sa, sb].filter(s => /asr: started/.test(s.content[0].text)).length
+  assert.ok(started <= 1, 'the ASR backend is started once')
+  assert.doesNotMatch(sa.content[0].text + sb.content[0].text, /tts: /, 'a backend that answers is not started')
+  assert.doesNotMatch(sa.content[0].text, /expires|changed/, 'no expiry note for a new certificate, no config note')
+  assert.match(sa.content[0].text, /^Refer to yourself as: I \(the plain first person\)\.$/m, 'without self, the plain first person')
+  await until('one daemon', () => daemons().length === 1)
+  const [d1] = daemons()
+  assert.deepEqual(asrs().length, 1, 'one ASR backend for two sessions')
+  assert.deepEqual(fs.readdirSync(path.join(DATA, 'daemon')), [`daemon-v${VERSION}.mjs`], 'the daemon runs from its copy in the data directory')
+  assert.equal(fs.readdirSync(DATA).filter(f => f.endsWith('.pid')).length, 0, 'no pid files')
+  assert.equal(fs.statSync(path.join(DATA, 'daemon.sock')).mode & 0o077, 0, 'the control socket is owner only')
+  const [urlA, idA, tokA] = URL_RE.exec(sa.content[0].text), [urlB, idB, tokB] = URL_RE.exec(sb.content[0].text)
+  console.log('ok: two sessions that start together share one daemon, which starts the ASR backend once')
+
+  // SIGKILL the daemon while the ASR backend still loads. The sessions start a new daemon and register again;
+  // the new daemon finds the ASR backend by its command line and adopts it.
+  // B is paused, so it registers late: a request for B that comes first must wait, not get a 404 (the page would give up).
+  const asr1 = asrs()[0]
+  b.child.kill('SIGSTOP')
+  process.kill(d1, 'SIGKILL')
+  await until('the killed daemon is gone', () => !daemons().includes(d1))
+  await until('a new daemon holds the port', () => listening(port))
+  const early = status(urlB)
+  await sleep(500)
+  b.child.kill('SIGCONT')
+  assert.equal(await early, 200, 'a request for B before B registers again waits for B')
+  assert.equal(await status(urlA), 200, 'the URL of A works with the new daemon')
+  assert.deepEqual(asrs(), [asr1], 'the new daemon adopts the ASR backend that still loads: no second copy')
+  assert.equal(daemons().length, 1, 'one daemon')
+  assert.equal((await hello()).sessions, 2, 'both sessions registered again')
+  console.log('ok: after a SIGKILL of the daemon, the sessions register again, the URLs work, the backend is adopted')
+
+  assert.notEqual(idA, idB, 'each session has its own id')
+  assert.equal(sockets().length, 2, 'one socket per session')
+  assert.equal(fs.statSync(path.join(SESSIONS, `${idA}.url`)).mode & 0o777, 0o600, 'url file holds the token: owner only')
+  assert.equal(fs.statSync(SESSIONS).mode & 0o777, 0o700, 'the sessions directory is owner only, also when it existed')
+
+  const pageA = await request(urlA), pageB = await request(urlB)
+  assert.equal(pageA.status, 200, 'page A with its token')
+  assert.equal(pageB.status, 200, 'page B with its token')
+  assert.match(pageA.body, /<title>proj-alpha - wingman<\/title>/, 'default name: the base name of the working directory')
+  assert.match(pageB.body, /<title>beta &#60;b&#62; - wingman<\/title>/, 'the name from the start tool, HTML-escaped')
+  const base = `https://127.0.0.1:${port}`
+  assert.equal(await status(`${base}/${idA}/?t=${tokB}`), 403, "the other session's token is refused")
+  assert.equal(await status(`${base}/${idB}/?t=${tokA}`), 403, "the other session's token is refused")
+  assert.equal(await status(`${base}/${idA}/?t=${'0'.repeat(32)}`), 403, 'a wrong token is refused')
+  assert.equal(await status(`${base}/${idA}/`), 403, 'no token is refused')
+  assert.equal(await status(`${base}/000000000000/?t=${tokA}`), 404, 'an unknown id is 404')
+  assert.equal((await request(`${base}/${idA}?t=${tokA}`)).headers.location, `/${idA}/?t=${tokA}`, 'the bare id gets the slash')
+  assert.equal(await status(`${base}/${idA}/lib/marked.js`), 200, 'the page libraries work under the prefix')
+  assert.equal((await request(`${base}/ca.pem`)).body, CA.toString(), 'the daemon serves the CA certificate')
+  const crt = await request(`${base}/ca.crt`)
+  assert.equal(crt.body, CA.toString(), 'the daemon serves the CA certificate for phones')
+  assert.equal(crt.headers['content-type'], 'application/x-x509-ca-cert', 'the type that phones install as a CA certificate')
+  console.log('ok: one URL per session, each with its own token; name shown; CA served')
+
+  // A bad request must not end a process: all sessions on the port depend on the daemon.
+  const head = target => `GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`
+  assert.match(await raw(head('//[')), / 400 /, 'a request target that is not a URL is 400 at the daemon')
+  assert.match(await raw(head(`/${idB}//[?t=${tokB}`)), / 400 /, 'a request target that is not a URL is 400 at the app')
+  await raw(`POST /${idB}/utt?t=${tokB} HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\nRIFF`, { cut: true })
+  await sleep(500)
+  for (const [s, url] of [[a, urlA], [b, urlB]]) {
+    assert.equal(s.child.exitCode, null, 'the server process still runs')
+    assert.equal(await status(url), 200, 'the server still serves its URL')
+  }
+  assert.equal(daemons().length, 1, 'the daemon still runs')
+  console.log('ok: bad and cut-off requests do not end a process')
+
+  const evA = sse(`${base}/${idA}/events?t=${tokA}`), evB = sse(`${base}/${idB}/events?t=${tokB}`)
+  await until('both event streams open', () => evA.text.includes(': open') && evB.text.includes(': open'))
+  assert.ok(!(await a.call('reply', { text: 'only-for-A', speech: 'spoken-for-A' })).isError)
+  await until('reply reaches A', () => evA.text.includes('only-for-A'))
+  await sleep(500)
+  assert.ok(!evB.text.includes('only-for-A'), 'a reply must not reach the other session')
+  const ttsLog = () => fetch(`http://127.0.0.1:${ttsPort}/log`).then(r => r.json())
+  assert.deepEqual((await ttsLog()).said, [{ s: idA, text: 'spoken-for-A' }], 'the speech goes to TTS with the session id')
+
+  await until('the ASR backend listens', () => listening(asrPort))
+  assert.equal((await request(`${base}/${idB}/utt?t=${tokB}`, { method: 'POST', body: 'RIFF' })).status, 204)
+  await until('the ASR text reaches B', () => evB.text.includes('"kind":"user","text":"hello"'))
+  assert.ok(!evA.text.includes('hello'), 'the utterance of B must not reach A')
+  assert.equal((await request(`${base}/${idA}/msg?t=${tokA}`, { method: 'POST', body: 'typed for A' })).status, 204)
+  await until('the channel messages reach their sessions', () => a.channel.length && b.channel.length)
+  assert.deepEqual(b.channel, [{ content: 'hello', meta: { via: 'voice' } }], 'the ASR text goes into session B only')
+  assert.deepEqual(a.channel, [{ content: 'typed for A', meta: { via: 'text' } }], 'the /msg text goes into session A only')
+  const au = https.get(`${base}/${idB}/audio?t=${tokB}`, { ca: CA }).on('error', () => {})
+  await until('the audio stream reaches TTS with the session id', async () => (await ttsLog()).audio.includes(idB))
+  au.destroy()
+  evA.req.destroy(); evB.req.destroy()
+  console.log('ok: events, channel messages, speech and audio stay in their session')
+
+  // A page that connects later (a reload, or a second page) gets the history of its session first, marked as replay.
+  const reA = sse(`${base}/${idA}/events?t=${tokA}`)
+  await until('the history of A arrives', () => reA.data().length >= 2)
+  const liveAt = evA.data().find(e => e.text === 'only-for-A')?.at
+  assert.equal(typeof liveAt, 'number', 'each event carries the time the server sent it')
+  assert.equal(reA.data()[0].at, liveAt, 'a replayed event keeps its original time')
+  assert.deepEqual(reA.data().map(({ at, ...e }) => e), [
+    { kind: 'reply', text: 'only-for-A', speech: 'spoken-for-A', alert: false, replay: true },
+    { kind: 'user', text: 'typed for A', replay: true },
+  ], 'the history of A, in order, marked as replay')
+  assert.ok(!(await a.call('reply', { text: 'live-for-A', speech: 'x' })).isError)
+  await until('a live reply after the history', () => reA.data().length === 3)
+  assert.equal(reA.data()[2].replay, undefined, 'a live event is not a replay')
+  assert.ok(reA.data()[2].at >= liveAt, 'a live event has its own, later time')
+  reA.req.destroy()
+  // An error reply carries its level, live and in the history; it wins over alert on the page, so both are kept.
+  const evE = sse(`${base}/${idA}/events?t=${tokA}`)
+  await until('the history of A', () => evE.data().length === 3)
+  assert.ok(!(await a.call('reply', { text: 'build failed', speech: 'x', level: 'error', alert: true })).isError)
+  await until('the error reply', () => evE.data().length === 4)
+  assert.deepEqual((({ at, ...e }) => e)(evE.data()[3]), { kind: 'reply', text: 'build failed', speech: 'x', alert: true, level: 'error' }, 'a live error reply has its level')
+  evE.req.destroy()
+  const reE = sse(`${base}/${idA}/events?t=${tokA}`)
+  await until('the history with the error reply', () => reE.data().length === 4)
+  assert.equal(reE.data()[3].level, 'error', 'a replayed error reply keeps its level')
+  reE.req.destroy()
+  for (let i = 0; i < 101; i++) await request(`${base}/${idA}/msg?t=${tokA}`, { method: 'POST', body: `m${i}` })
+  const pages = [sse(`${base}/${idA}/events?t=${tokA}`), sse(`${base}/${idA}/events?t=${tokA}`)]
+  await until('two pages get the history', () => pages.every(p => p.data().length === 100))
+  for (const p of pages) {
+    const texts = p.data().map(e => e.text)
+    assert.equal(texts[0], 'm1', 'at most 100 messages: the oldest are dropped')
+    assert.equal(texts[99], 'm100')
+    assert.ok(p.data().every(e => e.replay === true))
+    p.req.destroy()
+  }
+  console.log('ok: a page that connects gets the last 100 messages of its session as replay')
+
+  // Images in a reply: read from files by the session, sent as data URIs, kept in the history. The text goes out also when an image fails.
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const img = (name, bytes) => { const f = path.join(tmp, name); fs.writeFileSync(f, bytes); return f }
+  const small = img('small.png', Buffer.concat([PNG, Buffer.from('tiny')])), svg = img('d.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>')
+  const evI = sse(`${base}/${idB}/events?t=${tokB}`)
+  await until('the events of B open', () => evI.text.includes(': open'))
+  assert.ok(!(await b.call('reply', { text: 'with images', speech: 'x', images: [small, svg] })).isError)
+  await until('the reply with images arrives', () => evI.data().some(e => e.text === 'with images'))
+  assert.deepEqual(evI.data().find(e => e.text === 'with images').images,
+    [`data:image/png;base64,${fs.readFileSync(small).toString('base64')}`, `data:image/svg+xml;base64,${fs.readFileSync(svg).toString('base64')}`],
+    'each image arrives as a data URI of its type')
+  const big = img('big.png', Buffer.concat([PNG, Buffer.alloc(2 * 1024 * 1024)])), notImg = img('notes.txt', 'plain text')
+  const refused = await b.call('reply', { text: 'some refused', speech: 'x', images: [big, notImg, path.join(tmp, 'missing.png'), small] })
+  assert.equal(refused.isError, true, 'a refused image is a tool error')
+  for (const f of [big, notImg, 'missing.png']) assert.match(refused.content[0].text, new RegExp(f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `the error names ${f}`)
+  await until('the text goes out anyway', () => evI.data().some(e => e.text === 'some refused'))
+  assert.equal(evI.data().find(e => e.text === 'some refused').images.length, 1, 'the image that is good goes with the text')
+  evI.req.destroy()
+  // The history keeps at most 20 MB: 9 images of 1.9 MB (about 2.5 MB each as base64) are more than that.
+  const heavy = img('heavy.png', Buffer.concat([PNG, Buffer.alloc(1.9 * 1024 * 1024)]))
+  for (let i = 0; i < 9; i++) assert.ok(!(await b.call('reply', { text: `heavy ${i}`, speech: '', images: [heavy] })).isError)
+  const reI = sse(`${base}/${idB}/events?t=${tokB}`)
+  await until('the history of B arrives', () => reI.data().some(e => e.text === 'heavy 8'), 15000)
+  const kept = reI.data()
+  reI.req.destroy()
+  assert.ok(JSON.stringify(kept).length <= 20 * 1024 * 1024, 'the history holds at most 20 MB')
+  assert.ok(!kept.some(e => e.text === 'heavy 0'), 'the oldest messages are dropped first')
+  assert.ok(kept.find(e => e.text === 'heavy 8').images, 'a replayed reply keeps its images')
+  console.log('ok: images in a reply arrive as data URIs; a refused image names its file; the history holds at most 20 MB')
+
+  // Files in the drop zone: stored in a folder of the session under a safe name, never run, listed by read_paste.
+  const DROPS = path.join(DATA, 'drops'), drop = (id, tok, name, body) =>
+    request(`${base}/${id}/drop?t=${tok}&name=${encodeURIComponent(name)}`, { method: 'POST', body })
+  const shot = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 255])
+  assert.equal((await drop(idA, tokA, 'shot.png', shot)).status, 200, 'a file upload is accepted')
+  assert.equal((await drop(idA, tokA, 'shot.png', 'second')).status, 200, 'the same name again is accepted')
+  const evil = await drop(idA, tokA, '../../evil.txt', 'x')
+  assert.equal(evil.status, 200)
+  assert.equal(JSON.parse(evil.body).name, 'evil.txt', 'only the base name of a path is kept')
+  assert.equal((await drop(idA, tokA, '..', 'y')).status, 200, 'a name that is only dots is renamed')
+  assert.equal((await request(`${base}/${idA}/drop?t=${'0'.repeat(32)}&name=x`, { method: 'POST', body: 'x' })).status, 403, 'an upload needs the token')
+  assert.equal((await drop(idA, tokA, 'big.bin', Buffer.alloc(20 * 1024 * 1024 + 1))).status, 413, 'a file over 20 MB is refused')
+  await request(`${base}/${idA}/paste?t=${tokA}`, { method: 'POST', body: 'some text' })
+  const pasted = (await a.call('read_paste')).content[0].text
+  const files = pasted.split('\n').filter(l => l.startsWith('/'))
+  assert.equal(files.length, 4, `read_paste lists the four stored files: ${pasted}`)
+  assert.ok(pasted.startsWith('some text'), 'read_paste still returns the text')
+  for (const f of files) assert.equal(path.dirname(f), path.join(DROPS, idA), `each file is in the folder of the session: ${f}`)
+  assert.deepEqual(fs.readFileSync(files[0]), shot, 'the stored bytes are the uploaded bytes')
+  assert.notEqual(files[0], files[1], 'a name that exists gets a different name')
+  assert.equal(fs.statSync(files[0]).mode & 0o777, 0o600, 'a stored file is owner only, and not executable')
+  assert.equal((await a.call('read_paste')).content[0].text, '(the drop zone is empty)', 'read_paste clears the text and the list')
+  assert.ok(fs.existsSync(files[0]), 'the files stay until the session stops')
+  console.log('ok: files in the drop zone: stored under a safe name, listed once by read_paste, 413 over 20 MB')
+
+  a.child.kill('SIGKILL')  // a session dies without stop
+  await until('the URL of the dead session is 404', async () => await status(urlA) === 404)
+  assert.equal(await status(urlB), 200, 'the other session still works')
+  assert.ok(!sessionFiles().some(f => f.startsWith(idA)), 'the daemon removes the socket and the url file of the dead session')
+  assert.equal(fs.existsSync(path.join(DROPS, idA)), false, 'the daemon removes the drop folder of the dead session')
+  console.log('ok: a session that dies: its URL is 404 and its files are removed; the other session works')
+
+  const sc = await c.call('start', { name: "a$'b$&c" })
+  assert.ok(!sc.isError, sc.content[0].text)
+  const urlC = URL_RE.exec(sc.content[0].text)[0]
+  assert.ok((await request(urlC)).body.includes('<title>a$&#39;b$&#38;c - wingman</title>'), 'a $ in the name is plain text')
+  assert.equal((await drop(idB, tokB, 'note.txt', 'b')).status, 200)
+  const stoppedB = await b.call('stop')
+  assert.ok(!stoppedB.isError, stoppedB.content[0].text)
+  assert.equal(fs.existsSync(path.join(DROPS, idB)), false, 'stop removes the drop folder of the session')
+  assert.equal(await status(urlB), 404, 'a stopped session is 404')
+  await sleep(GRACE + 1000)
+  assert.equal(await listening(asrPort), true, 'backends keep running while another session runs')
+  assert.equal(await status(urlC), 200, 'the other session still works')
+  console.log('ok: a stop with another session running keeps the daemon and the backends')
+
+  // A session from a newer plugin brings a newer daemon: the running daemon exits, the newer copy starts,
+  // and the session that runs registers again with it.
+  const V2 = path.join(tmp, 'plugin-v2')
+  fs.mkdirSync(path.join(V2, 'server'), { recursive: true })
+  fs.symlinkSync(path.join(PLUGIN, 'node_modules'), path.join(V2, 'node_modules'))
+  for (const f of ['voice.mjs', 'page.html']) fs.copyFileSync(path.join(PLUGIN, 'server', f), path.join(V2, 'server', f))
+  fs.writeFileSync(path.join(V2, 'server/daemon.mjs'),
+    fs.readFileSync(path.join(PLUGIN, 'server/daemon.mjs'), 'utf8').replace(MARK, `const DAEMON_VERSION = ${VERSION + 1}`))
+  const f = session(path.join(tmp, 'proj-phi'), path.join(V2, 'server/voice.mjs'))
+  all.push(f)
+  await f.init()
+  const [old] = daemons()
+  const sf = await f.call('start')
+  assert.ok(!sf.isError, sf.content[0].text)
+  assert.equal((await hello()).version, VERSION + 1, 'the newer daemon runs')
+  assert.match(execFileSync(process.execPath, [WINGMAN_DAEMON, 'status', DATA]).toString(), new RegExp(`running, pid \\d+, version ${VERSION + 1}`), 'wingman-daemon status')
+  await until('C registers again with the newer daemon', async () => (await hello()).sessions === 2)
+  assert.equal(await status(urlC), 200, 'the URL of the older session works with the newer daemon')
+  assert.equal(await status(URL_RE.exec(sf.content[0].text)[0]), 200, 'the URL of the newer session works')
+  assert.ok(!daemons().includes(old), 'the older daemon exited')
+  const [newer] = daemons()
+  await sleep(1500)
+  assert.deepEqual(daemons(), [newer], 'one daemon, and it stays: an older session starts the newest copy too')
+  await until('the ASR backend runs again', async () => asrs().length === 1 && await listening(asrPort))
+  assert.ok(!(await f.call('stop')).isError)
+  console.log('ok: a session with a newer daemon replaces the older daemon; the older session registers again')
+
+  // A backend that a person started with the exact configured command line: the daemon adopts it and stops it.
+  // The TTS backend of the test has a different command line: it keeps running.
+  assert.ok(!(await c.call('stop')).isError)
+  await daemonGone('the last stop')
+  assert.deepEqual(asrs(), [], 'the daemon stopped the ASR backend')
+  byHand = spawn(asrCmd[0], asrCmd.slice(1), { stdio: 'ignore', detached: true })
+  await until('the hand-started ASR backend listens', () => listening(asrPort))
+  const stoppedAt = Date.now()
+  assert.ok(!(await c.call('start')).isError)
+  assert.ok(!(await c.call('stop')).isError)
+  assert.deepEqual(sessionFiles(), [], 'sockets and url files removed, also those of the killed session')
+  await daemonGone('the last stop')
+  assert.ok(Date.now() - stoppedAt < GRACE + 3000, 'the daemon exits within the grace and the backend stop')
+  assert.equal(await listening(port), false, 'port released')
+  assert.equal(fs.existsSync(path.join(DATA, 'daemon.sock')), false, 'the control socket is removed')
+  await until('the adopted ASR backend is stopped', async () => byHand.exitCode !== null || byHand.signalCode !== null)
+  assert.equal(await listening(ttsPort), true, 'a backend with a different command line keeps running')
+  console.log('ok: after the last stop and the grace, the daemon exits and stops the backends that run its commands')
+
+  assert.ok(!(await c.call('start')).isError)
+  await until('the daemon starts the ASR backend', () => listening(asrPort))
+  c.child.stdin.end()  // Claude Code ends the server without the stop tool
+  await endsClean(c, 'stdin end')
+  console.log('ok: the server stops and exits when its client goes away')
+
+  // No daemon runs, and a different program holds the port: its URL would reach that program.
+  const other = net.createServer(s => s.destroy())
+  await new Promise(resolve => other.listen(port, '127.0.0.1', resolve))
+  const taken = await b.call('start')
+  other.close()
+  assert.equal(taken.isError, true, 'start fails when a different program holds the port')
+  assert.match(taken.content[0].text, new RegExp(`port ${port} .*in use by another program`), 'the error names the port')
+  assert.doesNotMatch(taken.content[0].text, /not wingman/, 'the holder can be wingman from another install')
+  assert.deepEqual(sessionFiles(), [], 'a failed start leaves no files')
+  assert.deepEqual(daemons(), [], 'no daemon stays')
+  console.log('ok: start fails when a different program holds the port')
+
+  // The port comes free a moment later, as when a daemon is in its exit: start binds it on a later try.
+  const brief = net.createServer(s => s.destroy())
+  await new Promise(resolve => brief.listen(port, '127.0.0.1', resolve))
+  setTimeout(() => brief.close(), 200)
+  const late = await b.call('start')
+  assert.ok(!late.isError, late.content[0].text)
+  assert.equal(await status(URL_RE.exec(late.content[0].text)[0]), 200, 'the page works after the later try')
+  assert.ok(!(await b.call('stop')).isError)
+  console.log('ok: start tries the port again before it fails')
+
+  // A daemon in its exit has closed daemon.sock and still stops its backends, so it holds the port.
+  // A session that starts now must get the next daemon, and the old daemon must not remove the socket of the next one.
+  // A connect would restart the grace, so watch the socket file: the exit removes it first.
+  await until('the daemon starts its exit', () => daemons().length === 1 && !fs.existsSync(path.join(DATA, 'daemon.sock')), GRACE + 3000)
+  const next = await b.call('start')
+  assert.ok(!next.isError, next.content[0].text)
+  await sleep(1500)  // the old daemon ends its exit
+  assert.equal(daemons().length, 1, 'one daemon')
+  assert.ok(await hello(), 'the next daemon still answers on daemon.sock')
+  const sd = await d.call('start')
+  assert.ok(!sd.isError, sd.content[0].text)
+  assert.equal((await hello()).sessions, 2, 'a further session registers with the next daemon')
+  assert.ok(!(await d.call('stop')).isError)
+  assert.ok(!(await b.call('stop')).isError)
+  console.log('ok: a session that starts while a daemon exits gets the next daemon; its socket stays')
+
+  // Two start calls at the same time: one session, and both calls get its URL.
+  const [s1, s2] = await Promise.all([b.call('start'), b.call('start')])
+  assert.ok(!s1.isError, s1.content[0].text)
+  assert.equal(s2.content[0].text, s1.content[0].text, 'the second call gets the result of the first')
+  assert.equal(sockets().length, 1, 'one socket')
+  assert.ok(!(await b.call('stop')).isError)
+  console.log('ok: two start calls at the same time make one session')
+
+  // The daemon reads config.json when it starts: each check below that changes it waits for the daemon to exit.
+  await daemonGone('before a config change')
+  // A stop while start waits for a backend: start must not write the url file of a session that ended.
+  // The TTS URL accepts connections and never answers, so the backend check waits for its 2 s timeout.
+  const silent = net.createServer(() => {})
+  await new Promise(resolve => silent.listen(0, '127.0.0.1', resolve))
+  const cfg0 = JSON.parse(fs.readFileSync(path.join(DATA, 'config.json'), 'utf8')), cfgText0 = JSON.stringify(cfg0)
+  fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({ ...cfg0, tts: { ...cfg0.tts, url: `http://127.0.0.1:${silent.address().port}` } }))
+  const starting = b.call('start')
+  await sleep(1200)
+  assert.ok(!(await b.call('stop')).isError)
+  // The daemon exits while its check of the TTS URL still waits; the ASR backend makes its exit last past that wait.
+  assert.match(execFileSync(process.execPath, [WINGMAN_DAEMON, 'stop', DATA]).toString(), /stopped/, 'wingman-daemon stop')
+  const cut = await starting
+  fs.writeFileSync(path.join(DATA, 'config.json'), cfgText0)
+  assert.equal(cut.isError, true, 'start reports that the session was stopped')
+  assert.deepEqual(sessionFiles(), [], 'no url file for a stopped session')
+  await daemonGone('after the stop during start')
+  silent.close()
+  assert.doesNotMatch(daemonLog(), /tts: started/, 'a daemon in its exit starts no backend')
+  assert.deepEqual(asrs(), [], 'no backend after the exit')
+  console.log('ok: a stop during start leaves no url file; a daemon in its exit starts no backend')
+
+  // The configured host is no longer an address of this machine (192.0.2.1 is for documentation only).
+  const cfgText1 = fs.readFileSync(path.join(DATA, 'config.json'), 'utf8')
+  fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({ ...JSON.parse(cfgText1), host: '192.0.2.1' }))
+  const gone = await b.call('start')
+  fs.writeFileSync(path.join(DATA, 'config.json'), cfgText1)
+  assert.equal(gone.isError, true, 'start fails when the host is not an address of this machine')
+  assert.match(gone.content[0].text, /192\.0\.2\.1.*\/wingman:init/, 'the error names the host and points to /wingman:init')
+  assert.deepEqual(sessionFiles(), [], 'a failed start leaves no files')
+  assert.deepEqual(daemons(), [], 'no daemon stays')
+  console.log('ok: start explains a host that is not an address of this machine')
+
+  // A server certificate that expires within 30 days: start says so and points to /wingman:init.
+  const cfgPath = path.join(DATA, 'config.json'), cfgText = fs.readFileSync(cfgPath, 'utf8'), short = path.join(tmp, 'short')
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=short',
+    '-keyout', `${short}-key.pem`, '-out', `${short}.pem`], { stdio: 'ignore' })
+  const cfg = JSON.parse(cfgText)
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tls: { ...cfg.tls, cert: `${short}.pem`, key: `${short}-key.pem` } }))
+  const expiring = await b.call('start')
+  fs.writeFileSync(cfgPath, cfgText)
+  assert.ok(!expiring.isError, expiring.content[0].text)
+  assert.match(expiring.content[0].text, /certificate expires .*\/wingman:init/, 'start reports a certificate that expires soon')
+  // config.json changed back while this daemon runs: a session that starts now is told.
+  const changed = await d.call('start')
+  assert.match(changed.content[0].text, /changed after the wingman daemon started/, 'start reports a config change that the daemon does not use yet')
+  assert.ok(!(await d.call('stop')).isError)
+  assert.ok(!(await b.call('stop')).isError)
+  await daemonGone('after the short certificate')
+  console.log('ok: start reports a server certificate that expires soon, and a config change')
+
+  // config.json `self`: how the session refers to itself. The session reads it at each start.
+  for (const [self, want] of [['model', 'your model name (for example Opus or Sonnet)'], ['Wingman', 'Wingman']]) {
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, self }))
+    const r = await d.call('start')
+    fs.writeFileSync(cfgPath, cfgText)
+    assert.ok(r.content[0].text.split('\n').includes(`Refer to yourself as: ${want}.`), `self ${self}: ${r.content[0].text}`)
+    assert.ok(!(await d.call('stop')).isError)
+  }
+  console.log('ok: start gives how the session refers to itself')
+
+  // A stream through the daemon ends when its upstream ends: the page learns that the session or the TTS stream is gone.
+  assert.ok(!(await b.call('start')).isError)
+  const [, idD, tokD] = URL_RE.exec((await d.call('start')).content[0].text)
+  const evD = stream(`${base}/${idD}/events?t=${tokD}`)
+  await until('the events of D open through the daemon', () => evD.status === 200)
+  await fetch(`http://127.0.0.1:${ttsPort}/mode?s=${idD}&audio=die`, { method: 'POST' })
+  const auD = stream(`${base}/${idD}/audio?t=${tokD}`)
+  await until('the TTS stream breaks: the audio stream of the page ends', () => auD.closed, 3000)
+  await fetch(`http://127.0.0.1:${ttsPort}/mode?s=${idD}&audio=500`, { method: 'POST' })
+  assert.equal(await status(`${base}/${idD}/audio?t=${tokD}`), 502, 'a TTS error is an error status, not audio')
+  assert.ok(!(await d.call('stop')).isError)
+  await until('D stops: its events stream through the daemon ends', () => evD.closed, 3000)
+  assert.ok(!(await b.call('stop')).isError)
+  console.log('ok: a stream through the daemon ends when its upstream ends')
+
+  // A backend that ends by itself: the daemon starts it again. After 6 ends in 5 minutes it gives up, and the page shows an error.
+  const [, idR, tokR] = URL_RE.exec((await d.call('start')).content[0].text)
+  await until('the ASR backend listens', () => listening(asrPort))
+  // First a new daemon, which adopts the running ASR backend: an adopted backend is watched too.
+  const [dOld] = daemons()
+  process.kill(dOld, 'SIGKILL')
+  await until('a new daemon, and the session registered again', async () => daemons().length === 1 && !daemons().includes(dOld) && (await hello())?.sessions === 1)
+  await sleep(500)  // the check of the backends after the register
+  const evR = sse(`${base}/${idR}/events?t=${tokR}`)
+  let pid = asrs()[0]
+  process.kill(pid, 'SIGKILL')
+  await until('the daemon starts the ASR backend again', async () => asrs().length === 1 && asrs()[0] !== pid && await listening(asrPort))
+  assert.equal((await request(`${base}/${idR}/utt?t=${tokR}`, { method: 'POST', body: 'RIFF' })).status, 204, '/utt works again')
+  for (let i = 2; i <= 6; i++) {
+    pid = asrs()[0]
+    process.kill(pid, 'SIGKILL')
+    if (i < 6) await until(`start ${i} of the ASR backend`, () => asrs().length === 1 && asrs()[0] !== pid)
+  }
+  await until('the page gets an error', () => evR.data().some(e => e.kind === 'error' && /^asr: the backend ended 6 times/.test(e.text)))
+  await sleep(2500)
+  assert.deepEqual(asrs(), [], 'the daemon does not start the backend again after it gave up')
+  evR.req.destroy()
+  assert.ok(!(await d.call('stop')).isError)
+  await daemonGone('after the restarts')
+  // The backend that the exit stops is not started again.
+  assert.ok(!(await d.call('start')).isError)
+  await until('the ASR backend runs', () => asrs().length === 1)
+  assert.ok(!(await d.call('stop')).isError)
+  await daemonGone('after the stop')
+  await sleep(1500)
+  assert.deepEqual(asrs(), [], 'no backend starts again after the exit of the daemon')
+  console.log('ok: the daemon starts a backend again that ended by itself, and gives up after 6 ends')
+
+  // A signal ends the server: a terminal hangup reaches it, because it shares the process group of claude.
+  // With two signals and stdin end together, the cleanup runs once and completes.
+  for (const [s, end, what] of [
+    [d, () => d.child.kill('SIGTERM'), 'SIGTERM'],
+    [e, () => { e.child.kill('SIGHUP'); e.child.kill('SIGTERM'); e.child.stdin.end() }, 'SIGHUP, SIGTERM and stdin end'],
+  ]) {
+    assert.ok(!(await s.call('start')).isError)
+    await until('the daemon starts the ASR backend', () => listening(asrPort))
+    end()
+    await endsClean(s, what)
+  }
+  console.log('ok: a signal stops the server; the cleanup runs once')
+
+  // A daemon whose session ended before it connected: the grace runs from the start, so it exits by itself.
+  const lone = spawn(process.execPath, [path.join(DATA, 'daemon', `daemon-v${VERSION}.mjs`), DATA, PLUGIN],
+    { stdio: 'ignore', env: { ...process.env, WINGMAN_GRACE_MS: String(GRACE) } })
+  await until('the lone daemon listens', () => fs.existsSync(path.join(DATA, 'daemon.sock')))
+  await until('the lone daemon exits after the grace', () => lone.exitCode !== null, GRACE + 3000)
+  assert.equal(lone.exitCode, 0)
+  console.log('ok: a daemon that no session connects to exits after the grace')
+} finally {
+  for (const s of all) s.child.kill('SIGKILL')
+  tts.kill('SIGKILL')
+  byHand?.kill('SIGKILL')
+  // the daemons and fake backends that this test started, directly or through wingman: their command lines hold the temp path
+  for (const p of procs()) if (p.args.includes(tmp) && p.pid !== process.pid) try { process.kill(p.pid, 'SIGKILL') } catch {}
+  fs.rmSync(tmp, { recursive: true, force: true })
+}

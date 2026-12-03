@@ -1,0 +1,13 @@
+{
+  "name": "wingman",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Voice channel for Claude Code: a token-gated LAN page, local ASR and TTS",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.0"
+  }
+}
