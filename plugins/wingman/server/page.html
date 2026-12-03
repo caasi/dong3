@@ -169,6 +169,7 @@ es.onerror=()=>{ if(es.readyState===EventSource.CLOSED) ended(); else eventsLink
 es.onopen=()=>{ log.querySelectorAll('[data-from=server]').forEach(d=>d.remove()); eventsLink.back() };
 es.onmessage=e=>{const m=JSON.parse(e.data);
   if(m.kind==='end'){ ended(); return }
+  if(m.kind==='title'){ document.title=m.title+' - wingman'; document.querySelector('.name').textContent='wingman: '+m.title; return }
   if(m.kind==='paste-clear'){ if(paste.value===m.text) paste.value='';
     for(const n of m.files||[]) [...dropped.children].find(li=>li.textContent===n)?.remove();
     if(m.text||m.files?.length) add('dbg','(Claude read the drop zone)'); return }

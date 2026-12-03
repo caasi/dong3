@@ -105,14 +105,16 @@ If a backend that the daemon started or uses ends by itself, the daemon starts i
 
    If you installed wingman from a different marketplace, use its name after `@`. `claude plugin list` shows it.
 
-2. Run `/wingman:start`, or `/wingman:start <name>` to give the session a name. Claude shows the URL of the page. The URL is also in `sessions/<id>.url` in the plugin data directory, readable only by you.
+2. Run `/wingman:start`. Claude shows the URL of the page. The URL is also in `sessions/<id>.url` in the plugin data directory, readable only by you.
 3. Open the URL in the browser of the voice device. Allow the microphone. Click the page once, so that the browser plays sound.
 4. Speak, or type in the terminal. While wingman runs, Claude answers on the page also when you type in the terminal.
 5. To stop the page, run `/wingman:stop`.
 
 ## Several sessions
 
-Each Claude Code session that runs `/wingman:start` gets its own URL, `https://<host>:<port>/<id>/?t=<token>`, on the same port. Open each URL in its own browser tab. The page shows the name of the session in the tab title and in its header. The default name is the name of the working directory of the session.
+Each Claude Code session that runs `/wingman:start` gets its own URL, `https://<host>:<port>/<id>/?t=<token>`, on the same port. Open each URL in its own browser tab. The page shows the title of the Claude Code session in the tab title and in its header. When the session title changes, also after `/rename`, the page changes it within a few seconds, with no reload. wingman reads the title from the transcript of the session. Until the transcript has a title, wingman uses the tmux pane title, where Claude Code writes its title. A session does not need tmux. Without either, it uses the name of the working directory.
+
+Note: the transcript is an internal file of Claude Code, with no documentation. If a version of Claude Code changes it, the page shows the tmux pane title or the name of the working directory. wingman finds the transcript by the session id that the server got at its start. If a command gives the session a new id without a restart of the server, the page can keep the old title. This was not tested.
 
 Only the visible tab listens. When you change to the tab of a different session, that session hears you. The tab does not need the focus, so you can look at the terminal while you talk.
 
@@ -154,7 +156,7 @@ node <plugin directory>/bin/wingman-daemon stop ~/.claude/plugins/data/wingman-c
 - **Barge-in.** If you speak while Claude speaks, the speech stops.
 - **Drop zone.** A text box with no send button. This is intentional: put logs, links or notes there, then tell Claude about them. Claude reads the box with the `read_paste` tool, and the box becomes empty.
 - **Files in the drop zone.** Drag a file to the drop zone, or paste one, for example a screenshot. The page sends the file to the session, and shows its name below the box. `read_paste` gives Claude the path of each file. The session keeps the files in `drops/<id>/` in the data directory until it stops. The limit is 20 MB for each file. For a larger file, the page shows a message: send that file another way, for example with Taildrop, `scp` or a shared folder.
-- **Name.** The name of the session is in the tab title and at the top of the page.
+- **Title.** The title of the session is in the tab title and at the top of the page.
 - **Replies.** The newest message is at the top. A reply that needs your attention shows in amber with an `ATTENTION` label.
 - **Errors.** An error shows in red with an `ERROR` label and a stop sign, and plays the ALERT sound. Errors come from wingman (for example a lost stream or a backend that does not start again) and from Claude (a reply that says that something failed).
 - **Connection.** If the audio stream or the message stream breaks, for example while a backend or the daemon starts again, the page connects again by itself. It shows a small line when the stream is lost and one when it is back. The TTS backend sends silence at least every 15 seconds, so an audio stream with no data for 20 seconds is lost too. If a stream stays lost for 60 seconds, the page shows an error.

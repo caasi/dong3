@@ -14,7 +14,7 @@ The page records speech. A local ASR (automatic speech recognition) backend chan
 ## Start and stop
 
 - The wingman server is idle until the user runs `/wingman:start`. Call the `start` tool only when the user asks.
-- If the user gives a name for the session, give it to the `start` tool as `name`. The page shows the name, so the user can tell the tabs of different sessions apart.
+- The page shows the title of this session, the one that Claude Code shows, so the user can tell the tabs of different sessions apart. When the title changes, the page changes it too.
 - Call the `stop` tool when the user asks to stop.
 - Each session has its own page and token. Several sessions on one machine can run wingman at the same time.
 - The first start also starts the wingman daemon. The daemon holds the port for all sessions and starts the backends. It exits about 10 seconds after the last session stops, and stops the backends. `/wingman:stop` gives the command that stops it at once.

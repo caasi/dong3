@@ -19,10 +19,12 @@ import http from 'node:http'
 import net from 'node:net'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { pipeline } from 'node:stream'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -72,13 +74,56 @@ const HISTORY_BYTES = 20 * 1024 * 1024  // also a size limit: replies can carry 
 function broadcast(event) {
   if (!running) return
   event.at = Date.now()  // the send time: kept in the history, so a replayed message shows its original time
-  if (event.kind !== 'paste-clear') {  // an action on the drop zone, not a message to show again
+  if (event.kind !== 'paste-clear' && event.kind !== 'title') {  // actions on the page, not messages to show again
     const h = running.history
     h.push(event)
     h.bytes = (h.bytes || 0) + JSON.stringify(event).length
     while (h.length > HISTORY || h.bytes > HISTORY_BYTES) h.bytes -= JSON.stringify(h.shift()).length
   }
   for (const res of running.listeners) res.write(sse(event))
+}
+
+// The page shows the title of this Claude Code session, and follows it: Claude Code changes it, and so does /rename.
+// Claude Code keeps it in its transcript and writes it to the terminal title, which tmux keeps as the pane title.
+// The transcript is the source; the session need not run in tmux. The transcript is an internal format with
+// no documentation, so each step may fail and fall through to the next.
+// ponytail: polls every TITLE_MS and reads the last TITLE_TAIL bytes; Claude Code can write no title line in
+// that tail for a long stretch, so the last title the transcript gave stays until it gives a new one.
+const TITLE_MS = 2000, TITLE_TAIL = 512 * 1024
+let transcript, kept = null
+function fromTranscript() {
+  const sid = process.env.CLAUDE_CODE_SESSION_ID
+  if (!sid) return null
+  if (!transcript) {  // Claude Code can write the file after this server starts: look again on each poll
+    const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects')
+    transcript = fs.readdirSync(root).map(d => path.join(root, d, `${sid}.jsonl`)).find(f => fs.existsSync(f))
+  }
+  if (!transcript) return null
+  const fd = fs.openSync(transcript, 'r')
+  try {
+    const size = fs.fstatSync(fd).size, n = Math.min(size, TITLE_TAIL), b = Buffer.alloc(n)
+    fs.readSync(fd, b, 0, n, size - n)
+    let ai = null
+    for (const line of b.toString('utf8').split('\n').reverse()) {
+      if (!line.includes('-title"')) continue
+      let r; try { r = JSON.parse(line) } catch { continue }  // the first line of the tail can be cut
+      if (r.type === 'custom-title' && r.customTitle) return kept = String(r.customTitle)  // a name the user gave wins
+      if (r.type === 'ai-title' && r.aiTitle) ai ??= String(r.aiTitle)
+    }
+    return kept = ai ?? kept
+  } finally { fs.closeSync(fd) }
+}
+// Claude Code puts a status glyph and a space before the title. Before the session has a title, the pane
+// shows "Claude Code", or the host name when Claude Code did not set it: neither tells two sessions apart.
+async function fromTmux() {
+  if (!process.env.TMUX_PANE) return null
+  const { stdout } = await promisify(execFile)('tmux', ['display-message', '-p', '-t', process.env.TMUX_PANE, '#T'], { timeout: 1000 })
+  const t = stdout.replace(/^[^\p{L}\p{N}\s]+\s+/u, '').trim()
+  return ['Claude Code', os.hostname(), os.hostname().split('.')[0]].includes(t) ? null : t || null
+}
+async function sessionTitle() {
+  for (const f of [fromTranscript, fromTmux]) { try { const t = await f(); if (t) return t } catch {} }
+  return path.basename(process.cwd())
 }
 
 // Images for a reply come from files only: the session never fetches a URL. The page shows them in an
@@ -177,6 +222,7 @@ async function handle(req, res) {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
     res.write(': open\n\n')
     for (const event of running.history) res.write(sse({ ...event, replay: true }))  // the page plays no cue for these
+    res.write(sse({ kind: 'title', title: running.name }))  // it can have changed while the page was away
     running.listeners.add(res)
     const ping = setInterval(() => res.write(': ping\n\n'), 15000)
     req.on('close', () => { clearInterval(ping); running?.listeners.delete(res) })
@@ -336,7 +382,7 @@ async function relink(r) {
 
 // --- start and stop
 
-async function start(name) {
+async function start() {
   if (running) return `wingman is already running: ${running.url}`
   if (!DATA) throw new Error('wingman has no data directory (WINGMAN_DATA is empty).')
   let cfg
@@ -355,8 +401,9 @@ async function start(name) {
   if (err) throw err
   const token = crypto.randomBytes(16).toString('hex')
   const r = running = {
-    id, token, name: name || path.basename(process.cwd()), cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
+    id, token, name: await sessionTitle(), cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
   }
+  r.titles = setInterval(async () => { const t = await sessionTitle(); if (running === r && t !== r.name) { r.name = t; broadcast({ kind: 'title', title: t }) } }, TITLE_MS)
 
   let reply
   try { reply = await link(r) } catch (e) { await stop(); throw e }
@@ -388,6 +435,7 @@ async function stop() {
   if (!running) return 'wingman is not running.'
   const r = running
   running = null
+  clearInterval(r.titles)
   pasted = ''
   dropped = []
   r.ctl?.destroy()  // the daemon removes the route at once, before the app closes
@@ -407,7 +455,7 @@ const TOOLS = [{
   description: 'Start the wingman voice page of this session and return its URL. Call it only when the user asks (/wingman:start).',
   inputSchema: {
     type: 'object',
-    properties: { name: { type: 'string', description: 'A name for this session, shown in the tab title and the header of the page. Leave it out to use the name of the working directory.' } },
+    properties: {},
   },
 }, {
   name: 'stop',
@@ -438,8 +486,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
   const name = req.params.name
   const text = t => ({ content: [{ type: 'text', text: t }] })
   try {
-    if (name === 'start') return text(await (starting ??= start(req.params.arguments?.name).finally(() => { starting = null })))
-    if (name === 'stop') return text(await stop())
+    if (name === 'start') return text(await (starting ??= start().finally(() => { starting = null })))
+    if (name === 'stop') { await starting?.catch(() => {}); return text(await stop()) }  // a start in flight sets running late
     if (!running) return { ...text('wingman is not running. Ask the user to run /wingman:start.'), isError: true }
     if (name === 'read_paste') {
       const t = pasted, files = dropped

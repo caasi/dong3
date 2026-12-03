@@ -1,10 +1,10 @@
 ---
-description: Start the wingman voice page of this session (HTTPS on the LAN) and show its URL. Optional argument - a name for the session
+description: Start the wingman voice page of this session (HTTPS on the LAN) and show its URL
 ---
 
 # /wingman:start
 
-Call the `start` tool of the wingman MCP server. If the user gave a name after the command (`$ARGUMENTS`), give it as the `name` argument. Without a name, leave out `name`: the tool uses the name of the working directory. The name shows in the tab title and the header of the page, so the user can tell the tabs of different sessions apart.
+Call the `start` tool of the wingman MCP server. The page shows the title of this Claude Code session in the tab title and in its header, so the user can tell the tabs of different sessions apart. When the session title changes, also after `/rename`, the page changes it too.
 
 Show the URL that the tool returns to the user, as plain text. The URL holds the token, so show it only in this session. Also show every other note line of the result, for example the lines about the backends, a line about the server certificate, and a line about a changed `config.json`.
 
