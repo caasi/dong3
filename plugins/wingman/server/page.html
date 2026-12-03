@@ -229,13 +229,23 @@ function wav16(samples){
   w(36,'data'); v.setUint32(40,samples.length*2,true);
   samples.forEach((x,i)=>v.setInt16(44+i*2,Math.max(-1,Math.min(1,x))*32767,true)); return b;
 }
-async function listen(){
-  const stream=mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:false,channelCount:1}});
+const AUDIO={audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:false,channelCount:1}};
+let src, tap;
+async function takeMic(){
+  const stream=await navigator.mediaDevices.getUserMedia(AUDIO);
   if(over){ stream.getTracks().forEach(t=>t.stop()); return }  // the session stopped while the permission prompt was open
-  const src=ctx.createMediaStreamSource(stream);
+  mic?.getTracks().forEach(t=>t.stop()); src?.disconnect();
+  mic=stream; src=ctx.createMediaStreamSource(stream); src.connect(tap);
+}
+// Safari lets one tab capture at a time. The tab that lost the mic keeps a live but muted track,
+// and Safari does not unmute it when the tab is shown again: take the mic again.
+document.addEventListener('visibilitychange',()=>{
+  if(visible()&&!over&&mic?.getTracks().some(t=>t.muted||t.readyState==='ended')) takeMic().catch(e=>add('error','mic: '+e)) });
+async function listen(){
   const code=`registerProcessor('tap',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0]);return true}})`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
-  const tap=new AudioWorkletNode(ctx,'tap'); src.connect(tap);
+  tap=new AudioWorkletNode(ctx,'tap');
+  await takeMic();
   const step=ctx.sampleRate/16000, per=16000*FRAME_MS/1000;
   let acc=[], frame=[], floor=0.003, silent=0;
   tap.port.onmessage=e=>{ if(over) return;  // a stopped track can still deliver frames
