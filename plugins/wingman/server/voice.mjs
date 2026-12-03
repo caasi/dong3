@@ -373,6 +373,10 @@ async function stop() {
   pasted = ''
   dropped = []
   r.ctl?.destroy()  // the daemon removes the route at once, before the app closes
+  // Not in the history. The token never works again, so each open page must tell the user to close it.
+  // A client that does not read must not hold up the stop: wait at most 1 s for the writes.
+  const told = [...r.listeners].map(res => new Promise(done => res.end(sse({ kind: 'end' }), done)))
+  await Promise.race([Promise.all(told), sleep(1000)])
   fs.rmSync(path.join(SESSIONS, `${r.id}.url`), { force: true })
   fs.rmSync(path.join(DROPS, r.id), { recursive: true, force: true })
   await closeServer(r.app)

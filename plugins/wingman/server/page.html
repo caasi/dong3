@@ -50,6 +50,12 @@ button:hover{background:var(--hud);color:var(--bg);text-shadow:none}
 #paste:hover{background:var(--code-bg)}
 #paste:focus{border-style:solid;outline:2px solid var(--amber);outline-offset:2px}
 #paste::placeholder{color:var(--muted);opacity:1}
+/* After the session stops (ended() in the script) the controls do nothing, so they must look inert.
+   accent-color and the label colors hide the browser's own disabled look. Keep the focus outline. */
+.opt:has(:disabled),.thr:has(:disabled){opacity:.4;cursor:not-allowed}
+.opt :disabled,.thr :disabled{cursor:not-allowed}
+#paste:read-only{border-color:var(--line);opacity:.6}
+#paste:read-only:hover{background:transparent}
 #dropped{margin:.4rem 0 0;padding:0;list-style:none;font-size:.85em;color:var(--hud);overflow-wrap:anywhere}
 #dropped:empty{display:none}
 #dropped li::before{content:'▪ '}
@@ -123,7 +129,7 @@ const visible=()=>document.visibilityState==='visible';
 const md=s=>DOMPurify.sanitize(marked.parse(s));
 // at: the time the server sent the message; the page's own lines use the time of the page.
 // An error needs the user as much as an alert reply does: it plays ALERT, except in the replayed history (quiet).
-const add=(cls,text,at=Date.now(),quiet=false)=>{const d=document.createElement('div');d.className=cls;
+const add=(cls,text,at=Date.now(),quiet=false)=>{ if(over) return; const d=document.createElement('div');d.className=cls;
   if(cls==='reply') d.innerHTML=md(text); else d.textContent=text;
   const w=new Date(at), t=document.createElement('time'), p2=n=>String(n).padStart(2,'0');
   t.className='t'; t.dateTime=w.toISOString(); t.title=w.toLocaleString(); t.textContent=[w.getHours(),w.getMinutes(),w.getSeconds()].map(p2).join(':');  // HH:MM:SS, 24-hour
@@ -133,15 +139,33 @@ const add=(cls,text,at=Date.now(),quiet=false)=>{const d=document.createElement(
 // line each; only a loss that lasts LOST_MS is an error, because then the user must act.
 const LOST_MS=60000;
 const watchLoss=(what,hint)=>{ let lost=false, timer; return {
-  lost(){ if(lost) return; lost=true; add('dbg',`(${what} lost, reconnecting)`); timer=setTimeout(()=>add('error',`${what} still lost after 60 s: ${hint}`),LOST_MS) },
-  back(){ if(!lost) return; lost=false; clearTimeout(timer); add('dbg',`(${what} reconnected)`) } } };
+  lost(){ if(lost) return; lost=true; add('dbg',`(${what} lost, reconnecting)`); timer=later(()=>add('error',`${what} still lost after 60 s: ${hint}`),LOST_MS) },
+  back(){ if(!lost) return; lost=false; cancel(timer); add('dbg',`(${what} reconnected)`) } } };
 const audioLink=watchLoss('audio','check the TTS service'), eventsLink=watchLoss('events','check that the Claude Code session still runs');
 // EventSource reconnects by itself, also while a new wingman daemon starts; it gives up only on an HTTP error.
 const es=new EventSource(q('events'));
-es.onerror=()=>{ if(es.readyState===EventSource.CLOSED) st.textContent='session ended, reload'; else eventsLink.lost() };
+// The session stopped (the stop tool, or Claude Code exited). Its token never works again, so a reload cannot help:
+// stop the microphone and the streams, and tell the user to close the tab.
+// After the stop, add(), status() and playCue() write nothing: work that finishes late (a request, a timer, a
+// reconnect) cannot bury the stop line. Guards elsewhere only stop work: requests, the mic, the reconnect loop.
+let over=false, mic;
+const status=t=>{ if(!over) st.textContent=t };
+// The same gate for timers: none starts after the stop, and ended() clears those that wait.
+// Cancel a later() timer with cancel(), so that the set holds only the timers that wait.
+const timers=new Set(), later=(f,ms)=>{ if(over) return; const t=setTimeout(()=>{ timers.delete(t); f() },ms); timers.add(t); return t },
+  cancel=t=>{ clearTimeout(t); timers.delete(t) };
+function ended(){ if(over) return;
+  status('session stopped: close this tab');
+  add('error','This wingman session stopped. Close this tab. Run /wingman:start in Claude Code for a new URL.');
+  over=true; timers.forEach(clearTimeout); es.close(); mic?.getTracks().forEach(t=>t.stop()); meter.style.width=0;
+  // readOnly, not disabled: text left in the drop zone stays selectable, and a dropped file does not open in the tab.
+  ptt.disabled=half.disabled=thr.disabled=true; paste.readOnly=true; paste.placeholder='';
+ }
+es.onerror=()=>{ if(es.readyState===EventSource.CLOSED) ended(); else eventsLink.lost() };
 // Each connect starts with the history of the session (replay: true). Remove the old copies first, so a reconnect shows each message once.
 es.onopen=()=>{ log.querySelectorAll('[data-from=server]').forEach(d=>d.remove()); eventsLink.back() };
 es.onmessage=e=>{const m=JSON.parse(e.data);
+  if(m.kind==='end'){ ended(); return }
   if(m.kind==='paste-clear'){ if(paste.value===m.text) paste.value='';
     for(const n of m.files||[]) [...dropped.children].find(li=>li.textContent===n)?.remove();
     if(m.text||m.files?.length) add('dbg','(Claude read the drop zone)'); return }
@@ -161,14 +185,15 @@ const speaking=()=>next>ctx.currentTime;
 const RATE=24000, LEAD=1.0;
 // The TTS sends silence at least every 15 s (backends/tts.py), so a stream with no bytes for WATCHDOG_MS hangs: abort it.
 const RETRY_MS=2000, WATCHDOG_MS=20000;
-// The stream breaks while the TTS or the wingman daemon restarts: connect again, until the session is gone (403, 404).
+// The stream breaks while the TTS or the wingman daemon restarts: connect again, until ended(). Only the event stream
+// decides that the session is gone: an audio error, also a 404 from a failed proxy request, is a lost stream.
 async function play(){
-  for(;;){ const ac=new AbortController(); let wd; const kick=()=>{ clearTimeout(wd); wd=setTimeout(()=>ac.abort(),WATCHDOG_MS) };
+  while(!over){ const ac=new AbortController(); let wd; const kick=()=>{ clearTimeout(wd); wd=setTimeout(()=>ac.abort(),WATCHDOG_MS) };
     try{ kick(); const r=await fetch(q('audio'),{signal:ac.signal});
-      if(r.status===403||r.status===404){ clearTimeout(wd); add('error','audio: session ended, reload'); return }
       if(r.ok){ audioLink.back(); await pump(r.body.getReader(),kick) } }catch{}
     clearTimeout(wd); audioLink.lost();
-    await new Promise(t=>setTimeout(t,RETRY_MS)) }
+    // ended() clears this wait, and then the promise never settles: play() stays pending, and nothing follows the loop.
+    if(!over) await new Promise(t=>later(t,RETRY_MS)) }
 }
 async function pump(r,kick){ let rest=new Uint8Array(0);
   for(;;){const {value,done}=await r.read(); if(done) return; kick();
@@ -199,15 +224,16 @@ function wav16(samples){
   samples.forEach((x,i)=>v.setInt16(44+i*2,Math.max(-1,Math.min(1,x))*32767,true)); return b;
 }
 async function listen(){
-  const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:false,channelCount:1}});
+  const stream=mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:false,channelCount:1}});
+  if(over){ stream.getTracks().forEach(t=>t.stop()); return }  // the session stopped while the permission prompt was open
   const src=ctx.createMediaStreamSource(stream);
   const code=`registerProcessor('tap',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0]);return true}})`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
   const tap=new AudioWorkletNode(ctx,'tap'); src.connect(tap);
   const step=ctx.sampleRate/16000, per=16000*FRAME_MS/1000;
   let acc=[], frame=[], floor=0.003, silent=0;
-  tap.port.onmessage=e=>{
-    if(!visible()){ if(utt){utt=null; st.textContent=''} voiced=0; acc=[]; return }  // a hidden tab sends nothing
+  tap.port.onmessage=e=>{ if(over) return;  // a stopped track can still deliver frames
+    if(!visible()){ if(utt){utt=null; status('')} voiced=0; acc=[]; return }  // a hidden tab sends nothing
     for(let i=0;i<e.data.length;i+=step) acc.push(e.data[Math.floor(i)]);  // naive decimation to 16 kHz
     while(acc.length>=per){
       frame=acc.splice(0,per);
@@ -219,9 +245,9 @@ async function listen(){
       if(ptt.checked){ if(utt) utt.push(...frame); else keepPre(frame); continue }  // the space key decides, not loudness
       if(!utt){ keepPre(frame);
         voiced=loud?voiced+FRAME_MS:0;
-        if(voiced>=START_MS){utt=pre.flat(); pre=[]; silent=0; st.textContent='Listening…'; bargeIn()} }
+        if(voiced>=START_MS){utt=pre.flat(); pre=[]; silent=0; status('Listening…'); bargeIn()} }
       else { utt.push(...frame); silent=loud?0:silent+FRAME_MS;
-        if(silent>=END_MS){ const s=utt; utt=null; voiced=0; st.textContent='';
+        if(silent>=END_MS){ const s=utt; utt=null; voiced=0; status('');
           if(s.length>=16*(MIN_MS+END_MS)) send(s); } }
     }
   };
@@ -235,7 +261,7 @@ const CUES={
   REPLY:['sine',[[660,.09]],.08,.012],  // one soft beep for an ordinary reply: quiet sine, slow edges
 };
 function playCue(name){
-  if(!ctx) return;
+  if(!ctx||over) return;
   const [wave,segs,v,edge=.002]=CUES[name], vol=v??(wave==='square'?.05:.2);  // a triangle sounds quieter than a square at the same gain
   let t=ctx.currentTime+.01;
   for(const [f,d] of segs){
@@ -246,49 +272,52 @@ function playCue(name){
     t+=d }
 }
 async function send(samples){
-  if(!visible()) return;
-  const t0=performance.now(); st.textContent='Recognizing…';
+  if(over||!visible()) return;
+  const t0=performance.now(); status('Recognizing…');
   let r; try{ r=await fetch(q('utt'),{method:'POST',body:wav16(samples)}) }
-  catch(e){ st.textContent=''; add('error',`ASR: could not send the utterance, it is lost (${e.message})`); return }
+  catch(e){ status(''); add('error',`ASR: could not send the utterance, it is lost (${e.message})`); return }
   if(r.ok) playCue('ACK');
-  st.textContent=r.ok?`(${(samples.length/16000).toFixed(1)}s audio, round trip ${((performance.now()-t0)/1000).toFixed(1)}s)`:'ASR failed '+r.status;
+  status(r.ok?`(${(samples.length/16000).toFixed(1)}s audio, round trip ${((performance.now()-t0)/1000).toFixed(1)}s)`:'ASR failed '+r.status);
 }
 // Push-to-talk: hold the space key. The pre-roll buffer keeps the first word that starts with the key press.
 let utt=null, pre=[], voiced=0;
 // A failed save is tried once more after 2 s, with the text of that moment.
-const savePaste=(retry=true)=>fetch(q('paste'),{method:'POST',body:paste.value}).then(r=>{if(!r.ok) throw Error('HTTP '+r.status)})
-  .catch(e=>retry?setTimeout(savePaste,2000,false):add('error',`paste: not saved (${e.message})`));
-let pasteTimer; paste.oninput=()=>{clearTimeout(pasteTimer); pasteTimer=setTimeout(savePaste,300)};
+const savePaste=(retry=true)=>{ if(over) return;  // a save that was waiting when the session stopped
+  fetch(q('paste'),{method:'POST',body:paste.value}).then(r=>{if(!r.ok) throw Error('HTTP '+r.status)})
+  .catch(e=>retry?later(()=>savePaste(false),2000):add('error',`paste: not saved (${e.message})`)) };
+let pasteTimer; paste.oninput=()=>{cancel(pasteTimer); pasteTimer=later(savePaste,300)};
 // Files (also a pasted screenshot) go to the session as they are. The size is checked here first, so a large file is not sent at all;
 // the session checks it again. The list shows the stored names until Claude reads the drop zone.
 const DROP_MAX=20*1024*1024;
 const tooBig=f=>add('error',`${f.name}: ${(f.size/1048576).toFixed(1)} MB is more than the 20 MB limit of the drop zone. Send this file another way, for example with Taildrop, scp or a shared folder.`);
-async function dropFiles(list){ for(const f of list){
+async function dropFiles(list){ for(const f of list){ if(over) return;  // also a stop during an earlier file of the list
   if(f.size>DROP_MAX){tooBig(f); continue}
   try{ const r=await fetch(q('drop')+'&name='+encodeURIComponent(f.name||'pasted'),{method:'POST',body:f});
     if(r.status===413){tooBig(f); continue}
     if(!r.ok) throw Error('HTTP '+r.status);
-    const li=document.createElement('li'); li.textContent=(await r.json()).name; dropped.append(li) }
+    const name=(await r.json()).name; if(over) return;  // the only page write outside the gate
+    const li=document.createElement('li'); li.textContent=name; dropped.append(li) }
   catch(e){ add('error',`drop zone: ${f.name} not sent (${e.message})`) } } }
 paste.addEventListener('dragover',e=>{ if(e.dataTransfer.types.includes('Files')) e.preventDefault() });
 paste.addEventListener('drop',e=>{ if(!e.dataTransfer.files.length) return; e.preventDefault(); dropFiles(e.dataTransfer.files) });
 paste.addEventListener('paste',e=>{ if(!e.clipboardData.files.length) return; e.preventDefault(); dropFiles(e.clipboardData.files) });
 const keepPre=f=>{pre.push(f); if(pre.length>PRE_MS/FRAME_MS) pre.shift()};
 ptt.checked=localStorage.ptt==='1';
-ptt.onchange=()=>{localStorage.ptt=ptt.checked?'1':'0'; utt=null; voiced=0; st.textContent=''; ptt.blur()};
-const pttKey=e=>e.code==='Space'&&ptt.checked&&e.target!==paste;  // a space typed in the paste box is text
+ptt.onchange=()=>{localStorage.ptt=ptt.checked?'1':'0'; utt=null; voiced=0; status(''); ptt.blur()};
+const pttKey=e=>!over&&e.code==='Space'&&ptt.checked&&e.target!==paste;  // a space typed in the paste box is text
 addEventListener('keydown',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(e.repeat||utt||!ctx||!visible()) return;
-  utt=pre.flat(); pre=[]; st.textContent='Listening… (release Space to send)'; bargeIn() });
+  utt=pre.flat(); pre=[]; status('Listening… (release Space to send)'); bargeIn() });
 addEventListener('keyup',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(!utt) return;
-  const s=utt; utt=null; st.textContent=''; if(s.length>=16*MIN_MS) send(s) });
+  const s=utt; utt=null; status(''); if(s.length>=16*MIN_MS) send(s) });
 
 // The mic starts with the page. Chrome keeps the AudioContext suspended until the first click or key press on the page.
 (async()=>{ try{
   if(navigator.audioSession) navigator.audioSession.type='play-and-record';
   ctx=new AudioContext(); ctx.resume();
-  const wake=()=>ctx.resume().then(()=>{ if(st.textContent.startsWith('Click')) st.textContent='' });
+  const wake=()=>ctx.resume().then(()=>{ if(st.textContent.startsWith('Click')) status('') });
   addEventListener('pointerdown',wake); addEventListener('keydown',wake);
-  play(); await listen(); add('dbg',`mic on, ctx ${ctx.sampleRate} Hz, ${ctx.state}, secure ${isSecureContext}`);
-  if(ctx.state!=='running') st.textContent='Click the page to enable sound';
+  play(); await listen();
+  add('dbg',`mic on, ctx ${ctx.sampleRate} Hz, ${ctx.state}, secure ${isSecureContext}`);
+  if(ctx.state!=='running') status('Click the page to enable sound');
  }catch(e){add('error','start: '+e)}})();
 </script>
