@@ -29,7 +29,8 @@ names=$(printf '%s\n' "$@" "$(hostname)" | sort -u)
 
 new_ca=no
 if [ ! -s ca.pem ] || [ ! -s ca-key.pem ]; then
-  openssl genrsa -out ca-key.pem 2048 2>/dev/null
+  # RSA 3072: NSA's post-quantum advisory PP-26-4956 (December 2026) asks for RSA 3K or P-384 for roots.
+  openssl genrsa -out ca-key.pem 3072 2>/dev/null
   cat > ca.cnf <<'EOF'
 [req]
 distinguished_name = dn
@@ -76,7 +77,7 @@ keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
 subjectAltName = $san
 EOF
-openssl genrsa -out server-key.pem 2048 2>/dev/null
+openssl genrsa -out server-key.pem 3072 2>/dev/null
 chmod 600 server-key.pem  # genrsa keeps the mode of a file that exists
 openssl req -new -key server-key.pem -subj "/CN=wingman $(hostname)" -out server.csr
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -set_serial "0x$(openssl rand -hex 16)" \
