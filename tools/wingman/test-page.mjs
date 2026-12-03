@@ -56,7 +56,7 @@ function fetchStub(url, opts = {}) {
 let es
 const ctx = {
   log, st: {}, paste: el(), dropped: el(), thr: el(), thrv: el(), ptt: el(), half: el(), meter: el(),
-  document: { createElement: el, visibilityState: 'visible' },
+  document: { createElement: el, visibilityState: 'visible', addEventListener() {} },
   location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } },
@@ -85,20 +85,20 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   cues.length = 0
   console.log('ok: a server error plays ALERT, a replayed one does not')
 
-  // A reply from Claude: an error reply has the error frame, renders Markdown, and plays ALERT; it wins over alert.
-  send({ kind: 'reply', text: '**build failed**', level: 'error', alert: true })
-  assert.deepEqual(items[0].classes, ['error'], 'an error reply has the error frame, not the alert frame')
+  // A reply from Claude: an error reply has the error frame, renders Markdown, and plays ALERT.
+  send({ kind: 'reply', text: '**build failed**', level: 'error' })
+  assert.deepEqual(items[0].classes, ['error'], 'an error reply has the error frame')
   assert.equal(items[0].className, 'reply', 'an error reply is a reply: its text is Markdown')
   assert.equal(items[0].innerHTML, '**build failed**', 'the text goes through the Markdown renderer (a pass-through stub here)')
   send({ kind: 'reply', text: 'old failure', level: 'error', replay: true })
   assert.deepEqual(items[0].classes, ['error'], 'a replayed error reply keeps its frame')
   send({ kind: 'reply', text: 'test failed', level: 'error' })
-  assert.deepEqual(items[0].classes, ['error'], 'an error reply without alert has the error frame too')
-  send({ kind: 'reply', text: 'decide', alert: true })
-  assert.deepEqual(items[0].classes, ['alert'])
+  assert.deepEqual(items[0].classes, ['error'], 'a second error reply has the error frame too')
+  send({ kind: 'reply', text: 'decide', level: 'attention' })
+  assert.deepEqual(items[0].classes, ['attention'])
   send({ kind: 'reply', text: 'fine' })
   assert.deepEqual(items[0].classes, [])
-  assert.deepEqual(cues, ['ALERT', 'ALERT', 'ALERT', 'REPLY'], 'error and alert replies play ALERT, a replay plays nothing, an ordinary reply plays REPLY')
+  assert.deepEqual(cues, ['ALERT', 'ALERT', 'ALERT', 'REPLY'], 'error and attention replies play ALERT, a replay plays nothing, an ordinary reply plays REPLY')
   cues.length = 0
   console.log('ok: an error reply has the red frame and plays ALERT, also in the history without a cue')
 

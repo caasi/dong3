@@ -107,18 +107,27 @@ function stream(url) {
 }
 function sse(url) {
   // complete events only: the part after the last blank line can still be arriving
-  const ev = { text: '', data: () => ev.text.split('\n\n').slice(0, -1).filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6))) }
+  // data(): the history and live events; a page also gets the session title at connect and on each change: titles()
+  const all = () => ev.text.split('\n\n').slice(0, -1).filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)))
+  const ev = { text: '', data: () => all().filter(e => e.kind !== 'title'), titles: () => all().filter(e => e.kind === 'title').map(e => e.title) }
   ev.req = https.get(url, { ca: CA }, res => res.on('data', c => ev.text += c))
   ev.req.on('error', () => {})
   return ev
 }
 
 // A minimal MCP client over stdio.
-function session(cwd, server = path.join(PLUGIN, 'server/voice.mjs')) {
+// title: the session title in a fake transcript. The test's own Claude Code session and tmux pane must not leak in.
+function session(cwd, server = path.join(PLUGIN, 'server/voice.mjs'), title) {
   fs.mkdirSync(cwd, { recursive: true })
-  const child = spawn(process.execPath, [server], {
-    cwd, stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200' },
-  })
+  const env = { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude') }
+  delete env.CLAUDE_CODE_SESSION_ID; delete env.TMUX_PANE; delete env.TMUX
+  if (title) {
+    env.CLAUDE_CODE_SESSION_ID = `sid-${path.basename(cwd)}`
+    const dir = path.join(env.CLAUDE_CONFIG_DIR, 'projects', 'p')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, `${env.CLAUDE_CODE_SESSION_ID}.jsonl`), JSON.stringify({ type: 'custom-title', customTitle: title }) + '\n')
+  }
+  const child = spawn(process.execPath, [server], { cwd, stdio: ['pipe', 'pipe', 'inherit'], env })
   let buf = '', id = 0
   const waiting = new Map(), channel = []  // channel: the params of each notifications/claude/channel
   child.stdout.on('data', d => {
@@ -173,7 +182,7 @@ const VERSION = Number(MARK.exec(fs.readFileSync(path.join(PLUGIN, 'server/daemo
 // started by the test, not by wingman, with a command line that is not the configured one: wingman must not stop it.
 // Its own process group, like a backend that wingman starts, so a wrong group kill would reach it.
 const tts = spawn(process.execPath, backend('tts', ttsPort, '0').slice(1), { stdio: 'ignore', detached: true })
-const a = session(path.join(tmp, 'proj-alpha')), b = session(path.join(tmp, 'proj-beta')), c = session(path.join(tmp, 'proj-gamma'))
+const a = session(path.join(tmp, 'proj-alpha')), b = session(path.join(tmp, 'proj-beta'), undefined, 'beta <b>'), c = session(path.join(tmp, 'proj-gamma'), undefined, "a$'b$&c")
 const d = session(path.join(tmp, 'proj-delta')), e = session(path.join(tmp, 'proj-epsilon'))
 const all = [a, b, c, d, e]
 let byHand
@@ -191,7 +200,7 @@ try {
   // Two sessions start at the same time: each finds no daemon and starts one. One binds the port; the other exits.
   fs.mkdirSync(SESSIONS, { mode: 0o755 })  // made by someone else, with a wider mode
   const URL_RE = new RegExp(`https://127\\.0\\.0\\.1:${port}/([0-9a-f]{12})/\\?t=([0-9a-f]{32})`)
-  const [sa, sb] = await Promise.all([a.call('start'), b.call('start', { name: 'beta <b>' })])
+  const [sa, sb] = await Promise.all([a.call('start'), b.call('start')])
   assert.ok(!sa.isError, sa.content[0].text)
   assert.ok(!sb.isError, sb.content[0].text)
   const started = [sa, sb].filter(s => /asr: started/.test(s.content[0].text)).length
@@ -235,7 +244,7 @@ try {
   assert.equal(pageA.status, 200, 'page A with its token')
   assert.equal(pageB.status, 200, 'page B with its token')
   assert.match(pageA.body, /<title>proj-alpha - wingman<\/title>/, 'default name: the base name of the working directory')
-  assert.match(pageB.body, /<title>beta &#60;b&#62; - wingman<\/title>/, 'the name from the start tool, HTML-escaped')
+  assert.match(pageB.body, /<title>beta &#60;b&#62; - wingman<\/title>/, 'the session title from the transcript, HTML-escaped')
   const base = `https://127.0.0.1:${port}`
   assert.equal(await status(`${base}/${idA}/?t=${tokB}`), 403, "the other session's token is refused")
   assert.equal(await status(`${base}/${idB}/?t=${tokA}`), 403, "the other session's token is refused")
@@ -293,20 +302,21 @@ try {
   assert.equal(typeof liveAt, 'number', 'each event carries the time the server sent it')
   assert.equal(reA.data()[0].at, liveAt, 'a replayed event keeps its original time')
   assert.deepEqual(reA.data().map(({ at, ...e }) => e), [
-    { kind: 'reply', text: 'only-for-A', speech: 'spoken-for-A', alert: false, replay: true },
+    { kind: 'reply', text: 'only-for-A', speech: 'spoken-for-A', replay: true },
     { kind: 'user', text: 'typed for A', replay: true },
   ], 'the history of A, in order, marked as replay')
+  assert.deepEqual(reA.titles(), ['proj-alpha'], 'a page gets the session title when it connects; no transcript, no tmux: the working directory')
   assert.ok(!(await a.call('reply', { text: 'live-for-A', speech: 'x' })).isError)
   await until('a live reply after the history', () => reA.data().length === 3)
   assert.equal(reA.data()[2].replay, undefined, 'a live event is not a replay')
   assert.ok(reA.data()[2].at >= liveAt, 'a live event has its own, later time')
   reA.req.destroy()
-  // An error reply carries its level, live and in the history; it wins over alert on the page, so both are kept.
+  // An error reply carries its level, live and in the history.
   const evE = sse(`${base}/${idA}/events?t=${tokA}`)
   await until('the history of A', () => evE.data().length === 3)
-  assert.ok(!(await a.call('reply', { text: 'build failed', speech: 'x', level: 'error', alert: true })).isError)
+  assert.ok(!(await a.call('reply', { text: 'build failed', speech: 'x', level: 'error' })).isError)
   await until('the error reply', () => evE.data().length === 4)
-  assert.deepEqual((({ at, ...e }) => e)(evE.data()[3]), { kind: 'reply', text: 'build failed', speech: 'x', alert: true, level: 'error' }, 'a live error reply has its level')
+  assert.deepEqual((({ at, ...e }) => e)(evE.data()[3]), { kind: 'reply', text: 'build failed', speech: 'x', level: 'error' }, 'a live error reply has its level')
   evE.req.destroy()
   const reE = sse(`${base}/${idA}/events?t=${tokA}`)
   await until('the history with the error reply', () => reE.data().length === 4)
@@ -386,10 +396,10 @@ try {
   assert.equal(fs.existsSync(path.join(DROPS, idA)), false, 'the daemon removes the drop folder of the dead session')
   console.log('ok: a session that dies: its URL is 404 and its files are removed; the other session works')
 
-  const sc = await c.call('start', { name: "a$'b$&c" })
+  const sc = await c.call('start')
   assert.ok(!sc.isError, sc.content[0].text)
   const urlC = URL_RE.exec(sc.content[0].text)[0]
-  assert.ok((await request(urlC)).body.includes('<title>a$&#39;b$&#38;c - wingman</title>'), 'a $ in the name is plain text')
+  assert.ok((await request(urlC)).body.includes('<title>a$&#39;b$&#38;c - wingman</title>'), 'a $ in the title is plain text')
   assert.equal((await drop(idB, tokB, 'note.txt', 'b')).status, 200)
   const stoppedB = await b.call('stop')
   assert.ok(!stoppedB.isError, stoppedB.content[0].text)
@@ -500,7 +510,7 @@ try {
 
   // The daemon reads config.json when it starts: each check below that changes it waits for the daemon to exit.
   await daemonGone('before a config change')
-  // A stop while start waits for a backend: start must not write the url file of a session that ended.
+  // A stop while start waits for a backend: the stop waits for the start, then ends the session, so no url file stays.
   // The TTS URL accepts connections and never answers, so the backend check waits for its 2 s timeout.
   const silent = net.createServer(() => {})
   await new Promise(resolve => silent.listen(0, '127.0.0.1', resolve))
@@ -508,16 +518,18 @@ try {
   fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({ ...cfg0, tts: { ...cfg0.tts, url: `http://127.0.0.1:${silent.address().port}` } }))
   const starting = b.call('start')
   await sleep(1200)
-  assert.ok(!(await b.call('stop')).isError)
+  const stopping = b.call('stop')
   // The daemon exits while its check of the TTS URL still waits; the ASR backend makes its exit last past that wait.
   assert.match(execFileSync(process.execPath, [WINGMAN_DAEMON, 'stop', DATA]).toString(), /stopped/, 'wingman-daemon stop')
-  const cut = await starting
+  const [, stopped] = await Promise.all([starting, stopping])
   fs.writeFileSync(path.join(DATA, 'config.json'), cfgText0)
-  assert.equal(cut.isError, true, 'start reports that the session was stopped')
+  assert.ok(!stopped.isError, stopped.content[0].text)
   assert.deepEqual(sessionFiles(), [], 'no url file for a stopped session')
   await daemonGone('after the stop during start')
   silent.close()
-  assert.doesNotMatch(daemonLog(), /tts: started/, 'a daemon in its exit starts no backend')
+  // The start registers again with the next daemon, which may start the backend: look only at the daemon that exited.
+  const exiting = [...daemonLog().matchAll(/\[(\d+)\] exit requested/g)].at(-1)[1]
+  assert.doesNotMatch(daemonLog(), new RegExp(`\\[${exiting}\\] tts: started`), 'a daemon in its exit starts no backend')
   assert.deepEqual(asrs(), [], 'no backend after the exit')
   console.log('ok: a stop during start leaves no url file; a daemon in its exit starts no backend')
 
