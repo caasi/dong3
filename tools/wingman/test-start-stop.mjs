@@ -521,8 +521,9 @@ try {
   const stopping = b.call('stop')
   // The daemon exits while its check of the TTS URL still waits; the ASR backend makes its exit last past that wait.
   assert.match(execFileSync(process.execPath, [WINGMAN_DAEMON, 'stop', DATA]).toString(), /stopped/, 'wingman-daemon stop')
-  const [, stopped] = await Promise.all([starting, stopping])
+  const [cut, stopped] = await Promise.all([starting, stopping])
   fs.writeFileSync(path.join(DATA, 'config.json'), cfgText0)
+  assert.ok(!cut.isError, `the start ends before the stop: ${cut.content[0].text}`)
   assert.ok(!stopped.isError, stopped.content[0].text)
   assert.deepEqual(sessionFiles(), [], 'no url file for a stopped session')
   await daemonGone('after the stop during start')
