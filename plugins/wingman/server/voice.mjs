@@ -126,6 +126,20 @@ async function sessionTitle() {
   return path.basename(process.cwd())
 }
 
+// /wingman:start tailnet: the page is served on one more address of this machine, chosen by a word.
+// "tailnet" or "tailscale" is the address in the Tailscale range 100.64.0.0/10; any other word is the
+// name of an interface or one of the addresses of this machine.
+const TAILNET = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./
+function address(on) {
+  const ifs = os.networkInterfaces(), all = Object.entries(ifs).flatMap(([name, a]) => a.map(x => ({ name, ...x })))
+  const v4 = all.filter(x => x.family === 'IPv4' && !x.internal)
+  const tailnet = /^(tailnet|tailscale)$/i.test(on)
+  const hit = tailnet ? v4.find(x => TAILNET.test(x.address)) : v4.find(x => x.name === on) ?? all.find(x => x.address === on)
+  if (hit) return hit.address
+  const why = tailnet ? 'this machine has no Tailscale address (100.64.0.0/10) now. Is Tailscale up?' : 'it is not an interface or an address of this machine.'
+  throw new Error(`wingman cannot serve on "${on}": ${why} Interfaces: ${[...new Set(v4.map(x => `${x.name} (${x.address})`))].join(', ')}.`)
+}
+
 // Images for a reply come from files only: the session never fetches a URL. The page shows them in an
 // img element, never inline, so an SVG cannot run a script.
 const IMAGE_MAX = 2 * 1024 * 1024
@@ -345,14 +359,18 @@ async function link(r) {
       continue
     }
     if (d) {
-      r.ctl = d.c
-      d.c.write(JSON.stringify({ register: { id: r.id, sock: r.sock, version: r.version } }) + '\n')
+      d.c.write(JSON.stringify({ register: { id: r.id, sock: r.sock, version: r.version, ...(r.also && { also: r.also }) } }) + '\n')
       const reply = await d.next().catch(() => null)
       if (running !== r) { d.c.destroy(); throw new Error('wingman was stopped while it started.') }
       if (reply?.ok) {
+        r.ctl = d.c  // only now: a serve message (serveMore) before the register reply would be read as that reply
         d.c.on('close', () => { if (running === r) relink(r) })
         // a backend that the daemon gave up on: the page shows it
-        d.lines.on('line', l => { const m = JSON.parse(l); if (m.note && running === r) broadcast({ kind: 'error', text: m.note }) })
+        d.lines.on('line', l => {
+          const m = JSON.parse(l)
+          if (m.note && running === r) broadcast({ kind: 'error', text: m.note })
+          if ('served' in m) r.onServed?.(m)  // the answer to a serve message (serveMore)
+        })
         return reply
       }
       d.c.destroy()
@@ -375,21 +393,63 @@ async function link(r) {
 // The daemon ended (killed, or replaced by a newer one): register again with the same id and token,
 // so that the URL of the page stays valid. The page connects again by itself.
 async function relink(r) {
-  while (running === r) {
-    try { await link(r); return } catch (e) { console.error(`wingman: ${e.message}`); await sleep(1000) }
+  let reply
+  while (running === r && !reply) {
+    try { reply = await link(r) } catch (e) { console.error(`wingman: ${e.message}`); await sleep(1000) }
   }
+  if (!reply) return
+  // Outside the retry: the session is registered now, and a second link would register it on one more connection.
+  // The new daemon read config.json at its start, so its host, port and certificate apply. An extra address
+  // that it does not serve: a URL on it stops working, so the page says so. The URL that start and the url
+  // file give is always one that works.
+  try {
+    r.cfg = reply.cfg
+    r.x509 = new crypto.X509Certificate(reply.cert)
+    if (r.also && reply.also !== r.also) {
+      const why = reply.notes.find(t => t.includes(r.also)) ?? ''
+      broadcast({ kind: 'error', text: `The wingman daemon started again and does not serve ${r.also} now. ${why} /wingman:start ${r.also} adds the address again.` })
+      r.also = null
+    }
+    setUrl(r, r.also || r.cfg.host)
+  } catch (e) { broadcast({ kind: 'error', text: `wingman cannot write the URL after the daemon started again: ${e.message}` }) }
 }
 
 // --- start and stop
 
-async function start() {
-  if (running) return `wingman is already running: ${running.url}`
+// The URL of the page on addr, also in a file that only the owner can read. Returns a note when the server
+// certificate does not cover addr.
+function setUrl(r, addr) {
+  const host = addr.includes(':') ? `[${addr}]` : addr
+  r.url = `https://${host}:${r.cfg.port}/${r.id}/?t=${r.token}`
+  r.urlFile = path.join(SESSIONS, `${r.id}.url`)
+  fs.writeFileSync(r.urlFile, r.url + '\n', { mode: 0o600 })
+  return addr !== r.cfg.host && !r.x509.checkIP(addr) ? [`The server certificate does not cover ${addr}: the browser will warn. Run /wingman:init again to make a certificate with this address.`] : []
+}
+
+// /wingman:start <network> after /wingman:start: the daemon adds the address; the token and the open pages stay.
+async function serveMore(r, on) {
+  const also = address(on)
+  const m = await Promise.race([
+    new Promise(done => { r.onServed = done; r.ctl.write(JSON.stringify({ serve: also }) + '\n') }),
+    sleep(5000).then(() => null),
+  ]).finally(() => { r.onServed = null })
+  if (!m) throw new Error(`the wingman daemon did not answer. The page is still on ${r.url}`)
+  if (!m.served) throw new Error(`${m.notes.join(' ')} The page is still on ${r.url}`)
+  r.also = m.served
+  const notes = setUrl(r, r.also)
+  const on2 = r.also === r.cfg.host ? `on ${r.also}` : `now also on ${r.also}`
+  return [`wingman is running as "${r.name}" ${on2}. Open this URL in the browser of the voice device: ${r.url}`, `The URL is also in ${r.urlFile}.`, ...notes].join('\n')
+}
+
+async function start(on) {
+  if (running) return on ? serveMore(running, on) : `wingman is already running: ${running.url}`
   if (!DATA) throw new Error('wingman has no data directory (WINGMAN_DATA is empty).')
   let cfg
   try { cfg = readConfig() } catch (e) { throw new Error(`wingman is not configured: cannot read ${CONFIG} (${e.message}). Run /wingman:init.`) }
   const missing = ['host', 'port', 'tls.cert', 'tls.key', 'asr.url', 'tts.url'].filter(k => k.split('.').reduce((o, p) => o?.[p], cfg) == null)
   if (missing.length) throw new Error(`wingman is not configured: ${missing.join(', ')} missing in ${CONFIG}. Run /wingman:init.`)
   language = cfg.language || 'English'
+  const also = on ? address(on) : null
 
   const version = installDaemon()
   fs.mkdirSync(SESSIONS, { recursive: true })
@@ -401,7 +461,7 @@ async function start() {
   if (err) throw err
   const token = crypto.randomBytes(16).toString('hex')
   const r = running = {
-    id, token, name: await sessionTitle(), cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
+    id, token, name: await sessionTitle(), also, cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
   }
   r.titles = setInterval(async () => { const t = await sessionTitle(); if (running === r && t !== r.name) { r.name = t; broadcast({ kind: 'title', title: t }) } }, TITLE_MS)
 
@@ -409,20 +469,18 @@ async function start() {
   try { reply = await link(r) } catch (e) { await stop(); throw e }
   // The daemon read config.json when it started: its port and its backends are the ones that apply.
   r.cfg = reply.cfg
-  const host = r.cfg.host.includes(':') ? `[${r.cfg.host}]` : r.cfg.host
-  r.url = `https://${host}:${r.cfg.port}/${id}/?t=${token}`
-  const notes = [...reply.notes]
+  r.x509 = new crypto.X509Certificate(reply.cert)  // the certificate that the daemon serves, not the file
+  r.also = reply.also  // null when the daemon could not serve it: the next relink does not ask again
+  const notes = [...reply.notes, ...setUrl(r, reply.also || r.cfg.host)]
   if (JSON.stringify(r.cfg) !== JSON.stringify(cfg)) {
     notes.push(`${CONFIG} changed after the wingman daemon started. The daemon uses the change after it starts again: it exits about 10 seconds after the last session stops.`)
   }
   // wingman-tls makes a new server certificate within 30 days of its end, but only when init runs it.
-  const certEnd = new Date(new crypto.X509Certificate(fs.readFileSync(r.cfg.tls.cert)).validTo)
+  const certEnd = new Date(r.x509.validTo)
   if (certEnd - Date.now() < 30 * 864e5) notes.push(`The server certificate expires on ${certEnd.toISOString().slice(0, 10)}. Run /wingman:init again to make a new one.`)
-  const urlFile = path.join(SESSIONS, `${id}.url`)
-  fs.writeFileSync(urlFile, r.url + '\n', { mode: 0o600 })
   return [
     `wingman is running as "${r.name}". Open this URL in the browser of the voice device: ${r.url}`,
-    `The URL is also in ${urlFile}.`,
+    `The URL is also in ${r.urlFile}.`,
     `Spoken language: ${language}.`,
     `Refer to yourself as: ${selfRef(cfg.self)}.`,
     'Until stop: answer each channel message, and each message typed in the terminal, also with the reply tool.',
@@ -455,7 +513,7 @@ const TOOLS = [{
   description: 'Start the wingman voice page of this session and return its URL. Call it only when the user asks (/wingman:start).',
   inputSchema: {
     type: 'object',
-    properties: {},
+    properties: { on: { type: 'string', description: 'Optional. Also serve the page on another network of this machine: "tailnet" for its Tailscale address, an interface name, or an address. The default address keeps working. Give it only when the user names a network.' } },
   },
 }, {
   name: 'stop',
@@ -486,7 +544,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
   const name = req.params.name
   const text = t => ({ content: [{ type: 'text', text: t }] })
   try {
-    if (name === 'start') return text(await (starting ??= start().finally(() => { starting = null })))
+    if (name === 'start') return text(await (starting ??= start(req.params.arguments?.on).finally(() => { starting = null })))
     if (name === 'stop') { await starting?.catch(() => {}); return text(await stop()) }  // a start in flight sets running late
     if (!running) return { ...text('wingman is not running. Ask the user to run /wingman:start.'), isError: true }
     if (name === 'read_paste') {

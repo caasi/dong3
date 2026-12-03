@@ -1,10 +1,12 @@
 ---
-description: Start the wingman voice page of this session (HTTPS on the LAN) and show its URL
+description: Start the wingman voice page of this session (HTTPS on the LAN) and show its URL. Optional argument - a network to also serve the page on, such as tailnet
 ---
 
 # /wingman:start
 
 Call the `start` tool of the wingman MCP server. The page shows the title of this Claude Code session in the tab title and in its header, so the user can tell the tabs of different sessions apart. When the session title changes, also after `/rename`, the page changes it too.
+
+If the user named a network after the command (`$ARGUMENTS`), give it as the `on` argument: `tailnet` (or `tailscale`) for the Tailscale address of this machine, the name of an interface, or an address. The page is then also served on that address, and the tool returns the URL for it. The default address keeps working. This also works when the page of this session already runs: the token stays the same. Without an argument, leave out `on`.
 
 Show the URL that the tool returns to the user, as plain text. The URL holds the token, so show it only in this session. Also show every other note line of the result, for example the lines about the backends, a line about the server certificate, and a line about a changed `config.json`.
 

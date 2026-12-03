@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 3
+const DAEMON_VERSION = 6
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -112,6 +112,51 @@ if (bindErr) {
   log(`cannot bind ${cfg.host}:${cfg.port}: ${bindErr.code || bindErr.message}`)
   process.exit({ EADDRINUSE: EXIT_IN_USE, EADDRNOTAVAIL: EXIT_NOT_AVAIL }[bindErr.code] ?? 1)
 }
+
+// A session can ask for one more address, for example its Tailscale address (/wingman:start tailnet). While
+// the address is open, it serves the page of every session: the token of each session still guards its page.
+// It closes when the last session that asked for it leaves. One more address for each session: a new one replaces it.
+const extra = new Map()  // address -> { s: its HTTPS server, err: a promise of the listen error or null, users: session ids, waiting: count }
+const alsoOf = new Map()  // session id -> the address it asked for
+async function serveAlso(id, addr) {
+  if (alsoOf.get(id) === addr) return null  // asked again: the pages that use it stay connected
+  if (addr === cfg.host) { release(id); return null }
+  // The old address stays until the new one listens: a failed switch keeps the URL that the user has.
+  if (!net.isIP(addr)) return `wingman cannot also serve "${addr}": it is not an IP address.`
+  let e = extra.get(addr)
+  if (!e) {  // in the map before the listen ends, so that a second session waits for the same listen
+    const s = https.createServer({ cert, key }, guard(proxy))
+    extra.set(addr, e = { s, err: listen(s, cfg.port, addr), users: new Set(), waiting: 0 })
+  }
+  e.waiting++
+  const err = await e.err
+  e.waiting--
+  if (err) {
+    if (extra.get(addr) === e) extra.delete(addr)
+    return `wingman cannot also serve ${addr}:${cfg.port}: ${err.code || err.message}. The page stays on ${alsoOf.get(id) ?? cfg.host}.`
+  }
+  if (!routes.has(id)) {  // the session left while the listen ran: a session that still waits keeps the address
+    if (!e.users.size && !e.waiting) close(addr, e)
+    return null
+  }
+  release(id)
+  if (!e.users.size) log(`also serving ${addr}:${cfg.port}`)
+  e.users.add(id)
+  alsoOf.set(id, addr)
+  return null
+}
+function release(id) {
+  const addr = alsoOf.get(id), e = extra.get(addr)
+  alsoOf.delete(id)
+  if (e?.users.delete(id) && !e.users.size) close(addr, e)
+}
+function close(addr, e) {
+  extra.delete(addr)
+  e.s.closeAllConnections()
+  e.s.close()
+  log(`stopped serving ${addr}:${cfg.port}`)
+}
+const served = (id, addr) => addr === cfg.host || alsoOf.get(id) === addr ? addr : null
 
 // --- backends (rules 10 to 12): only the daemon that holds the port starts or stops them.
 // A backend is found by its exact command line, so no pid file is needed.
@@ -222,8 +267,9 @@ function exit() {
     ctl.close()
     for (const c of conns) c.destroy()
     await stopBackends().catch(e => log(`stop backends: ${e.message}`))
-    web.closeAllConnections()
-    await new Promise(r => web.close(r))
+    const all = [web, ...[...extra.values()].map(e => e.s)]
+    for (const s of all) s.closeAllConnections()
+    await Promise.all(all.map(s => new Promise(r => s.close(r))))
     log('exit')
     process.exit(0)
   })()
@@ -246,6 +292,11 @@ function connection(c) {
     let m
     try { m = JSON.parse(text) } catch { c.destroy(); return }
     if (m.exit) { log('exit requested'); exit(); return }  // rule 9: a session with a newer version asks
+    if (m.serve && ids.length) {  // a running session asks for one more address: /wingman:start tailnet after /wingman:start
+      const id = ids[ids.length - 1], err = await serveAlso(id, m.serve)
+      if (!c.destroyed) c.write(line({ served: served(id, m.serve), notes: err ? [err] : [] }))
+      return
+    }
     if (!m.register) return
     const { id, sock } = m.register
     if (!/^[0-9a-f]{12}$/.test(id) || sock !== path.join(SESSIONS, `${id}.sock`)) {
@@ -256,13 +307,16 @@ function connection(c) {
     ids.push(id)
     c.registered = true
     log(`session ${id}: registered (version ${m.register.version})`)
-    const notes = await ensureAll()
-    if (!c.destroyed) c.write(line({ ok: true, version: DAEMON_VERSION, cfg, notes }))
+    const { also } = m.register, alsoErr = also ? await serveAlso(id, also) : null
+    const notes = [...(alsoErr ? [alsoErr] : []), ...await ensureAll()]
+    // cert: the certificate that this daemon serves; the file can be newer (init ran while the daemon runs)
+    if (!c.destroyed) c.write(line({ ok: true, version: DAEMON_VERSION, cfg, cert: cert.toString(), notes, also: also ? served(id, also) : null }))
   })
   c.on('close', () => {
     conns.delete(c)
     for (const id of ids) {
       routes.delete(id)
+      if (!exiting) release(id)
       // The session closed the connection itself: it stopped or ended. A connection that the daemon
       // closed in its exit belongs to a session that registers again with the next daemon.
       if (!exiting) { forget(id); log(`session ${id}: left`) }

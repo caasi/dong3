@@ -82,7 +82,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 
 | Key | Meaning |
 |---|---|
-| `host` | The address of this machine that the voice device uses. The page listens on this address only. |
+| `host` | The address of this machine that the voice device uses. The page listens on this address, and on one more address that `/wingman:start <network>` adds. |
 | `port` | The HTTPS port of the page. All sessions use this port. |
 | `language` | The language of the spoken replies, in words |
 | `self` | Optional. How the session refers to itself in replies. Leave it out for the plain first person ("I"). `model` means the name of the model, for example Opus. Any other text is the name to use. |
@@ -105,7 +105,7 @@ If a backend that the daemon started or uses ends by itself, the daemon starts i
 
    If you installed wingman from a different marketplace, use its name after `@`. `claude plugin list` shows it.
 
-2. Run `/wingman:start`. Claude shows the URL of the page. The URL is also in `sessions/<id>.url` in the plugin data directory, readable only by you.
+2. Run `/wingman:start`, or `/wingman:start tailnet` to use the page from your Tailscale network. Claude shows the URL of the page. The URL is also in `sessions/<id>.url` in the plugin data directory, readable only by you.
 3. Open the URL in the browser of the voice device. Allow the microphone. Click the page once, so that the browser plays sound.
 4. Speak, or type in the terminal. While wingman runs, Claude answers on the page also when you type in the terminal.
 5. To stop the page, run `/wingman:stop`.
@@ -113,6 +113,8 @@ If a backend that the daemon started or uses ends by itself, the daemon starts i
 ## Several sessions
 
 Each Claude Code session that runs `/wingman:start` gets its own URL, `https://<host>:<port>/<id>/?t=<token>`, on the same port. Open each URL in its own browser tab. The page shows the title of the Claude Code session in the tab title and in its header. When the session title changes, also after `/rename`, the page changes it within a few seconds, with no reload. wingman reads the title from the transcript of the session. Until the transcript has a title, wingman uses the tmux pane title, where Claude Code writes its title. A session does not need tmux. Without either, it uses the name of the working directory.
+
+`/wingman:start <network>` also serves the page on one more address of the machine. `tailnet` (or `tailscale`) is the address in the Tailscale range 100.64.0.0/10. Any other word is the name of an interface, for example `tailscale0`, or an address. The URL that `start` shows uses that address, and the default `host` keeps working. If the page of the session already runs, `start` adds the address, and the token stays. A session has at most one more address: a new one replaces the old one after it listens. A page that is open on the old address then stops, if no other session uses that address. If the daemon starts again and cannot serve the address, the page says so, and the URL goes back to `host`. The address stays open until the last session that asked for it stops. While it is open, it also serves the pages of the other sessions on the machine: the token of each session still protects its page. If the server certificate does not cover the address, `start` says so, and the browser shows a warning. `/wingman:init` puts the private IPv4 addresses and the Tailscale address of the machine in the certificate, so `tailnet` is covered when the machine had a Tailscale address at init.
 
 Note: the transcript is an internal file of Claude Code, with no documentation. If a version of Claude Code changes it, the page shows the tmux pane title or the name of the working directory. wingman finds the transcript by the session id that the server got at its start. If a command gives the session a new id without a restart of the server, the page can keep the old title. This was not tested.
 
@@ -187,8 +189,8 @@ The `wingman` skill gives the session these rules:
 
 - The token in the URL is the only gate. Anyone on the LAN who has the URL can type into your session. Do not share the URL.
 - Each session has its own token. A token opens only the page of its session.
-- Each `/wingman:start` makes a new token. `/wingman:stop` stops the page of the session, and the old token stops working.
-- The page listens only on `host`. The reference backends listen on `127.0.0.1` by default. The browser connects only to the wingman server.
+- Each `/wingman:start` makes a new token, except `/wingman:start <network>` on a page that runs: it adds an address and keeps the token. `/wingman:stop` stops the page of the session, and the old token stops working.
+- The page listens on `host`, and on the address that `/wingman:start <network>` adds, until the last session that asked for it stops. The page is never on all interfaces. The reference backends listen on `127.0.0.1` by default. The browser connects only to the wingman server.
 - `/ca.pem` and `/ca.crt` need no token. They are the same public CA certificate, so that the voice device can trust the page. A phone installs it from `/ca.crt`, which has the type `application/x-x509-ca-cert`. The keys of the CA and of the server never leave the data directory.
 - The session sockets are in a directory that only you can read. Only you can connect to `daemon.sock`.
 - A file from the drop zone is stored with its base name only, so a name such as `../x` stays in the folder of the session. wingman never replaces a file and never runs one. Only you can read the stored files. The folder is removed when the session stops.
@@ -219,3 +221,6 @@ The `wingman` skill gives the session these rules:
 - The page cuts utterances by the energy of the signal. Noise can start an utterance, and Whisper-family models can return invented text for noise.
 - Only the visible tab listens. If two browser windows both show a wingman page, both pages listen and send what you say.
 - Not built yet: a panel on the page that shows the number of running subagents.
+- wingman runs on one machine for one user, so rare timing cases have a note here and no code:
+  - If the daemon does not answer `/wingman:start <network>` within 5 seconds, `start` reports an error. The daemon can still add the address later. The URL that `start` gives then stays on the old address. Run the same command again to get the URL.
+  - If the transcript has no title yet and tmux does not answer within 1 second, the page shows the name of the working directory until the next check, 2 seconds later.
