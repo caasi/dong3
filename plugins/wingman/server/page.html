@@ -70,7 +70,13 @@ button:hover{background:var(--hud);color:var(--bg);text-shadow:none}
 /* name the two parts: a browser extension can inject its own element into body, and a body>* rule would restyle it */
 body>header{width:min(50em,100% - 2rem);margin-inline:auto}
 /* Keep screen on: while the button is held in the mode, a fill grows from the left; its time is HOLD_MS of the script */
-#awake{position:relative;isolation:isolate}
+/* the hold must not turn into a scroll, a text selection or a long-press menu, or the browser cancels the press */
+#awake{position:relative;isolation:isolate;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+/* a desktop has no bag: the button shows only where the main pointer is a finger (a phone, a tablet) */
+@media not (pointer:coarse){#awake{display:none}}
+#awake:disabled{opacity:.4;cursor:not-allowed;background:transparent;color:var(--hud)}
+/* in the mode, a touch in the bag must not open a link of a reply */
+body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
 /* the fill is bright green over the text, and blends by difference: green text turns dark under it, the dark field turns green */
 #awake::before{content:'';position:absolute;inset:0;pointer-events:none;background:var(--hud);mix-blend-mode:difference;
   transform:scaleX(0);transform-origin:left}
@@ -177,7 +183,7 @@ function ended(){ if(over) return;
   over=true; timers.forEach(clearTimeout); es.close(); mic?.getTracks().forEach(t=>t.stop()); meter.style.width=0;
   // readOnly, not disabled: text left in the drop zone stays selectable, and a dropped file does not open in the tab.
   ptt.disabled=half.disabled=thr.disabled=awake.disabled=true; paste.readOnly=true; paste.placeholder='';
-  lock?.release().catch(()=>{});
+  unpress(); dropLock(); awakeOn=false; awake.setAttribute('aria-pressed',false); awake.textContent='Keep screen on';
  }
 es.onerror=()=>{ if(es.readyState===EventSource.CLOSED) ended(); else eventsLink.lost() };
 // Each connect starts with the history of the session (replay: true). Remove the old copies first, so a reconnect shows each message once.
@@ -263,21 +269,37 @@ document.addEventListener('visibilitychange',()=>{
 document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&ctx&&ctx.state!=='running') ctx.resume().catch(()=>{}) });
 
 // Keep screen on: a phone in a bag must stay visible, because only the visible tab listens, and iOS mutes the mic of a
-// hidden page. A touch in the bag must change nothing: the mode disables the other controls, and only a long press ends it.
-// The system releases the lock when the page is hidden, so the page takes it again when it is visible.
+// hidden page. A touch in the bag must change nothing: the mode disables the other controls, drop, paste, Space and the
+// links of the replies, and only a long press ends it. The button acts on the release, as a desktop control does: only a
+// release after HOLD_MS ends the mode, so a short touch, a second finger or a press that leaves the button does nothing.
+// The system releases the lock when the page is hidden, so the page takes it again when it is visible. A lock lost while
+// the page is visible, or a re-take that fails, ends the mode with a quiet line: an ALERT in a bag helps nobody.
 const HOLD_MS=1500;
-let lock=null, awakeOn=false, hold, heldOff=false;
-const takeLock=()=>navigator.wakeLock.request('screen').then(l=>{ lock=l; return true }, e=>{ add('error','keep screen on: '+e); return false });
-const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=on; paste.readOnly=on; awake.textContent=on?'Screen on: hold to end':'Keep screen on' };
-awake.addEventListener('click',async()=>{
-  if(heldOff){ heldOff=false; return }  // the click at the end of the long press that ended the mode
-  if(awakeOn||over) return;
-  if(!navigator.wakeLock){ add('error','keep screen on: this browser has no wake lock'); return }
-  if(await takeLock()&&!over) setAwake(true) });
-awake.addEventListener('pointerdown',()=>{ if(!awakeOn) return; awake.classList.add('holding');
-  hold=later(()=>{ heldOff=true; awake.classList.remove('holding'); lock?.release().catch(()=>{}); lock=null; setAwake(false) },HOLD_MS) });
-for(const t of ['pointerup','pointercancel','pointerleave']) awake.addEventListener(t,()=>{ cancel(hold); awake.classList.remove('holding') });
-document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&awakeOn&&(!lock||lock.released)) takeLock() });
+let lock=null, awakeOn=false, asking=false, pressAt=null;
+const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=on; paste.readOnly=on;
+  awake.setAttribute('aria-pressed',on); awake.textContent=on?'Screen on: hold to end':'Keep screen on' };
+const dropLock=()=>{ const l=lock; lock=null; l?.release().catch(()=>{}) };
+const lostLock=()=>{ lock=null; setAwake(false); add('dbg','(keep screen on ended: the screen lock was lost)') };
+// One request at a time. A lock that arrives when nothing wants it (the mode ended, the session stopped) is released.
+const takeLock=retake=>{ if(asking) return; asking=true;
+  navigator.wakeLock.request('screen').then(l=>{ asking=false;
+    if(over||(retake&&!awakeOn)){ l.release().catch(()=>{}); return }
+    lock=l; l.addEventListener('release',()=>{ if(lock===l&&visible()) lostLock() }); setAwake(true) },
+  e=>{ asking=false; if(over) return; if(!retake) add('error','keep screen on: '+e); else if(awakeOn) lostLock() }) };
+const unpress=()=>{ pressAt=null; awake.classList.remove('holding') };
+const press=()=>{ if(over) return; pressAt=performance.now(); if(awakeOn) awake.classList.add('holding') };
+const release=()=>{ if(pressAt===null) return; const held=performance.now()-pressAt; unpress();
+  if(over) return;
+  if(awakeOn){ if(held>=HOLD_MS){ dropLock(); setAwake(false) } return }
+  if(!navigator.wakeLock) add('error','keep screen on: this browser has no wake lock'); else takeLock(false) };
+awake.addEventListener('pointerdown',press);
+awake.addEventListener('pointerup',release);
+for(const t of ['pointercancel','pointerleave','blur']) awake.addEventListener(t,unpress);
+const isKey=e=>e.key==='Enter'||e.key===' ';
+awake.addEventListener('keydown',e=>{ if(!isKey(e)) return; e.preventDefault(); if(!e.repeat) press() });
+awake.addEventListener('keyup',e=>{ if(!isKey(e)) return; e.preventDefault(); release() });
+awake.addEventListener('contextmenu',e=>e.preventDefault());  // the long-press menu of Android
+document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&awakeOn&&(!lock||lock.released)) takeLock(true) });
 async function listen(){
   const code=`registerProcessor('tap',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0]);return true}})`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
@@ -353,12 +375,14 @@ async function dropFiles(list){ for(const f of list){ if(over) return;  // also 
     const li=document.createElement('li'); li.textContent=name; dropped.append(li) }
   catch(e){ add('error',`drop zone: ${f.name} not sent (${e.message})`) } } }
 paste.addEventListener('dragover',e=>{ if(e.dataTransfer.types.includes('Files')) e.preventDefault() });
-paste.addEventListener('drop',e=>{ if(!e.dataTransfer.files.length) return; e.preventDefault(); dropFiles(e.dataTransfer.files) });
-paste.addEventListener('paste',e=>{ if(!e.clipboardData.files.length) return; e.preventDefault(); dropFiles(e.clipboardData.files) });
+// In Keep screen on, a file is not sent: the mode disables the drop zone.
+paste.addEventListener('drop',e=>{ if(!e.dataTransfer.files.length) return; e.preventDefault(); if(!awakeOn) dropFiles(e.dataTransfer.files) });
+paste.addEventListener('paste',e=>{ if(!e.clipboardData.files.length) return; e.preventDefault(); if(!awakeOn) dropFiles(e.clipboardData.files) });
 const keepPre=f=>{pre.push(f); if(pre.length>PRE_MS/FRAME_MS) pre.shift()};
 ptt.checked=localStorage.ptt==='1';
 ptt.onchange=()=>{localStorage.ptt=ptt.checked?'1':'0'; utt=null; voiced=0; status(''); ptt.blur()};
-const pttKey=e=>!over&&e.code==='Space'&&ptt.checked&&e.target!==paste;  // a space typed in the paste box is text
+// A space typed in the paste box is text; a Space on the Keep screen on button belongs to that button.
+const pttKey=e=>!over&&!awakeOn&&e.code==='Space'&&ptt.checked&&e.target!==paste&&e.target!==awake;
 addEventListener('keydown',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(e.repeat||utt||!ctx||!visible()) return;
   utt=pre.flat(); pre=[]; status('Listening… (release Space to send)'); bargeIn() });
 addEventListener('keyup',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(!utt) return;
