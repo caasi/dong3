@@ -35,22 +35,26 @@ const log = { prepend: d => items.unshift(d), get firstElementChild() { return i
 // Each fetch of /audio takes the next step; with no step left it fails.
 // 'fail': rejects. 'silent': 200, one block of silence, then no bytes until aborted.
 // 'open': 200, a block of silence every 50 ms, until the test calls cut() (the stream ends).
+// { kind: 'voice', rate }: as 'open', but the first block is speech, and rate (if given) is the X-Wingman-Rate header.
 const steps = []
 let audioCalls = 0, cut = () => {}
+const rates = []  // the sample rate of each buffer that the page makes
 function fetchStub(url, opts = {}) {
   if (!String(url).startsWith('audio')) return Promise.resolve({ ok: true, status: 204 })
   audioCalls++
   const step = steps.shift() ?? 'fail'
   if (step === 'fail') return Promise.reject(new Error('connection refused'))
   let first = true, ended = false
-  if (step === 'open') cut = () => { ended = true }
+  const open = step === 'open' || step.kind === 'voice'
+  if (open) cut = () => { ended = true }
   const silence = () => ({ value: new Uint8Array(480), done: false })
   const reader = { read: () => new Promise((resolve, reject) => {
     opts.signal?.addEventListener('abort', () => reject(new Error('aborted')))
-    if (first) { first = false; resolve(silence()) }
-    else if (step === 'open') setTimeout(() => resolve(ended ? { done: true } : silence()), 50)
+    if (first) { first = false; resolve(step.kind === 'voice' ? { value: new Uint8Array(480).fill(1), done: false } : silence()) }
+    else if (open) setTimeout(() => resolve(ended ? { done: true } : silence()), 50)
   }) }
-  return Promise.resolve({ ok: true, status: 200, body: { getReader: () => reader } })
+  const headers = { get: name => (name === 'X-Wingman-Rate' && step.rate) || null }
+  return Promise.resolve({ ok: true, status: 200, headers, body: { getReader: () => reader } })
 }
 
 let es
@@ -60,7 +64,10 @@ const ctx = {
   location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } },
-  AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; resume() { return Promise.resolve() } },
+  AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; destination = {}; resume() { return Promise.resolve() }
+    createBuffer(ch, n, rate) { rates.push(rate); return { duration: n / rate, getChannelData: () => new Float32Array(n) } }
+    createBufferSource() { return { connect() {}, start() {}, stop() {} } } },
+  Float32Array,
   fetch: fetchStub, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, performance,
   Uint8Array, Int16Array, ArrayBuffer, DataView, Blob, URL, Promise, Date, Math, JSON, Error, String, Number,
   addEventListener() {}, console,
@@ -134,6 +141,16 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   es.onopen()
   assert.equal(dbgOf('events reconnected').length, 1, 'an open without a loss adds no line')
   console.log('ok: a lost event stream: one line at the loss, one at the recovery')
+
+  // The page plays the PCM at the rate in the X-Wingman-Rate header (tts.api "openai"), else at 24000 (the /say contract).
+  steps.push({ kind: 'voice', rate: '22050' }, { kind: 'voice' })
+  cut()
+  await until(() => rates.length === 1, 'a speech block from a stream with the header')
+  assert.equal(rates[0], 22050, 'the buffer has the rate of the header')
+  cut()
+  await until(() => rates.length === 2, 'a speech block from a stream without the header')
+  assert.equal(rates[1], 24000, 'without the header, the rate is 24000')
+  console.log('ok: the page plays the PCM at the rate of the X-Wingman-Rate header, else at 24000')
 }
 process.exit(0)  // the page tries to connect forever
 
