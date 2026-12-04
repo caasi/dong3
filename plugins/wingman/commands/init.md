@@ -24,22 +24,28 @@ Do these steps without a question to the user.
 4. Find the tools: `command -v uv python3 openssl git node npm`. Record the version of each tool that is found.
 5. Make sure that `${CLAUDE_PLUGIN_ROOT}/node_modules` exists. If it does not exist, add `npm ci` in `${CLAUDE_PLUGIN_ROOT}` to the plan. A marketplace that was added from a local path does not install the Node.js dependencies.
 6. Find the LAN addresses: `ip -brief address` on Linux, `ifconfig` on macOS. Use the private IPv4 addresses (`10.*`, `172.16.*` to `172.31.*`, `192.168.*`). Leave out the addresses of a container bridge (for example `docker0`). If the machine has a Tailscale address (`100.64.*` to `100.127.*`), add it too.
-7. Read `<data>/config.json` if it exists. Use its values as the default for each step below.
+7. Read `<data>/config.json` if it exists. Use its values as the default for each step below. Version 0.2.0 moved the example TTS server: if `tts.command` names `${CLAUDE_PLUGIN_ROOT}/backends/tts.py`, use `${CLAUDE_PLUGIN_ROOT}/examples/tts/tts.py` in its place, and keep the other arguments. Say this change in the plan.
 8. Look for backends that already answer. Send a request to each ASR and TTS URL in `config.json`, and to `http://127.0.0.1:52148/` (ASR) and `http://127.0.0.1:52145` (TTS):
 
    ```bash
    curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 2 <url>
    ```
 
-   Any status other than `000` means that a program answers. Find the program with `lsof -i tcp:<port> -sTCP:LISTEN` and `ps -ww -o args= -p <pid>`. If it is an ASR or TTS backend, offer in the plan to use it with no install.
+   Any status other than `000` means that a program answers. Find the program with `lsof -i tcp:<port> -sTCP:LISTEN` and `ps -ww -o args= -p <pid>`. If it is an ASR or TTS backend, offer in the plan to use it with no install. Exception: if its command line is the `command` of that backend in `config.json` (the same arguments; only the directory of the plugin can differ), the wingman daemon started it. Then it is the configured backend, not one to use with no install: keep its `command` and its URL.
 9. Make sure that the port of the page is free, or that wingman uses it: `lsof -i tcp:<port> -sTCP:LISTEN`. The default port is `52146`. If a different program uses it, choose a free port.
 
 ## 2. Choose the backends
 
-Ask the user one question with two parts:
+Ask the user one question with three parts:
 
 - The language that they will speak to wingman and want to hear. If `config.json` already has `language`, give that value as the default answer. If the user does not answer this part, use the value in `config.json`. If there is none, use the language of the conversation.
 - How the session refers to itself in replies: `I` (the plain first person, the default), `model` (the name of the model, for example Opus), or a name that the user gives. If `config.json` already has `self`, give that value as the default answer. If the user does not answer this part, use the value in `config.json`. If there is none, use the default.
+
+- The TTS server, if the user has one, and its URL. Two kinds work:
+  - A server that obeys the TTS contract in `references/backends.md`. wingman uses its URL as `tts.url`.
+  - A server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), for example index-tts-platform or vLLM-Omni. It does not obey the contract, so wingman needs `examples/tts/tts.py --engine openai-speech` in front of it. Also ask for the sample rate of its PCM (IndexTTS-2.5 sends 22050), and for the voice: a recording, or a voice name that the server knows.
+
+  If step 1 found a TTS server that answers, give its URL as the default answer. If the user has no TTS server, the plan installs the CosyVoice example below.
 
 The user's answer decides. Say in the plan which values you chose. This is the only question before the plan.
 
@@ -52,13 +58,16 @@ The user's answer decides. Say in the plan which values you chose. This is the o
 | Apple Silicon | The model of the GPU row for the language | `--device mps --language <code>`. Not measured: if it fails, use `--device cpu`. |
 | CPU only | `openai/whisper-small` | `--device cpu --language <code>`. Tell the user that it is slow: Breeze-ASR-25 on a CPU took about 40 seconds for one utterance. |
 
-**TTS** (`backends/tts.py`, CosyVoice 3, model `FunAudioLLM/Fun-CosyVoice3-0.5B-2512`):
+**TTS with an OpenAI-compatible server.** Install no model. `tts.command` runs `${CLAUDE_PLUGIN_ROOT}/examples/tts/tts.py` with a Python that has numpy: the Python of `<data>/asr-venv` when the plan makes it, or else a new `<data>/tts-venv` with only `numpy`. Its arguments: `--port <port> --engine openai-speech --url <the server URL> --rate <the sample rate>`, then `--ref-wav <recording>` or `--voice <name>`, and one `--warm-up` text in each language of the replies. `<port>` is `52145` when no program listens on it, or when the `tts.py` of the configured `tts.command` listens on it (`lsof -i tcp:52145 -sTCP:LISTEN`). If a different program listens on it, for example the server itself, choose a free port. `tts.url` is `http://127.0.0.1:<port>`, with the same port. The wingman daemon does not start or stop the server itself: tell the user this in the plan.
+
+**TTS**, only if the user has no TTS server (`examples/tts/tts.py`, the example TTS server, with CosyVoice 3, model `FunAudioLLM/Fun-CosyVoice3-0.5B-2512`):
 
 - With an NVIDIA GPU, use `--fp16`.
 - On the development machine, CosyVoice used about 4.7 GB and Breeze-ASR-25 about 4.8 GB of GPU memory. If the free GPU memory is less than the sum, tell the user. Then propose a smaller ASR model, or ASR on the CPU.
+- `/wingman:init` installs only the `cosyvoice` engine. `references/backends.md` describes the other engines of `examples/tts/tts.py` (`bluemagpie`, `indextts`, `qwen3`, `openai-speech`) and the index-tts-platform server. If the user asks for one of them, give its section to the user. Do not install it in this step.
 - Without an NVIDIA GPU, the speed of CosyVoice is not measured. Tell the user that the speech can come too slowly to use. Give these alternatives: a different TTS program that obeys the contract in `references/backends.md`, a TTS backend on a different machine of the LAN, or no TTS. With no TTS, the page shows each reply as text, with a TTS error.
 
-**The voice.** By default, use `asset/zero_shot_prompt.wav` from the CosyVoice checkout. Its transcript is `希望你以后能够做的比我还好呦。`. The plugin includes no voice file. Tell the user in one sentence that any voice is possible: a recording of 5 to 15 seconds of clear speech, and its exact words.
+**The voice.** For an OpenAI-compatible server, use the recording or the voice name from the answer in step 2. For the CosyVoice example, by default, use `asset/zero_shot_prompt.wav` from the CosyVoice checkout. Its transcript is `希望你以后能够做的比我还好呦。`. The plugin includes no voice file. Tell the user in one sentence that any voice is possible: a recording of 5 to 15 seconds of clear speech, and its exact words.
 
 If the hardware cannot operate a backend, say so plainly. Do not install it.
 
@@ -101,7 +110,7 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
    ```
 
    Add `opencc` to the packages only if you use `--opencc`.
-4. **TTS.** Clone CosyVoice, make its environment, and download the model:
+4. **TTS.** With a server that obeys the TTS contract, skip this step. With an OpenAI-compatible server, make `<data>/tts-venv` with only `numpy` if the plan needs it, and install nothing else. If the user has no TTS server, clone CosyVoice, make its environment, and download the model:
 
    ```bash
    git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git <data>/CosyVoice
@@ -112,7 +121,7 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
 
    The CosyVoice README uses Python 3.10. If a package of `requirements.txt` does not install, tell the user which package and the error.
 5. **Configuration.** Write `<data>/config.json`. The format is in the README, section "Configuration". For the plain first person, leave out `self`. Write each backend command as a list of arguments. For the directory of the plugin, write the placeholder that the `command` example in the README uses, not the path. wingman replaces the placeholder when it starts the backend. The path changes with each plugin update, so a written path stops working. For a backend that you use with no install, leave out `command`. Then wingman does not start or stop it.
-6. **Test each backend that you installed.** Run its command in the background, with its output to a file. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. Then stop the backend. wingman starts it again at `/wingman:start`.
+6. **Test each backend that you installed.** Run its command in the background, with its output to a file. For the test, replace the value of `--port` with a free port, and send the requests to that port: the configured port can be in use by the backend that wingman runs now. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. Also test `tts.py` in front of an OpenAI-compatible server: after `ready on`, make sure that the output has no line that starts with `warm-up failed`. Then stop the test backend, also when a check fails: wingman does not know a process on the test port, so it does not stop it. If a check failed (for `tts.py`, a line that starts with `warm-up failed` means that the server did not say a text), show the error to the user, and stop here. wingman starts the configured backend at `/wingman:start`.
 
 ## 5. Tell the user the remaining steps
 

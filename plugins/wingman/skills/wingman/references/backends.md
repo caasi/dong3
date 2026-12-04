@@ -2,7 +2,7 @@
 
 wingman uses two local HTTP backends: one for ASR (automatic speech recognition) and one for TTS (text-to-speech). The wingman server is the only client of each backend. The browser never connects to a backend. For this reason, a backend can listen on `127.0.0.1` and needs no TLS.
 
-Any program that obeys the contract below can be a backend. The plugin includes one reference backend of each kind in `backends/`.
+Any program that obeys the contract below can be a backend. wingman knows only the contract, not the model behind it. The plugin includes a reference ASR backend in `backends/`, and example TTS servers in `examples/tts/`.
 
 ## Start and stop
 
@@ -77,27 +77,179 @@ It keeps a Whisper-family model loaded with Hugging Face Transformers. Install `
 python -I backends/asr.py --model openai/whisper-large-v3 --port 52148 --language en
 ```
 
-## Reference TTS backend: `backends/tts.py`
+## Example TTS servers: `examples/tts/`
 
-It keeps CosyVoice 3 loaded and speaks with the voice of one prompt recording (zero-shot voice cloning). Run it with the Python environment of a CosyVoice checkout (`https://github.com/FunAudioLLM/CosyVoice`). Follow the install steps of that repository, and download a CosyVoice 3 model.
+These files are examples of a server that obeys the TTS contract. wingman does not need them: any server that obeys the contract works.
+
+`tts.py` keeps one TTS engine loaded and speaks with one voice. It holds the parts of the contract that do not depend on the model: the HTTP requests, the queue of each session, `/stop`, and the silence that keeps a stream open. An engine is a small Python file that loads one model and makes the audio.
+
+| Engine | Model | Streams | Clones from | Output |
+|---|---|---|---|---|
+| `cosyvoice` (default) | CosyVoice 3 | Yes | A recording and its transcript | 24 kHz |
+| `bluemagpie` | BlueMagpie-TTS (Taiwanese Mandarin, Mandarin-English mixed) | Yes | A recording | 48 kHz |
+| `indextts` | IndexTTS-2.5 | No | A recording (voice), and a recording for the emotion | 22.05 kHz |
+| `qwen3` | Qwen3-TTS Base | With the streaming fork | A recording, and optionally its transcript | 24 kHz |
+| `openai-speech` | Any model behind a server with an OpenAI-compatible speech API, for example IndexTTS-2.5 with index-tts-platform | Yes | What the server accepts | What the server sends |
+
+- `tts.py` converts the output of each engine to the 24 kHz of the contract.
+- For an engine that does not stream, `tts.py` sends one sentence at a time. The first sentence plays when it is done, and `/stop` takes effect between two sentences.
+- Before `tts.py` prints `ready`, it makes the engine say one short text. The first synthesis after a load is slow, and this step keeps that delay out of the first reply.
+
+Run `tts.py` with the Python environment of the engine. Each model needs its own packages, so each engine has its own environment. Install the model with the steps of its repository.
+
+### Arguments of `tts.py`
+
+| Argument | Meaning |
+|---|---|
+| `--engine` | `cosyvoice` (default), `bluemagpie`, `indextts`, `qwen3`, `openai-speech`, or the path of your own engine file (see "Your own engine") |
+| `--port` | Port to listen on |
+| `--host` | Address to listen on. Default `127.0.0.1` |
+| `--speed` | Default speech rate. Default `1.0`. The `qwen3` engine has no speech rate. The `bluemagpie` engine has one only with `--no-stream`, and the `openai-speech` engine has none with `--no-speed`. |
+| `--opencc` | OpenCC conversion for all text before synthesis, for example `t2s` (Traditional to Simplified Chinese). An engine also converts its own text arguments: `--prompt-text` (`cosyvoice`), `--ref-text` (`qwen3`) and `--warm-up` (`openai-speech`). |
+
+`tts.py` gives all other arguments to the engine. `tts.py --engine <name> --help` lists the arguments of `tts.py` and of the engine.
+
+### `cosyvoice`
+
+Use the Python environment of a CosyVoice checkout (`https://github.com/FunAudioLLM/CosyVoice`), and download a CosyVoice 3 model.
 
 | Argument | Meaning |
 |---|---|
 | `--cosyvoice` | Path of the CosyVoice checkout |
 | `--model` | Model directory, for example `Fun-CosyVoice3-0.5B` |
-| `--prompt-wav` | A short recording of the voice to use |
+| `--prompt-wav` | A short recording of the voice to use, at most 30 seconds |
 | `--prompt-text` | The words that are spoken in `--prompt-wav` |
-| `--port` | Port to listen on |
-| `--host` | Address to listen on. Default `127.0.0.1` |
-| `--speed` | Default speech rate. Default `1.0` |
 | `--fp16` | Use half precision on the GPU |
-| `--opencc` | OpenCC conversion for all text before synthesis, for example `t2s` (Traditional to Simplified Chinese) |
 
 ```bash
-python -I backends/tts.py --cosyvoice ~/CosyVoice --model ~/models/Fun-CosyVoice3-0.5B \
+python -I examples/tts/tts.py --cosyvoice ~/CosyVoice --model ~/models/Fun-CosyVoice3-0.5B \
   --prompt-wav ~/CosyVoice/asset/zero_shot_prompt.wav --prompt-text '希望你以后能够做的比我还好呦。' \
   --port 52145 --fp16
 ```
+
+Note: with a prompt in a different language than the text (for example a Japanese prompt and Chinese text), CosyVoice zero-shot gave speech with wrong words. Use a prompt in the language of the replies.
+
+### `bluemagpie`
+
+Use a Python environment where the BlueMagpie-TTS checkout is installed (`https://github.com/OpenFormosa/BlueMagpie-TTS`, `pip install -e .`). The weights are at `https://huggingface.co/OpenFormosa/BlueMagpie-TTS`.
+
+| Argument | Meaning |
+|---|---|
+| `--model` | Model directory with `config.json`, `tokenizer.json` and the weights |
+| `--reference-wav` | A clean recording of the voice, 3 seconds or more. No transcript is necessary. |
+| `--cfg` | Guidance strength. Default `2.0`. The model card gives 2.0 to 2.8. |
+| `--timesteps` | Sampling steps. Default `10`. More steps are slower. |
+| `--device` | Default `cuda` |
+| `--no-stream` | Make each sentence whole. Then the engine retries a bad result and obeys `--speed`, but the speech starts later. |
+
+Note: the engine copies the way of speaking of the recording, not only the voice. With a Japanese recording, the Chinese speech had a Japanese accent. In streaming mode, some sentences started with wrong words.
+
+### `indextts`
+
+Use the Python environment of an index-tts checkout (`https://github.com/index-tts/index-tts`), with its checkpoints in `<checkout>/checkpoints`.
+
+| Argument | Meaning |
+|---|---|
+| `--index-tts` | Path of the index-tts checkout |
+| `--speaker-wav` | A recording of the voice |
+| `--emotion-wav` | A recording whose emotion to copy. Default: the `--speaker-wav` recording. |
+| `--emotion-alpha` | Strength of the emotion, 0 to 1. Default `1.0`. |
+| `--lang` | Language of the text, for example `ZH` or `EN`. Default `ZH`. |
+| `--fp16` | Use half precision (bf16) on the GPU |
+
+### `qwen3`
+
+Use a Python environment with the `qwen-tts` package (`https://github.com/QwenLM/Qwen3-TTS`), and a Qwen3-TTS Base model, for example `Qwen/Qwen3-TTS-12Hz-1.7B-Base`. The upstream package does not stream.
+
+For streaming, install the streaming fork in place of the package: `https://github.com/rekuenkdr/Qwen3-TTS-streaming`, with `transformers==4.57.3` (the fork accepts a newer version, but transformers 5.26 failed to import it). The engine finds the streaming function and uses it, with `torch.compile`. The compile makes the load slower: on the first load it took about 26 seconds.
+
+| Argument | Meaning |
+|---|---|
+| `--model` | Model directory or Hugging Face id |
+| `--ref-wav` | A recording of the voice |
+| `--ref-text` | The words that are spoken in `--ref-wav`. With it, the engine also copies the way of speaking. Leave it out for a recording in a different language than the text. |
+| `--language` | Language of the text: `Auto` (default), `Chinese`, `English`, and more |
+| `--device` | Default `cuda:0` |
+| `--no-stream` | With the streaming fork: make each sentence whole |
+| `--no-compile` | With the streaming fork: do not use `torch.compile`. The load is faster, but the 1.7B model then made audio more slowly than real time. |
+
+Note: without the streaming fork, or with `--no-compile`, the 1.7B model made audio more slowly than real time on the development machine. A reply of two sentences paused for about 2 seconds between the sentences.
+
+Credits: the streaming code is by the authors of Qwen3-TTS-streaming, a fork of [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by the Qwen team. Both forks use the Apache-2.0 license.
+
+- [dffdeeq/Qwen3-TTS-streaming](https://github.com/dffdeeq/Qwen3-TTS-streaming) is the first version: streaming with voice cloning, and the `torch.compile` and CUDA graph optimization.
+- [rekuenkdr/Qwen3-TTS-streaming](https://github.com/rekuenkdr/Qwen3-TTS-streaming) added the two-phase start, and fixes that stop a generation that does not end (more end tokens detected, and a repetition penalty).
+
+### `openai-speech`
+
+This engine loads no model. It sends each text to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). Any Python environment with numpy can run it.
+
+| Argument | Meaning |
+|---|---|
+| `--url` | Base URL of the server, for example `http://127.0.0.1:18251` |
+| `--rate` | Sample rate of the PCM that the server sends. Default `24000` (the OpenAI API). IndexTTS-2.5 sends `22050`. |
+| `--model`, `--voice` | The `model` and `voice` fields of the request |
+| `--ref-wav` | A recording of the voice. The engine sends it as `ref_audio` with each request. `ref_audio` is a field of vLLM-Omni, not of the OpenAI API. |
+| `--extra` | More fields of the request, as a JSON object |
+| `--no-speed` | Do not send `speed`, for a server that accepts only 1.0 |
+| `--timeout` | Seconds to wait for the answer to a text, and for each chunk of it. Default `300`. |
+| `--wait` | Seconds to wait for the server to answer. Default `900`. The server can load its model at the same time. |
+| `--warm-up` | A text to say before `ready`. Give one text for each language of the replies. |
+
+After `/stop`, the engine closes the connection to the server. `tts.py` ends with exit code 1 in these cases: the server refuses the connection (it stopped, or it restarts), it closes the connection with no answer, or it sends no answer, or no next chunk of the audio, for `--timeout` seconds. The texts in the queue are lost. Then the wingman daemon starts `tts.py` again, and the engine waits for the server (`--wait`) and says the `--warm-up` texts again. An HTTP error, for example `500`, stops only that text.
+
+Note: `/stop` takes effect when the server sends its next chunk. While the server sends nothing, `/stop` waits, and the speech of the other sessions waits too, for at most `--timeout` seconds. On the development machine this occurred only for the first text in a language after a start of the server, and the `--warm-up` texts make that wait occur before `ready`.
+
+#### IndexTTS-2.5 with index-tts-platform
+
+[index-tts-platform](https://github.com/yangohuang/index-tts-platform) serves IndexTTS-2.5 as a stream, with [vLLM](https://github.com/vllm-project/vllm) and [vLLM-Omni](https://github.com/vllm-project/vllm-omni). `examples/tts/index-tts-platform.sh` starts its server.
+
+1. Clone index-tts-platform. Make its 2.5 environment with the steps in its `docs/DEPLOYMENT.md`. The environment is large: it was 9.5 GB on the development machine.
+2. Download the [IndexTTS-2.5](https://huggingface.co/IndexTeam/IndexTTS-2.5) model.
+3. Start the server:
+
+   ```bash
+   examples/tts/index-tts-platform.sh ~/index-tts-platform ~/index-tts-platform/envs/index-tts25/bin/python ~/models/IndexTTS-2.5
+   ```
+
+4. Start `tts.py` with this engine:
+
+   ```bash
+   python3 -I examples/tts/tts.py --port 52145 --engine openai-speech --url http://127.0.0.1:18251 --rate 22050 \
+     --ref-wav voice.wav --warm-up '先暖身一下。' --warm-up 'Warming up.'
+   ```
+
+The wingman daemon does not start or stop this server: it starts only one `command` for TTS, and here that command is `tts.py`. Start the server yourself, for example with a systemd unit. `tts.py` waits for it (`--wait`).
+
+The script differs from `ttsctl.py start 2.5` of the platform in two ways:
+
+- `ttsctl.py` asks for a `config.json` in the model directory. The IndexTTS-2.5 package has none, and vLLM-Omni loads the package without it.
+- The GPU memory shares of the platform are for a 24 GB GPU. With them, a 16 GB GPU had no memory left for the KV cache of stage 0. The script uses 0.36 and 0.50 in place of 0.24 and 0.34: the same sizes in GB on a 16 GB GPU. `STAGE0_GPU` and `STAGE1_GPU` change them.
+
+Note: on the development machine, the first English text after the start took 40 seconds. The second took 0.8 seconds. For this reason, give a `--warm-up` text in each language.
+
+Credits: index-tts-platform is by yangohuang, under the Apache-2.0 license. It includes code of [IndexTTS](https://github.com/index-tts/index-tts) by the IndexTeam of bilibili, [index-tts-vllm](https://github.com/Ksuriuri/index-tts-vllm) by Ksuriuri, vLLM and vLLM-Omni. Each part keeps its own license (see `NOTICE` and `THIRD_PARTY.md` in index-tts-platform). The IndexTTS-2.5 model has its own license, the bilibili Model Use License Agreement.
+
+### Your own engine
+
+An engine is a Python file with a class `Engine`:
+
+```python
+class Engine:
+    streams = True      # False: tts.py sends one sentence at a time
+    has_speed = True    # False: tts.py says that --speed is ignored
+
+    def __init__(self, argv, convert):
+        # argv: the arguments that tts.py does not know. convert: the --opencc function, or str.
+        # Parse argv, load the model, and set self.rate to the sample rate of say().
+        ...
+
+    def say(self, text, speed):
+        # Yield blocks of float32 mono samples, from -1 to 1, at self.rate.
+        ...
+```
+
+Give the path of the file to `--engine`. When the engine cannot work any more, for example when the server behind it is gone, raise `ttslib.EngineLost`: `tts.py` then ends with exit code 1, and the daemon starts it again. Any other exception in `say` stops only that piece: one sentence for an engine that does not stream, the whole text for an engine that streams. `tts.py` writes the error to its log and continues.
 
 ### The voice
 
@@ -105,12 +257,22 @@ wingman includes no voice file. You choose the voice:
 
 - **The upstream example.** The CosyVoice repository has an example prompt, `asset/zero_shot_prompt.wav`. Its transcript is `希望你以后能够做的比我还好呦。` (from `example.py` in that repository). The repository gives no clear license for this recording, so wingman does not copy it.
 - **Your own voice.** Record 5 to 15 seconds of clear speech in a quiet room. Write down the exact words. Give the file to `--prompt-wav` and the words to `--prompt-text`.
-- **Any other voice.** Any recording that you have the right to use works. To change the voice, restart the backend with a different prompt.
+- **Any other voice.** Any recording that you have the right to use works. To change the voice or the engine, change the `tts.command` in `config.json`. Then restart the backend.
 
 ## Measured on the development machine
 
-These numbers come from the spike that this plugin started from. Other machines give other numbers.
+The first three items come from the spike that this plugin started from. The table of TTS engines was measured later, on the date that its item gives. Other machines give other numbers.
 
 - ASR on the GPU, with Breeze-ASR-25 (a Whisper-family model) in fp16: an utterance of 1 to 3 seconds took 0.33 to 0.80 seconds. A clip of 4 seconds took about 1.2 seconds. On the CPU, one utterance took about 40 seconds.
 - TTS with fp16 and a loaded model: the first audio chunk came after about 2 to 4 seconds.
 - GPU memory: about 4.7 GB for CosyVoice and 4.8 GB for Breeze-ASR-25.
+- TTS engines through `tts.py`, measured on 2026-12-04 with an RTX 4060 Ti (16 GB), a warm model and a Chinese reply of two sentences:
+
+  | Engine | First audio | GPU memory |
+  |---|---|---|
+  | `cosyvoice` (fp16) | 1.8 to 3.3 s | about 4.7 GB |
+  | `bluemagpie` (streaming) | 0.4 s | about 5.5 GB |
+  | `indextts` (fp16) | 3.3 s | about 5.5 GB |
+  | `qwen3` (1.7B, `qwen-tts`) | 5.8 s, then a pause of about 2 s between the sentences | about 4.9 GB |
+  | `qwen3` (1.7B, streaming fork) | 0.4 s, about 1 s of audio every 0.7 s | about 4.5 GB |
+  | `openai-speech` with index-tts-platform (IndexTTS-2.5) | 0.8 s, about real time | about 7.6 GB |
