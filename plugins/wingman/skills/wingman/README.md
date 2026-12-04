@@ -96,6 +96,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 | `tls.cert`, `tls.key` | The server certificate and its key (PEM). The certificate is valid for 825 days. When it expires within 30 days, `/wingman:start` tells you. Then run `/wingman:init` again: it makes a new certificate with the same CA, so the voice device needs no new step. |
 | `tls.ca` | The CA certificate. The page serves it at `/ca.pem`, and for a phone at `/ca.crt`. |
 | `asr.url`, `tts.url` | The URLs of the backends (see [references/backends.md](references/backends.md)) |
+| `tts.api` | Optional. `"openai"`: the TTS backend is a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), and wingman talks to it directly. Its other keys (`tts.rate`, `tts.request`, `tts.ref_wav`, `tts.wait`, `tts.timeout`, `tts.warm_up`) are in [references/backends.md](references/backends.md). Leave it out for a backend that obeys the TTS contract. |
 | `asr.command`, `tts.command` | Optional. The command that starts the backend, as a list of arguments. wingman replaces `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` in it. |
 
 The wingman daemon starts each backend that has a `command`, if the backend does not answer and no process runs its command line. The backend runs apart from Claude Code. Its output is in `asr.log` or `tts.log` in the data directory. When the daemon exits, it stops each process that runs the command line of a backend. It does not stop a backend with a different command line.
