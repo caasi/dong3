@@ -117,6 +117,7 @@ hr{border:0;border-top:1px solid var(--line)}
 <label class=opt><input type=checkbox id=half> Half duplex (mic off while Claude speaks)</label>
 
 <label class=thr>Threshold <input type=range id=thr min=0.005 max=0.06 step=0.001> <span id=thrv></span></label>
+<button type=button id=awake>Keep screen on</button>
 </fieldset>
 <div class=status><span class=mic>MIC</span><span class=track><span id=meter style="width:0"></span></span> <span id=st role=status></span></div>
 <div><label class=drop-label for=paste>Drop zone</label>
@@ -162,7 +163,8 @@ function ended(){ if(over) return;
   add('error','This wingman session stopped. Close this tab. Run /wingman:start in Claude Code for a new URL.');
   over=true; timers.forEach(clearTimeout); es.close(); mic?.getTracks().forEach(t=>t.stop()); meter.style.width=0;
   // readOnly, not disabled: text left in the drop zone stays selectable, and a dropped file does not open in the tab.
-  ptt.disabled=half.disabled=thr.disabled=true; paste.readOnly=true; paste.placeholder='';
+  ptt.disabled=half.disabled=thr.disabled=awake.disabled=true; paste.readOnly=true; paste.placeholder='';
+  lock?.release().catch(()=>{});
  }
 es.onerror=()=>{ if(es.readyState===EventSource.CLOSED) ended(); else eventsLink.lost() };
 // Each connect starts with the history of the session (replay: true). Remove the old copies first, so a reconnect shows each message once.
@@ -243,6 +245,25 @@ async function takeMic(){
 // and Safari does not unmute it when the tab is shown again: take the mic again.
 document.addEventListener('visibilitychange',()=>{
   if(visible()&&!over&&mic?.getTracks().some(t=>t.muted||t.readyState==='ended')) takeMic().catch(e=>add('error','mic: '+e)) });
+// iOS puts the AudioContext of a locked phone in 'interrupted', not 'suspended': resume it when the page is visible,
+// or the speech stays silent until the next touch.
+document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&ctx&&ctx.state!=='running') ctx.resume().catch(()=>{}) });
+
+// Keep screen on: a phone in a bag must stay visible, because only the visible tab listens, and iOS mutes the mic of a
+// hidden page. A touch in the bag must change nothing: the mode disables the other controls, and only a long press ends it.
+// The system releases the lock when the page is hidden, so the page takes it again when it is visible.
+const HOLD_MS=1500;
+let lock=null, awakeOn=false, hold, heldOff=false;
+const takeLock=()=>navigator.wakeLock.request('screen').then(l=>{ lock=l; return true }, e=>{ add('error','keep screen on: '+e); return false });
+const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=on; paste.readOnly=on; awake.textContent=on?'Screen on: hold to end':'Keep screen on' };
+awake.addEventListener('click',async()=>{
+  if(heldOff){ heldOff=false; return }  // the click at the end of the long press that ended the mode
+  if(awakeOn||over) return;
+  if(!navigator.wakeLock){ add('error','keep screen on: this browser has no wake lock'); return }
+  if(await takeLock()&&!over) setAwake(true) });
+awake.addEventListener('pointerdown',()=>{ if(awakeOn) hold=later(()=>{ heldOff=true; lock?.release().catch(()=>{}); lock=null; setAwake(false) },HOLD_MS) });
+for(const t of ['pointerup','pointercancel','pointerleave']) awake.addEventListener(t,()=>cancel(hold));
+document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&awakeOn&&(!lock||lock.released)) takeLock() });
 async function listen(){
   const code=`registerProcessor('tap',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0]);return true}})`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));

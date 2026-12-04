@@ -3,7 +3,10 @@
 // - an error line plays the ALERT cue, but not in the replayed history;
 // - a lost /audio or /events stream is one small line at the loss and one at the recovery, also over many retries;
 // - only a loss that lasts LOST_MS adds one error line;
-// - the audio watchdog aborts a stream that sends no bytes, and the page connects again.
+// - the audio watchdog aborts a stream that sends no bytes, and the page connects again;
+// - Keep screen on: a tap takes a wake lock and disables the other controls, only a long press ends it,
+//   the lock is taken again when the page is visible again, and a failed lock is an error line;
+// - a visible page resumes an AudioContext that is not running (iOS: 'interrupted' after a lock).
 // The time constants of the page are made shorter here, so the test runs in about 2 s.
 // Usage: node tools/wingman/test-page.mjs
 import assert from 'node:assert/strict'
@@ -14,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 
 const PAGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/page.html')
 let src = /<script>\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'))[1]
-for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200]]) {
+for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150]]) {
   const re = new RegExp(`\\b${name}=\\d+`)
   assert.match(src, re, `page.html defines ${name}`)
   src = src.replace(re, `${name}=${ms}`)
@@ -57,14 +60,26 @@ function fetchStub(url, opts = {}) {
   return Promise.resolve({ ok: true, status: 200, headers, body: { getReader: () => reader } })
 }
 
+// An element whose event handlers the test can call: on(type)(event).
+const target = () => { const h = {}; return Object.assign(el(), { disabled: false, readOnly: false,
+  addEventListener: (type, f) => { (h[type] ||= []).push(f) }, fire: (type, e = {}) => (h[type] || []).forEach(f => f(e)) }) }
+const doc = target()
+// A fake wake lock: each request makes a sentinel; wake.fail makes the next request fail.
+const wake = { requests: [], fail: false,
+  request(type) { if (this.fail) { this.fail = false; return Promise.reject(new Error('NotAllowedError')) }
+    const s = { type, released: false, release() { s.released = true; return Promise.resolve() } }
+    this.requests.push(s); return Promise.resolve(s) } }
+const audioContexts = []
 let es
 const ctx = {
-  log, st: {}, paste: el(), dropped: el(), thr: el(), thrv: el(), ptt: el(), half: el(), meter: el(),
-  document: { createElement: el, visibilityState: 'visible', addEventListener() {} },
-  location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
+  log, st: {}, paste: target(), dropped: el(), thr: target(), thrv: el(), ptt: target(), half: target(), meter: el(), awake: target(),
+  document: Object.assign(doc, { createElement: el, visibilityState: 'visible' }),
+  location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } },
-  AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; destination = {}; resume() { return Promise.resolve() }
+  AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; destination = {}; resumes = 0
+    constructor() { audioContexts.push(this) }
+    resume() { this.resumes++; return Promise.resolve() }
     createBuffer(ch, n, rate) { rates.push(rate); return { duration: n / rate, getChannelData: () => new Float32Array(n) } }
     createBufferSource() { return { connect() {}, start() {}, stop() {} } } },
   Float32Array,
@@ -151,6 +166,55 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await until(() => rates.length === 2, 'a speech block from a stream without the header')
   assert.equal(rates[1], 24000, 'without the header, the rate is 24000')
   console.log('ok: the page plays the PCM at the rate of the X-Wingman-Rate header, else at 24000')
+
+  // Keep screen on (#116). A tap takes a screen wake lock and disables the other controls.
+  const { awake, ptt, half, thr, paste } = ctx
+  const controls = () => [ptt.disabled, half.disabled, thr.disabled, paste.readOnly]
+  const tap = async () => { awake.fire('pointerdown'); await sleep(20); awake.fire('pointerup'); awake.fire('click'); await sleep(20) }
+  await tap()
+  assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
+  assert.deepEqual(controls(), [true, true, true, true], 'in the mode, the other controls are disabled')
+  // A short touch in the bag changes nothing.
+  await tap()
+  assert.equal(wake.requests.length, 1, 'a short touch takes no second lock')
+  assert.equal(wake.requests[0].released, false, 'a short touch does not end the mode')
+  assert.deepEqual(controls(), [true, true, true, true], 'a short touch leaves the controls disabled')
+  // When the page is hidden, the system releases the lock; when it is visible again, the page takes a new one.
+  wake.requests[0].released = true
+  doc.visibilityState = 'hidden'; doc.fire('visibilitychange')
+  doc.visibilityState = 'visible'; doc.fire('visibilitychange')
+  await sleep(20)
+  assert.equal(wake.requests.length, 2, 'a visible page in the mode takes the lock again')
+  // A long press ends the mode; the click at its end does not start it again.
+  awake.fire('pointerdown'); await sleep(250); awake.fire('pointerup'); awake.fire('click'); await sleep(20)
+  assert.equal(wake.requests[1].released, true, 'a long press releases the lock')
+  assert.equal(wake.requests.length, 2, 'the click at the end of the long press takes no new lock')
+  assert.deepEqual(controls(), [false, false, false, false], 'after the mode, the controls work again')
+  doc.fire('visibilitychange'); await sleep(20)
+  assert.equal(wake.requests.length, 2, 'out of the mode, a visible page takes no lock')
+  console.log('ok: Keep screen on: a tap takes the lock and disables the controls, a short touch changes nothing, a long press ends it, the lock comes back when the page is visible')
+
+  // A failed lock, or a browser without one: an error line, and the mode stays off.
+  wake.fail = true
+  await tap()
+  assert.ok(lines('error').some(t => t.startsWith('keep screen on')), 'a failed lock is an error line')
+  assert.deepEqual(controls(), [false, false, false, false], 'after a failed lock, the controls work')
+  delete ctx.navigator.wakeLock
+  const before = lines('error').length
+  await tap()
+  assert.equal(lines('error').length, before + 1, 'a browser without a wake lock: an error line')
+  assert.deepEqual(controls(), [false, false, false, false], 'without a wake lock, the controls work')
+  console.log('ok: a failed or missing wake lock is an error line, and the controls stay')
+
+  // iOS puts the AudioContext of a locked phone in 'interrupted'. A visible page resumes it, with no touch.
+  const ac = audioContexts[0], n = ac.resumes
+  ac.state = 'interrupted'
+  doc.fire('visibilitychange')
+  assert.equal(ac.resumes, n + 1, 'a visible page resumes an interrupted AudioContext')
+  ac.state = 'running'
+  doc.fire('visibilitychange')
+  assert.equal(ac.resumes, n + 1, 'a running AudioContext is not resumed')
+  console.log('ok: a visible page resumes an AudioContext that is not running')
 }
 process.exit(0)  // the page tries to connect forever
 
