@@ -1,18 +1,23 @@
-<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name=theme-color content="#020a04">
 <title>{{NAME}} - wingman</title>
 <!-- every URL is relative: the wingman daemon serves this session under /<id>/ -->
 <script src=lib/marked.js></script><script src=lib/purify.js></script>
 <style>
 /* HUD look: bright 1px lines on a dark field, one phosphor green, amber only for what needs the user */
 /* the colour is a gradient, not a plain colour: with a plain html background, Chrome on macOS drew the top tiles (with content) lighter than the empty tiles below */
-:root{accent-color:#3dff7a;background:linear-gradient(var(--bg),var(--bg));height:100%;overflow:hidden;overscroll-behavior:none;
+/* iOS enlarges the text of some blocks in landscape (text size adjust); 100% keeps one size for every line */
+/* the colour under the gradient: Chrome on iOS fills the sides of a landscape phone from the colour, not the image;
+   with the gradient only, the sides were white */
+:root{accent-color:#3dff7a;background:linear-gradient(var(--bg),var(--bg)) var(--bg);height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;
   --bg:#020a04;--surface:#04130a;--hud:#3dff7a;--text:#b8ffcf;--muted:#5fcf85;--line:#1f7a3f;--code-bg:#082414;
   --amber:#ffb627;--error:#ff6b5e;--glow:0 0 3px rgb(61 255 122/.45)}
 *,*::before,*::after{box-sizing:border-box;border-radius:0}
 /* the body is the frame and #log is the only part that scrolls */
 body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Noto Sans Mono CJK TC","PingFang TC","Microsoft JhengHei",monospace;
   color:var(--text);text-shadow:var(--glow);scrollbar-color:var(--line) var(--bg);
-  margin:0;padding:1rem 0;height:100%;display:flex;flex-direction:column;gap:1rem}
+  margin:0;padding:1rem 0;height:100%;display:flex;flex-direction:column;gap:1rem;
+  /* viewport-fit=cover lets the page fill the sides of a phone in landscape; the padding keeps text off the notch */
+  padding-inline:env(safe-area-inset-left,0) env(safe-area-inset-right,0)}
 :focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 /* corner brackets drawn with gradients: the panel reads as a sight frame, not a card */
 .panel{border:1px solid var(--line);padding:.8rem 1rem 1rem;display:grid;gap:.75rem;
@@ -64,6 +69,8 @@ button:hover{background:var(--hud);color:var(--bg);text-shadow:none}
 /* the column is 50em wide, but #log spans the window so its scrollbar sits at the window edge */
 /* name the two parts: a browser extension can inject its own element into body, and a body>* rule would restyle it */
 body>header{width:min(50em,100% - 2rem);margin-inline:auto}
+/* a short window (a phone in landscape): the panel scrolls inside at most 45% of the height, so #log keeps room for the replies */
+@media (max-height:32em){body>header{max-height:45dvh;overflow-y:auto;flex:none}}
 body>#log{width:100%;padding-inline:max(1rem,(100% - 50em)/2)}
 #log>div{white-space:pre-wrap;overflow-wrap:anywhere;flex:none}
 /* the user's words: right side, dashed frame, bright green */
