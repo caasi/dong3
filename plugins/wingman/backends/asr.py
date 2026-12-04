@@ -45,8 +45,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         audio, sr = sf.read(io.BytesIO(self.rfile.read(int(self.headers["Content-Length"]))), dtype="float32")
         t0 = time.perf_counter()
+        # Whisper reads 30 s at a time; longer audio needs long-form generation, which transformers
+        # refuses without timestamps. Only above 30 s, because timestamps change the text of a short clip.
+        long_form = len(audio) > 30 * sr
         with infer:
-            text = convert(asr({"raw": audio, "sampling_rate": sr}, generate_kwargs=generate)["text"].strip())
+            text = convert(asr({"raw": audio, "sampling_rate": sr}, generate_kwargs=generate,
+                               return_timestamps=long_form)["text"].strip())
         print(f"asr {len(audio) / sr:.1f}s audio in {time.perf_counter() - t0:.2f}s: {text}", flush=True)
         body = text.encode()
         self.send_response(200)
