@@ -69,6 +69,12 @@ button:hover{background:var(--hud);color:var(--bg);text-shadow:none}
 /* the column is 50em wide, but #log spans the window so its scrollbar sits at the window edge */
 /* name the two parts: a browser extension can inject its own element into body, and a body>* rule would restyle it */
 body>header{width:min(50em,100% - 2rem);margin-inline:auto}
+/* Keep screen on: while the button is held in the mode, a fill grows from the left; its time is HOLD_MS of the script */
+#awake{position:relative;isolation:isolate}
+/* the fill is bright green over the text, and blends by difference: green text turns dark under it, the dark field turns green */
+#awake::before{content:'';position:absolute;inset:0;pointer-events:none;background:var(--hud);mix-blend-mode:difference;
+  transform:scaleX(0);transform-origin:left}
+#awake.holding::before{transform:scaleX(1);transition:transform 1.5s linear}
 /* a short window (a phone in landscape): the panel scrolls inside at most 45% of the height, so #log keeps room for the replies */
 @media (max-height:32em){body>header{max-height:45dvh;overflow-y:auto;flex:none}}
 body>#log{width:100%;padding-inline:max(1rem,(100% - 50em)/2)}
@@ -268,8 +274,9 @@ awake.addEventListener('click',async()=>{
   if(awakeOn||over) return;
   if(!navigator.wakeLock){ add('error','keep screen on: this browser has no wake lock'); return }
   if(await takeLock()&&!over) setAwake(true) });
-awake.addEventListener('pointerdown',()=>{ if(awakeOn) hold=later(()=>{ heldOff=true; lock?.release().catch(()=>{}); lock=null; setAwake(false) },HOLD_MS) });
-for(const t of ['pointerup','pointercancel','pointerleave']) awake.addEventListener(t,()=>cancel(hold));
+awake.addEventListener('pointerdown',()=>{ if(!awakeOn) return; awake.classList.add('holding');
+  hold=later(()=>{ heldOff=true; awake.classList.remove('holding'); lock?.release().catch(()=>{}); lock=null; setAwake(false) },HOLD_MS) });
+for(const t of ['pointerup','pointercancel','pointerleave']) awake.addEventListener(t,()=>{ cancel(hold); awake.classList.remove('holding') });
 document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&awakeOn&&(!lock||lock.released)) takeLock() });
 async function listen(){
   const code=`registerProcessor('tap',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0]);return true}})`;

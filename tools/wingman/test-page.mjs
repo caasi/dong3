@@ -61,7 +61,8 @@ function fetchStub(url, opts = {}) {
 }
 
 // An element whose event handlers the test can call: on(type)(event).
-const target = () => { const h = {}; return Object.assign(el(), { disabled: false, readOnly: false,
+const target = () => { const h = {}, cls = new Set(); return Object.assign(el(), { disabled: false, readOnly: false,
+  classList: { add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c) },
   addEventListener: (type, f) => { (h[type] ||= []).push(f) }, fire: (type, e = {}) => (h[type] || []).forEach(f => f(e)) }) }
 const doc = target()
 // A fake wake lock: each request makes a sentinel; wake.fail makes the next request fail.
@@ -174,7 +175,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await tap()
   assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
   assert.deepEqual(controls(), [true, true, true, true], 'in the mode, the other controls are disabled')
-  // A short touch in the bag changes nothing.
+  // A short touch in the bag changes nothing. While the button is held, it shows the press (class holding).
+  awake.fire('pointerdown')
+  assert.ok(awake.classList.contains('holding'), 'a press in the mode shows the fill of the hold')
+  awake.fire('pointerup')
+  assert.ok(!awake.classList.contains('holding'), 'a release before the end removes the fill')
   await tap()
   assert.equal(wake.requests.length, 1, 'a short touch takes no second lock')
   assert.equal(wake.requests[0].released, false, 'a short touch does not end the mode')
@@ -186,7 +191,9 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await sleep(20)
   assert.equal(wake.requests.length, 2, 'a visible page in the mode takes the lock again')
   // A long press ends the mode; the click at its end does not start it again.
-  awake.fire('pointerdown'); await sleep(250); awake.fire('pointerup'); awake.fire('click'); await sleep(20)
+  awake.fire('pointerdown'); await sleep(250)
+  assert.ok(!awake.classList.contains('holding'), 'the end of the mode removes the fill, also while the finger is still down')
+  awake.fire('pointerup'); awake.fire('click'); await sleep(20)
   assert.equal(wake.requests[1].released, true, 'a long press releases the lock')
   assert.equal(wake.requests.length, 2, 'the click at the end of the long press takes no new lock')
   assert.deepEqual(controls(), [false, false, false, false], 'after the mode, the controls work again')
