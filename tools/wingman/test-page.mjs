@@ -62,8 +62,8 @@ function fetchStub(url, opts = {}) {
   return Promise.resolve({ ok: true, status: 200, headers, body: { getReader: () => reader } })
 }
 
-// An element whose event handlers the test can call: on(type)(event).
-const target = () => { const h = {}, cls = new Set(), attrs = {}; return Object.assign(el(), { disabled: false, readOnly: false,
+// An element whose event handlers the test can call: fire(type, event).
+const target = () => { const h = {}, cls = new Set(), attrs = {}; return Object.assign(el(), { disabled: false, readOnly: false, blur() {},
   classList: { add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c) },
   setAttribute: (k, v) => { attrs[k] = String(v) }, getAttribute: k => attrs[k] ?? null,
   addEventListener: (type, f) => { (h[type] ||= []).push(f) }, fire: (type, e = {}) => (h[type] || []).forEach(f => f(e)) }) }
@@ -184,7 +184,10 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   const tap = () => press(20), hold = () => press(250)
   const key = async (k, ms) => { const e = { key: k, preventDefault() {} }
     awake.fire('keydown', e); await sleep(ms); awake.fire('keyup', e); await sleep(20) }
+  // Push-to-talk in the mode sends nothing (Space is off, and a phone has no Space): the mode turns it off.
+  ptt.checked = true; ctx.localStorage.ptt = '1'
   await tap()
+  assert.ok(!ptt.checked && ctx.localStorage.ptt === '0', 'the mode turns push-to-talk off')
   assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
   assert.ok(on(), 'a tap starts the mode (aria-pressed)')
   assert.deepEqual(controls(), [true, true, true, true], 'in the mode, the other controls are disabled')
@@ -218,6 +221,12 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   doc.visibilityState = 'visible'; doc.fire('visibilitychange')
   await sleep(20)
   assert.equal(wake.requests.length, 2, 'a visible page in the mode takes the lock again')
+  // The release event of the old lock can come late, after the page is visible again: it must not end the mode.
+  doc.visibilityState = 'hidden'; doc.fire('visibilitychange')
+  doc.visibilityState = 'visible'; doc.fire('visibilitychange')
+  wake.requests[1].lose(); await sleep(20)  // before the new lock arrives
+  assert.ok(on() && wake.requests.length === 3, 'a late release event of the old lock does not end the mode')
+  wake.requests.splice(1, 1)  // the old lock is done; the checks below count from the new one
   // A long press ends the mode at the release, not before.
   down(); await sleep(250)
   assert.ok(on() && awake.classList.contains('holding'), 'a long press keeps the mode until the release')
@@ -225,6 +234,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.ok(!on() && wake.requests[1].released, 'the release after a long press ends the mode and releases the lock')
   assert.ok(!awake.classList.contains('holding'), 'the end of the mode removes the fill')
   assert.deepEqual(controls(), [false, false, false, false], 'after the mode, the controls work again')
+  ptt.checked = true  // the mode turned it off when it took the lock again
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
   assert.ok(spaced, 'out of the mode, Space talks again')
   ptt.checked = false
@@ -259,6 +269,10 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.equal(quiet(), q0 + 2, 'a failed re-take is one quiet line')
   assert.equal(lines('error').length, errs2, 'a lost lock or a failed re-take is not an error line')
   assert.deepEqual(cues, [], 'a lost lock or a failed re-take plays no cue')
+  // A lock lost during a press: the release after it does not start the mode again.
+  await tap(); const n1 = wake.requests.length
+  down(); await sleep(20); wake.requests.at(-1).lose(); await sleep(20); up(); await sleep(20)
+  assert.ok(!on() && wake.requests.length === n1, 'a release after a lost lock does not start the mode again')
   console.log('ok: a lock lost in the mode, or a failed re-take, ends the mode with a quiet line')
 
   // A double tap while the request waits makes one request only.

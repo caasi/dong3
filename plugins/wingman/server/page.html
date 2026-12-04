@@ -110,7 +110,7 @@ code{padding:.1em .3em}
 pre{padding:.7em .9em;overflow:auto;white-space:pre;border:1px solid var(--line)}
 pre code{padding:0;background:none;font-size:1em}
 hr{border:0;border-top:1px solid var(--line)}
-@media (max-width:30em){body{padding:.6rem 0;gap:.6rem;font-size:14px}.panel{padding:.7rem .8rem .8rem}.user{max-width:92%}}
+@media (max-width:30em){body{padding-block:.6rem;gap:.6rem;font-size:14px}.panel{padding:.7rem .8rem .8rem}.user{max-width:92%}}
 
 /* a reply that needs the user's attention: amber, apart from the green of ordinary replies */
 /* a progress reply is not spoken: dimmer, smaller, a dashed edge, and no label, so it does not ask for attention.
@@ -136,7 +136,7 @@ hr{border:0;border-top:1px solid var(--line)}
 <label class=opt><input type=checkbox id=half> Half duplex (mic off while Claude speaks)</label>
 
 <label class=thr>Threshold <input type=range id=thr min=0.005 max=0.06 step=0.001> <span id=thrv></span></label>
-<button type=button id=awake>Keep screen on</button>
+<button type=button id=awake aria-pressed=false>Keep screen on</button>
 </fieldset>
 <div class=status><span class=mic>MIC</span><span class=track><span id=meter style="width:0"></span></span> <span id=st role=status></span></div>
 <div><label class=drop-label for=paste>Drop zone</label>
@@ -271,15 +271,18 @@ document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&ctx&&ctx
 // Keep screen on: a phone in a bag must stay visible, because only the visible tab listens, and iOS mutes the mic of a
 // hidden page. A touch in the bag must change nothing: the mode disables the other controls, drop, paste, Space and the
 // links of the replies, and only a long press ends it. The button acts on the release, as a desktop control does: only a
-// release after HOLD_MS ends the mode, so a short touch, a second finger or a press that leaves the button does nothing.
+// release after HOLD_MS ends the mode, so a short touch or a second finger does nothing. A press that the browser
+// cancels, or a mouse that leaves the button, does nothing either; a finger keeps the button until it lifts.
 // The system releases the lock when the page is hidden, so the page takes it again when it is visible. A lock lost while
 // the page is visible, or a re-take that fails, ends the mode with a quiet line: an ALERT in a bag helps nobody.
 const HOLD_MS=1500;
 let lock=null, awakeOn=false, asking=false, pressAt=null;
+// Push-to-talk in the mode sends nothing (the mode stops Space, and a phone has no Space), so the mode turns it off.
 const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=on; paste.readOnly=on;
+  if(on&&ptt.checked){ ptt.checked=false; ptt.onchange() }
   awake.setAttribute('aria-pressed',on); awake.textContent=on?'Screen on: hold to end':'Keep screen on' };
 const dropLock=()=>{ const l=lock; lock=null; l?.release().catch(()=>{}) };
-const lostLock=()=>{ lock=null; setAwake(false); add('dbg','(keep screen on ended: the screen lock was lost)') };
+const lostLock=()=>{ lock=null; unpress(); setAwake(false); add('dbg','(keep screen on ended: the screen lock was lost)') };
 // One request at a time. A lock that arrives when nothing wants it (the mode ended, the session stopped) is released.
 const takeLock=retake=>{ if(asking) return; asking=true;
   navigator.wakeLock.request('screen').then(l=>{ asking=false;
@@ -299,7 +302,9 @@ const isKey=e=>e.key==='Enter'||e.key===' ';
 awake.addEventListener('keydown',e=>{ if(!isKey(e)) return; e.preventDefault(); if(!e.repeat) press() });
 awake.addEventListener('keyup',e=>{ if(!isKey(e)) return; e.preventDefault(); release() });
 awake.addEventListener('contextmenu',e=>e.preventDefault());  // the long-press menu of Android
-document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&awakeOn&&(!lock||lock.released)) takeLock(true) });
+// A hidden page lets go of its lock, so a release event of the old lock that comes late (after the page is visible
+// again) does not count as a lost lock.
+document.addEventListener('visibilitychange',()=>{ if(!visible()){ dropLock(); return } if(!over&&awakeOn) takeLock(true) });
 async function listen(){
   const code=`registerProcessor('tap',class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0]);return true}})`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
