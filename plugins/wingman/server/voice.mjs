@@ -26,6 +26,7 @@ import readline from 'node:readline'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream'
+import { openaiSpeech } from './speech.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.dirname(HERE)
@@ -45,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.2.0' },
+  { name: 'wingman', version: '0.3.0' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -167,6 +168,7 @@ const TTS_WAIT_MS = 90000
 const SAY_TIMEOUT_MS = 10000
 let saying = Promise.resolve()
 function say(text) {
+  if (running.speech) return running.speech.say(text)  // tts.api "openai": the session talks to the server itself
   const r = running, url = tts('/say'), until = Date.now() + TTS_WAIT_MS
   // A text belongs to the session that said it: after a stop it is dropped, also when a new session started since.
   const post = () => new Promise(done => {
@@ -240,6 +242,8 @@ async function handle(req, res) {
     running.listeners.add(res)
     const ping = setInterval(() => res.write(': ping\n\n'), 15000)
     req.on('close', () => { clearInterval(ping); running?.listeners.delete(res) })
+  } else if (route === 'GET /audio' && running.speech) {
+    running.speech.listen(res)
   } else if (route === 'GET /audio') {
     // The page is HTTPS, so it cannot fetch the plain-HTTP TTS stream itself.
     // pipeline, not pipe: when the TTS stream breaks, the page's stream must end too, so the page connects again.
@@ -251,7 +255,8 @@ async function handle(req, res) {
     up.on('error', e => { if (!res.headersSent) res.writeHead(502).end(e.message) })
     res.on('close', () => up.destroy())
   } else if (route === 'POST /stop') {  // barge-in
-    http.request(tts('/stop'), { method: 'POST' }, r => r.resume()).on('error', () => {}).end()
+    if (running.speech) running.speech.stop()
+    else http.request(tts('/stop'), { method: 'POST' }, r => r.resume()).on('error', () => {}).end()
     res.writeHead(204).end()
   } else if (route === 'POST /msg') {  // plain text, for tests with curl
     await deliver((await body(req)).toString().trim(), 'text')
@@ -403,7 +408,13 @@ async function relink(r) {
   // that it does not serve: a URL on it stops working, so the page says so. The URL that start and the url
   // file give is always one that works.
   try {
+    const before = JSON.stringify(r.cfg.tts)
     r.cfg = reply.cfg
+    if (JSON.stringify(r.cfg.tts) !== before) {  // every TTS route follows the config of the new daemon
+      r.speech?.close()
+      r.speech = null
+      try { r.speech = speechFor(r) } catch (e) { broadcast({ kind: 'error', text: `The wingman daemon started again with a changed TTS config: ${e.message}` }) }
+    }
     r.x509 = new crypto.X509Certificate(reply.cert)
     if (r.also && reply.also !== r.also) {
       const why = reply.notes.find(t => t.includes(r.also)) ?? ''
@@ -415,6 +426,14 @@ async function relink(r) {
 }
 
 // --- start and stop
+
+// The speech client of tts.api "openai" for the TTS config of the daemon (r.cfg), or null for the /say contract.
+function speechFor(r) {
+  const { tts } = r.cfg
+  if (tts.api == null) return null
+  if (tts.api !== 'openai') throw new Error(`tts.api is "${tts.api}" in the config that the daemon read: leave it out for the /say contract, or set "openai". See references/backends.md.`)
+  return openaiSpeech(tts, { onError: text => running === r && broadcast({ kind: 'error', text }) })
+}
 
 // The URL of the page on addr, also in a file that only the owner can read. Returns a note when the server
 // certificate does not cover addr.
@@ -448,6 +467,7 @@ async function start(on) {
   try { cfg = readConfig() } catch (e) { throw new Error(`wingman is not configured: cannot read ${CONFIG} (${e.message}). Run /wingman:init.`) }
   const missing = ['host', 'port', 'tls.cert', 'tls.key', 'asr.url', 'tts.url'].filter(k => k.split('.').reduce((o, p) => o?.[p], cfg) == null)
   if (missing.length) throw new Error(`wingman is not configured: ${missing.join(', ')} missing in ${CONFIG}. Run /wingman:init.`)
+  if (cfg.tts.api != null && cfg.tts.api !== 'openai') throw new Error(`tts.api in ${CONFIG} is "${cfg.tts.api}": leave it out for the /say contract, or set "openai". See references/backends.md.`)
   language = cfg.language || 'English'
   const also = on ? address(on) : null
 
@@ -471,6 +491,7 @@ async function start(on) {
   r.cfg = reply.cfg
   r.x509 = new crypto.X509Certificate(reply.cert)  // the certificate that the daemon serves, not the file
   r.also = reply.also  // null when the daemon could not serve it: the next relink does not ask again
+  try { r.speech = speechFor(r) } catch (e) { await stop(); throw new Error(`wingman cannot start the speech: ${e.message}`) }
   const notes = [...reply.notes, ...setUrl(r, reply.also || r.cfg.host)]
   if (JSON.stringify(r.cfg) !== JSON.stringify(cfg)) {
     notes.push(`${CONFIG} changed after the wingman daemon started. The daemon uses the change after it starts again: it exits about 10 seconds after the last session stops.`)
@@ -494,6 +515,7 @@ async function stop() {
   const r = running
   running = null
   clearInterval(r.titles)
+  r.speech?.close()
   pasted = ''
   dropped = []
   r.ctl?.destroy()  // the daemon removes the route at once, before the app closes

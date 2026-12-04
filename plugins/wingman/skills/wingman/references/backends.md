@@ -2,7 +2,7 @@
 
 wingman uses two local HTTP backends: one for ASR (automatic speech recognition) and one for TTS (text-to-speech). The wingman server is the only client of each backend. The browser never connects to a backend. For this reason, a backend can listen on `127.0.0.1` and needs no TLS.
 
-Any program that obeys the contract below can be a backend. wingman knows only the contract, not the model behind it. The plugin includes a reference ASR backend in `backends/`, and example TTS servers in `examples/tts/`.
+Any program that obeys the contract below can be a backend. wingman knows only the contract, not the model behind it. For TTS, wingman can also use a server with an OpenAI-compatible speech API directly (see "TTS with an OpenAI-compatible server"). The plugin includes a reference ASR backend in `backends/`, and example TTS servers in `examples/tts/`.
 
 ## Start and stop
 
@@ -59,6 +59,34 @@ Example:
 curl --no-buffer 'http://127.0.0.1:52145/audio?s=test' > speech.pcm &
 curl --data 'Hello.' 'http://127.0.0.1:52145/say?s=test'
 ```
+
+## TTS with an OpenAI-compatible server
+
+Set `tts.api` to `"openai"` in `config.json` to use a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`) directly. Then wingman does not use the TTS contract above, and you need no example TTS server.
+
+| Key | Meaning |
+|---|---|
+| `tts.api` | `"openai"`. Without this key, wingman uses the TTS contract above. |
+| `tts.url` | Base URL of the server, for example `http://127.0.0.1:18251`. wingman adds `/v1/audio/speech`. |
+| `tts.rate` | Sample rate of the PCM that the server sends. Default `24000` (the OpenAI API). IndexTTS-2.5 sends `22050`. |
+| `tts.request` | Fixed fields of each request, as a JSON object, for example `{"model": "...", "voice": "...", "speed": 1.0}` |
+| `tts.ref_wav` | The full path of a recording of the voice. wingman does not expand `~` or a placeholder in it. wingman sends the recording as `ref_audio` with each request. `ref_audio` is a field of vLLM-Omni, not of the OpenAI API. |
+| `tts.wait` | Seconds to try again while the server refuses the connection. Default `900`. The server can load its model at the same time. |
+| `tts.timeout` | Seconds to wait for the answer to a text, and for each chunk of it. Default `300`. |
+| `tts.warm_up` | Texts that the session sends first, when it starts. Their audio is not played. Give one text for each language of the replies. |
+| `tts.command` | Optional, as for each backend: the command that starts the server. |
+
+Each request asks for a raw PCM stream: `"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`, and the text in `input`.
+
+- Each session sends its texts one at a time, in order.
+- The page plays the PCM at `tts.rate`. The browser converts the rate.
+- A barge-in drops the texts of the replies in the queue of the session and closes the open request of a reply. The server sees the closed connection. The `tts.warm_up` texts stay in the queue.
+- When nothing is sent for 15 seconds, the session sends 10 ms of silence to the page. This keeps the stream of the page open.
+- These errors stop only the current text: an HTTP error, a refused connection after `tts.wait`, no data for `tts.timeout` seconds, and a stream that the server closes before its end. The page shows the error, and the session sends the next text.
+- The session reads `tts.ref_wav` when it starts. A change of the file applies at the next start.
+- When the wingman daemon starts again, the session uses the `tts` keys that the new daemon read from `config.json`. If they changed, the session reads `tts.ref_wav` again.
+
+Note: each session sends its requests on its own. When two sessions speak at the same time, the server gets two requests at the same time. The delay in this case is not measured.
 
 ## Reference ASR backend: `backends/asr.py`
 
@@ -182,7 +210,7 @@ Credits: the streaming code is by the authors of Qwen3-TTS-streaming, a fork of 
 
 ### `openai-speech`
 
-This engine loads no model. It sends each text to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). Any Python environment with numpy can run it.
+This engine loads no model. It sends each text to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. wingman can also use such a server directly, with no `tts.py` (see "TTS with an OpenAI-compatible server"). This engine is an example of the TTS contract in front of such a server. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). Any Python environment with numpy can run it.
 
 | Argument | Meaning |
 |---|---|
@@ -206,27 +234,43 @@ Note: `/stop` takes effect when the server sends its next chunk. While the serve
 
 1. Clone index-tts-platform. Make its 2.5 environment with the steps in its `docs/DEPLOYMENT.md`. The environment is large: it was 9.5 GB on the development machine.
 2. Download the [IndexTTS-2.5](https://huggingface.co/IndexTeam/IndexTTS-2.5) model.
-3. Start the server:
+3. Put the server in `config.json`. Then wingman talks to the server directly, and the wingman daemon starts and stops it. Use full paths: the daemon does not expand `~`.
 
-   ```bash
-   examples/tts/index-tts-platform.sh ~/index-tts-platform ~/index-tts-platform/envs/index-tts25/bin/python ~/models/IndexTTS-2.5
+   ```json
+   "tts": {
+     "api": "openai",
+     "url": "http://127.0.0.1:18251",
+     "rate": 22050,
+     "ref_wav": "/home/me/voices/voice.wav",
+     "warm_up": ["先暖身一下。", "Warming up."],
+     "command": ["bash", "${CLAUDE_PLUGIN_ROOT}/examples/tts/index-tts-platform.sh", "/home/me/index-tts-platform",
+                 "/home/me/index-tts-platform/envs/index-tts25/bin/python", "/home/me/models/IndexTTS-2.5"]
+   }
    ```
 
-4. Start `tts.py` with this engine:
+4. If the default CUDA toolkit does not match the PyTorch build of the environment, add the port and the toolkit to `command`, for example `"18251", "/usr/local/cuda-13.0"`. Do not use `env` in `command`: `env` replaces itself with the next program, so the daemon does not find the command line of the server.
 
-   ```bash
-   python3 -I examples/tts/tts.py --port 52145 --engine openai-speech --url http://127.0.0.1:18251 --rate 22050 \
-     --ref-wav voice.wav --warm-up '先暖身一下。' --warm-up 'Warming up.'
-   ```
+To start the server by hand, give the script the same arguments:
 
-The wingman daemon does not start or stop this server: it starts only one `command` for TTS, and here that command is `tts.py`. Start the server yourself, for example with a systemd unit. `tts.py` waits for it (`--wait`).
+```bash
+examples/tts/index-tts-platform.sh ~/index-tts-platform ~/index-tts-platform/envs/index-tts25/bin/python ~/models/IndexTTS-2.5
+```
+
+You can also put `tts.py` with this engine in front of the server:
+
+```bash
+python3 -I examples/tts/tts.py --port 52145 --engine openai-speech --url http://127.0.0.1:18251 --rate 22050 \
+  --ref-wav voice.wav --warm-up '先暖身一下。' --warm-up 'Warming up.'
+```
+
+Then the `command` of TTS is `tts.py`, so the wingman daemon does not start or stop the server. Start the server yourself, for example with a systemd unit. `tts.py` waits for it (`--wait`).
 
 The script differs from `ttsctl.py start 2.5` of the platform in two ways:
 
 - `ttsctl.py` asks for a `config.json` in the model directory. The IndexTTS-2.5 package has none, and vLLM-Omni loads the package without it.
 - The GPU memory shares of the platform are for a 24 GB GPU. With them, a 16 GB GPU had no memory left for the KV cache of stage 0. The script uses 0.36 and 0.50 in place of 0.24 and 0.34: the same sizes in GB on a 16 GB GPU. `STAGE0_GPU` and `STAGE1_GPU` change them.
 
-Note: on the development machine, the first English text after the start took 40 seconds. The second took 0.8 seconds. For this reason, give a `--warm-up` text in each language.
+Note: on the development machine, the first English text after the start took 40 seconds. The second took 0.8 seconds. For this reason, give a warm-up text in each language (`tts.warm_up`, or `--warm-up` of `tts.py`).
 
 Credits: index-tts-platform is by yangohuang, under the Apache-2.0 license. It includes code of [IndexTTS](https://github.com/index-tts/index-tts) by the IndexTeam of bilibili, [index-tts-vllm](https://github.com/Ksuriuri/index-tts-vllm) by Ksuriuri, vLLM and vLLM-Omni. Each part keeps its own license (see `NOTICE` and `THIRD_PARTY.md` in index-tts-platform). The IndexTTS-2.5 model has its own license, the bilibili Model Use License Agreement.
 

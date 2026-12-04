@@ -43,7 +43,7 @@ Ask the user one question with three parts:
 
 - The TTS server, if the user has one, and its URL. Two kinds work:
   - A server that obeys the TTS contract in `references/backends.md`. wingman uses its URL as `tts.url`.
-  - A server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), for example index-tts-platform or vLLM-Omni. It does not obey the contract, so wingman needs `examples/tts/tts.py --engine openai-speech` in front of it. Also ask for the sample rate of its PCM (IndexTTS-2.5 sends 22050), and for the voice: a recording, or a voice name that the server knows.
+  - A server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), for example index-tts-platform or vLLM-Omni. wingman talks to it directly. Also ask for the sample rate of its PCM (IndexTTS-2.5 sends 22050), for the voice (a recording, or a voice name that the server knows), for the fields that the server needs in each request (for example a `model`), and for the command that starts the server, if the wingman daemon is to start and stop it.
 
   If step 1 found a TTS server that answers, give its URL as the default answer. If the user has no TTS server, the plan installs the CosyVoice example below.
 
@@ -58,7 +58,7 @@ The user's answer decides. Say in the plan which values you chose. This is the o
 | Apple Silicon | The model of the GPU row for the language | `--device mps --language <code>`. Not measured: if it fails, use `--device cpu`. |
 | CPU only | `openai/whisper-small` | `--device cpu --language <code>`. Tell the user that it is slow: Breeze-ASR-25 on a CPU took about 40 seconds for one utterance. |
 
-**TTS with an OpenAI-compatible server.** Install no model. `tts.command` runs `${CLAUDE_PLUGIN_ROOT}/examples/tts/tts.py` with a Python that has numpy: the Python of `<data>/asr-venv` when the plan makes it, or else a new `<data>/tts-venv` with only `numpy`. Its arguments: `--port <port> --engine openai-speech --url <the server URL> --rate <the sample rate>`, then `--ref-wav <recording>` or `--voice <name>`, and one `--warm-up` text in each language of the replies. `<port>` is `52145` when no program listens on it, or when the `tts.py` of the configured `tts.command` listens on it (`lsof -i tcp:52145 -sTCP:LISTEN`). If a different program listens on it, for example the server itself, choose a free port. `tts.url` is `http://127.0.0.1:<port>`, with the same port. The wingman daemon does not start or stop the server itself: tell the user this in the plan.
+**TTS with an OpenAI-compatible server.** Install no model and no Python environment. Set `tts.api` to `"openai"`, `tts.url` to the URL of the server, and `tts.rate` to the sample rate. Set `tts.request` to the fields that the server needs, for example `{"model": "<model>", "voice": "<name>"}`, and leave out a field that the server does not need. For a recording, set `tts.ref_wav` to its full path (no `~` and no placeholder). Set `tts.warm_up` to one text in each language of the replies. If the user gave the command that starts the server, write it as `tts.command`: then the wingman daemon starts and stops the server. Else leave out `tts.command`, and tell the user in the plan that the user starts the server. `references/backends.md`, section "TTS with an OpenAI-compatible server", has the keys, and an example for index-tts-platform.
 
 **TTS**, only if the user has no TTS server (`examples/tts/tts.py`, the example TTS server, with CosyVoice 3, model `FunAudioLLM/Fun-CosyVoice3-0.5B-2512`):
 
@@ -110,7 +110,7 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
    ```
 
    Add `opencc` to the packages only if you use `--opencc`.
-4. **TTS.** With a server that obeys the TTS contract, skip this step. With an OpenAI-compatible server, make `<data>/tts-venv` with only `numpy` if the plan needs it, and install nothing else. If the user has no TTS server, clone CosyVoice, make its environment, and download the model:
+4. **TTS.** With a server that obeys the TTS contract, or with an OpenAI-compatible server, skip this step. If the user has no TTS server, clone CosyVoice, make its environment, and download the model:
 
    ```bash
    git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git <data>/CosyVoice
@@ -120,8 +120,13 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
    ```
 
    The CosyVoice README uses Python 3.10. If a package of `requirements.txt` does not install, tell the user which package and the error.
-5. **Configuration.** Write `<data>/config.json`. The format is in the README, section "Configuration". For the plain first person, leave out `self`. Write each backend command as a list of arguments. For the directory of the plugin, write the placeholder that the `command` example in the README uses, not the path. wingman replaces the placeholder when it starts the backend. The path changes with each plugin update, so a written path stops working. For a backend that you use with no install, leave out `command`. Then wingman does not start or stop it.
-6. **Test each backend that you installed.** Run its command in the background, with its output to a file. For the test, replace the value of `--port` with a free port, and send the requests to that port: the configured port can be in use by the backend that wingman runs now. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. Also test `tts.py` in front of an OpenAI-compatible server: after `ready on`, make sure that the output has no line that starts with `warm-up failed`. Then stop the test backend, also when a check fails: wingman does not know a process on the test port, so it does not stop it. If a check failed (for `tts.py`, a line that starts with `warm-up failed` means that the server did not say a text), show the error to the user, and stop here. wingman starts the configured backend at `/wingman:start`.
+5. **Configuration.** Write `<data>/config.json`. The format is in the README, section "Configuration". For the plain first person, leave out `self`. Write each backend command as a list of arguments. For the directory of the plugin, write the placeholder that the `command` example in the README uses, not the path. wingman replaces the placeholder when it starts the backend. The path changes with each plugin update, so a written path stops working. For a backend that you use with no install, leave out `command`. Then wingman does not start or stop it. The exception is an OpenAI-compatible TTS server: if the user gave the command that starts it, write it as `tts.command` (section 2).
+6. **Test each backend that you installed.** Run its command in the background, with its output to a file. For the test, replace the value of `--port` with a free port, and send the requests to that port: the configured port can be in use by the backend that wingman runs now. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. Then stop the test backend, also when a check fails: wingman does not know a process on the test port, so it does not stop it. If a check failed, show the error to the user, and stop here. wingman starts the configured backend at `/wingman:start`. For an OpenAI-compatible TTS server, install and start nothing. If the server runs now, send it one text, with the keys that you wrote:
+   ```bash
+   curl --silent --output /tmp/wingman-tts-test.pcm --write-out '%{http_code}\n' \
+     --header 'Content-Type: application/json' --data @<request file> <tts.url>/v1/audio/speech
+   ```
+   The request file is a JSON object: the fields of `tts.request`, `"input": "Test."`, `"stream": true`, `"stream_format": "audio"` and `"response_format": "pcm"`. If `tts.ref_wav` is set, also give `ref_audio`: `data:audio/wav;base64,` followed by the base64 of the file. Make sure that the status is `200` and that the PCM file is not empty. If a check fails, show the status and the start of the file to the user, and stop here. Remove the request file and the PCM file. If the server does not run now, tell the user that the first test is at `/wingman:start`: the session then sends the `tts.warm_up` texts, and a failed text shows a `TTS:` error on the page.
 
 ## 5. Tell the user the remaining steps
 

@@ -187,7 +187,9 @@ es.onmessage=e=>{const m=JSON.parse(e.data);
 let ctx, next=0, playing=[], muted=false;
 const speaking=()=>next>ctx.currentTime;
 
-// --- output: 16-bit 24 kHz PCM from the TTS server, scheduled with a lead because chunks arrive unevenly
+// --- output: 16-bit mono PCM from the TTS server, scheduled with a lead because chunks arrive unevenly.
+// The rate is in the X-Wingman-Rate header (tts.api "openai": the rate of that server), else 24 kHz (the /say contract).
+// The browser converts the rate: iPhone Safari played 22050 Hz buffers at the right speed (2026-12-05).
 const RATE=24000, LEAD=1.0;
 // The TTS sends silence at least every 15 s (the TTS contract, references/backends.md), so a stream with no bytes for WATCHDOG_MS hangs: abort it.
 const RETRY_MS=2000, WATCHDOG_MS=20000;
@@ -196,17 +198,17 @@ const RETRY_MS=2000, WATCHDOG_MS=20000;
 async function play(){
   while(!over){ const ac=new AbortController(); let wd; const kick=()=>{ clearTimeout(wd); wd=setTimeout(()=>ac.abort(),WATCHDOG_MS) };
     try{ kick(); const r=await fetch(q('audio'),{signal:ac.signal});
-      if(r.ok){ audioLink.back(); await pump(r.body.getReader(),kick) } }catch{}
+      if(r.ok){ audioLink.back(); await pump(r.body.getReader(),kick,+r.headers.get('X-Wingman-Rate')||RATE) } }catch{}
     clearTimeout(wd); audioLink.lost();
     // ended() clears this wait, and then the promise never settles: play() stays pending, and nothing follows the loop.
     if(!over) await new Promise(t=>later(t,RETRY_MS)) }
 }
-async function pump(r,kick){ let rest=new Uint8Array(0);
+async function pump(r,kick,rate){ let rest=new Uint8Array(0);
   for(;;){const {value,done}=await r.read(); if(done) return; kick();
     const all=new Uint8Array(rest.length+value.length); all.set(rest); all.set(value,rest.length);
     const n=all.length>>1; rest=all.slice(n*2); if(!n||muted) continue;
     const pcm=new Int16Array(all.buffer,0,n); if(!pcm.some(x=>x)) continue;  // keep-alive silence
-    const buf=ctx.createBuffer(1,n,RATE), ch=buf.getChannelData(0); for(let i=0;i<n;i++) ch[i]=pcm[i]/32768;
+    const buf=ctx.createBuffer(1,n,rate), ch=buf.getChannelData(0); for(let i=0;i<n;i++) ch[i]=pcm[i]/32768;
     const src=ctx.createBufferSource(); src.buffer=buf; src.connect(ctx.destination);
     if(next<ctx.currentTime) next=ctx.currentTime+LEAD; src.start(next); next+=buf.duration;
     playing.push(src); src.onended=()=>playing=playing.filter(x=>x!==src);}
