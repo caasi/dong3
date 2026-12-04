@@ -11,6 +11,7 @@
 import { spawn, execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import os from 'node:os'
@@ -415,7 +416,7 @@ try {
   const V2 = path.join(tmp, 'plugin-v2')
   fs.mkdirSync(path.join(V2, 'server'), { recursive: true })
   fs.symlinkSync(path.join(PLUGIN, 'node_modules'), path.join(V2, 'node_modules'))
-  for (const f of ['voice.mjs', 'page.html']) fs.copyFileSync(path.join(PLUGIN, 'server', f), path.join(V2, 'server', f))
+  for (const f of ['voice.mjs', 'speech.mjs', 'page.html']) fs.copyFileSync(path.join(PLUGIN, 'server', f), path.join(V2, 'server', f))
   fs.writeFileSync(path.join(V2, 'server/daemon.mjs'),
     fs.readFileSync(path.join(PLUGIN, 'server/daemon.mjs'), 'utf8').replace(MARK, `const DAEMON_VERSION = ${VERSION + 1}`))
   const f = session(path.join(tmp, 'proj-phi'), path.join(V2, 'server/voice.mjs'))
@@ -620,6 +621,58 @@ try {
   await sleep(1500)
   assert.deepEqual(asrs(), [], 'no backend starts again after the exit of the daemon')
   console.log('ok: the daemon starts a backend again that ended by itself, and gives up after 6 ends')
+
+  // tts.api "openai": the session talks to the speech server itself. The speech of a reply goes to POST /v1/audio/speech,
+  // the page gets its PCM with the rate in a header, and a barge-in closes the open request.
+  const speechReqs = []
+  const speechServer = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', c => raw += c).on('end', () => {
+      const rec = { path: req.url, body: JSON.parse(raw), closed: false }
+      speechReqs.push(rec)
+      res.writeHead(200)
+      if (rec.body.input === 'slow') { const i = setInterval(() => res.write(Buffer.alloc(200, 1)), 50); res.on('close', () => { clearInterval(i); rec.closed = true }); return }
+      res.end(Buffer.from([1, 2, 3, 4]))
+    })
+  })
+  await new Promise(resolve => speechServer.listen(0, '127.0.0.1', resolve))
+  const speechUrl = `http://127.0.0.1:${speechServer.address().port}`
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { api: 'nope', url: speechUrl } }))
+  const nope = await d.call('start')
+  assert.equal(nope.isError, true, 'start refuses an unknown tts.api')
+  assert.match(nope.content[0].text, /tts\.api/, 'the error names tts.api')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { api: 'openai', url: speechUrl, rate: 22050, request: { voice: 'v' } } }))
+  const [, idO, tokO] = URL_RE.exec((await d.call('start')).content[0].text)
+  fs.writeFileSync(cfgPath, cfgText)
+  const auO = { headers: null, bytes: [] }
+  auO.req = https.get(`${base}/${idO}/audio?t=${tokO}`, { ca: CA }, res => { auO.headers = res.headers; res.on('data', c => auO.bytes.push(...c)) })
+  auO.req.on('error', () => {})
+  await until('the audio stream of the page opens', () => auO.headers)
+  assert.equal(auO.headers['x-wingman-rate'], '22050', 'the page gets the rate of the speech server')
+  assert.ok(!(await d.call('reply', { text: 'x', speech: 'hello' })).isError)
+  await until('the speech reaches the page', () => auO.bytes.join(',').includes('1,2,3,4'))
+  assert.deepEqual(speechReqs.map(r => [r.path, r.body.input, r.body.voice, r.body.response_format]), [['/v1/audio/speech', 'hello', 'v', 'pcm']])
+  assert.ok(!(await d.call('reply', { text: 'x', speech: 'slow' })).isError)
+  await until('the slow speech starts', () => speechReqs.length === 2)
+  assert.equal((await request(`${base}/${idO}/stop?t=${tokO}`, { method: 'POST' })).status, 204)
+  await until('the barge-in closes the open request', () => speechReqs[1].closed, 3000)
+  auO.req.destroy()
+  // The daemon starts again and reads config.json again: tts.api is gone now. The session follows the config of
+  // the new daemon, so its page gets the stream of the /say contract, and a reply no longer reaches the speech server.
+  const [dO] = daemons()
+  process.kill(dO, 'SIGKILL')
+  await until('the killed daemon is gone', () => !daemons().includes(dO))
+  await until('the session registers again', async () => listening(port) && (await hello())?.sessions === 1)
+  const auS = https.get(`${base}/${idO}/audio?t=${tokO}`, { ca: CA }).on('error', () => {})
+  await until('after the daemon restart, the audio stream of the page comes from the /say server', async () => (await ttsLog()).audio.includes(idO))
+  auS.destroy()
+  assert.ok(!(await d.call('reply', { text: 'x', speech: 'after' })).isError)
+  await sleep(1000)
+  assert.equal(speechReqs.length, 2, 'after the daemon restart, a reply does not go to the speech server')
+  assert.ok(!(await d.call('stop')).isError)
+  speechServer.close()
+  await daemonGone('after tts.api openai')
+  console.log('ok: tts.api "openai": the speech goes to the server, the page gets the rate, a barge-in closes the request; a daemon restart with a changed config changes it')
 
   // A signal ends the server: a terminal hangup reaches it, because it shares the process group of claude.
   // With two signals and stdin end together, the cleanup runs once and completes.
