@@ -189,7 +189,7 @@ const speaking=()=>next>ctx.currentTime;
 
 // --- output: 16-bit 24 kHz PCM from the TTS server, scheduled with a lead because chunks arrive unevenly
 const RATE=24000, LEAD=1.0;
-// The TTS sends silence at least every 15 s (backends/tts.py), so a stream with no bytes for WATCHDOG_MS hangs: abort it.
+// The TTS sends silence at least every 15 s (the TTS contract, references/backends.md), so a stream with no bytes for WATCHDOG_MS hangs: abort it.
 const RETRY_MS=2000, WATCHDOG_MS=20000;
 // The stream breaks while the TTS or the wingman daemon restarts: connect again, until ended(). Only the event stream
 // decides that the session is gone: an audio error, also a 404 from a failed proxy request, is a lost stream.

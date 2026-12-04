@@ -1,11 +1,14 @@
-"""Reference TTS backend for wingman: keeps CosyVoice 3 loaded and clones the voice of one prompt.
+"""Example TTS server for wingman: keeps one TTS engine loaded and speaks with one voice. wingman needs only
+the contract below, not this file.
 
 POST /say?s=<session> takes text (&speed= sets the rate of this text), GET /audio?s=<session>
 streams 16-bit 24 kHz mono PCM of that session to its listeners, POST /stop?s=<session> drops what
 is queued and what is being said for that session. Other sessions are not affected.
 The contract is in skills/wingman/references/backends.md.
 
-Run it with the Python environment of a CosyVoice checkout (https://github.com/FunAudioLLM/CosyVoice).
+--engine picks the engine: cosyvoice (the default), bluemagpie, indextts, qwen3, openai-speech, or the path of a .py
+file. Run this file with the Python environment of that engine. The arguments that this file does not
+know go to the engine; --engine <name> --help lists both.
 """
 import argparse
 import os
@@ -16,22 +19,25 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument("--cosyvoice", required=True, help="path of the CosyVoice checkout")
-ap.add_argument("--model", required=True, help="model directory, for example Fun-CosyVoice3-0.5B")
-ap.add_argument("--prompt-wav", required=True, help="a short recording of the voice to use")
-ap.add_argument("--prompt-text", required=True, help="the words spoken in --prompt-wav")
-ap.add_argument("--port", type=int, required=True)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves this directory out
+from ttslib import RATE, EngineLost, Resampler, load_engine, split_sentences  # noqa: E402
+
+# allow_abbrev=False: an engine argument such as --model must not be read as an abbreviation of ours.
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                             allow_abbrev=False, add_help=False)
+ap.add_argument("--engine", default="cosyvoice", help="cosyvoice, bluemagpie, indextts, qwen3, openai-speech, or a .py file")
+# --help belongs to the engine (add_help=False above): the shell prints its own arguments, then the engine prints its.
+helping = bool({"-h", "--help"} & set(sys.argv[1:]))
+ap.add_argument("--port", type=int, required=not helping)
 # The wingman server is the part that faces the LAN; this backend needs no wider address.
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--speed", type=float, default=1.0, help="default speech rate")
-ap.add_argument("--fp16", action="store_true", help="half precision on the GPU")
 ap.add_argument("--opencc", help="OpenCC conversion applied to all text before synthesis, for example t2s")
-args = ap.parse_args()
-
-checkout = os.path.abspath(args.cosyvoice)
-sys.path[:0] = [checkout, os.path.join(checkout, "third_party", "Matcha-TTS")]
-from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402  (needs the sys.path above)
+args, rest = ap.parse_known_args()
+if helping:
+    ap.print_help()
+    print(f"\nArguments of the {args.engine} engine:\n", flush=True)
+    load_engine(args.engine)(rest, str)  # its parser prints its help and exits
 
 if args.opencc:
     import opencc
@@ -39,10 +45,19 @@ if args.opencc:
 else:
     convert = str
 
-model = AutoModel(model_dir=args.model, fp16=args.fp16)
-# CosyVoice 3 expects this system prompt in front of the prompt transcript.
-assert model.add_zero_shot_spk("You are a helpful assistant.<|endofprompt|>" + convert(args.prompt_text), args.prompt_wav, "v")
-RATE = model.sample_rate
+Engine = load_engine(args.engine)
+engine = Engine(rest, convert)  # parses its own arguments, then loads the model
+if not getattr(engine, "has_speed", True) and args.speed != 1.0:
+    print(f"the {args.engine} engine has no speech rate: --speed {args.speed} is ignored", flush=True)
+# The first synthesis after a load is slow (BlueMagpie: first audio after 2.3 s cold, 0.4 s warm). Do it before
+# "ready", so that the first reply does not wait for it.
+try:
+    for _ in engine.say("OK.", args.speed):
+        pass
+except EngineLost as e:
+    raise SystemExit(f"the {args.engine} engine cannot work: {e}")
+except Exception as e:
+    print(f"warm-up failed: {e}", flush=True)
 
 # One model, so one synthesis loop for all sessions; the session id keeps their audio apart.
 texts: "queue.Queue[tuple[str, str, float, int]]" = queue.Queue()  # session, text, speed, gen at /say
@@ -53,23 +68,46 @@ lock = threading.Lock()
 gen: "dict[str, int]" = {}
 
 
+def pcm16(x):
+    return (x.clip(-1, 1) * 32767).astype("<i2").tobytes()
+
+
+def put(sid, mine, pcm):
+    """Sends pcm to the listeners of sid. False when /stop came after the /say of this text."""
+    with lock:  # the same lock as the increment and drain of /stop: a stopped chunk is never put
+        if gen.get(sid, 0) != mine:
+            return False
+        for q in listeners.get(sid, []):
+            q.put(pcm)
+    return True
+
+
+def speak(sid, piece, speed, mine):
+    r = Resampler(engine.rate)
+    for chunk in engine.say(convert(piece), speed):
+        if not put(sid, mine, pcm16(r.process(chunk))):
+            return False
+    return put(sid, mine, pcm16(r.flush()))
+
+
 def synth():
     while True:
         sid, text, speed, mine = texts.get()
-        if gen.get(sid, 0) != mine:
-            continue
+        # An engine that gives no audio before the whole text is done gets one sentence at a time, so the first
+        # sentence plays sooner and /stop takes effect between two sentences.
+        pieces = [text] if engine.streams else split_sentences(text)
         t0 = time.perf_counter()
-        try:
-            for out in model.inference_zero_shot(convert(text), "", "", zero_shot_spk_id="v", stream=True, speed=speed):
-                pcm = (out["tts_speech"].squeeze(0).clamp(-1, 1).numpy() * 32767).astype("<i2").tobytes()
-                with lock:  # the same lock as the increment and drain of /stop: a stopped chunk is never put
-                    if gen.get(sid, 0) != mine:
-                        break
-                    for q in listeners.get(sid, []):
-                        q.put(pcm)
-        except Exception as e:  # one text that the model cannot say (CosyVoice raised on "咳。") must not end this loop
-            print(f"could not say {text!r}: {e}", flush=True)
-            continue
+        for piece in pieces:
+            if gen.get(sid, 0) != mine:  # stopped while queued: do not spend the GPU on it
+                break
+            try:
+                if not speak(sid, piece, speed, mine):
+                    break
+            except EngineLost as e:
+                print(f"the {args.engine} engine cannot work any more: {e}", flush=True)
+                os._exit(1)  # SystemExit in a thread ends only the thread
+            except Exception as e:  # one text that the model cannot say (CosyVoice raised on "咳。") must not end this loop
+                print(f"could not say {piece!r}: {e}", flush=True)
         print(f"said {len(text)} chars in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
@@ -142,5 +180,6 @@ def fatal(a):
 
 threading.excepthook = fatal
 threading.Thread(target=synth, name="synth", daemon=True).start()
-print(f"ready on {args.host}:{args.port}, speed {args.speed}, rate {RATE}", flush=True)
-ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+server = ThreadingHTTPServer((args.host, args.port), Handler)  # bind first: "ready" means that the port answers
+print(f"ready on {args.host}:{args.port}, engine {args.engine}, speed {args.speed}, engine rate {engine.rate}", flush=True)
+server.serve_forever()

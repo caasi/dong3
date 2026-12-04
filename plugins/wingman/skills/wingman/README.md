@@ -45,13 +45,20 @@ A marketplace install also installs the Node.js dependencies. Note: a marketplac
 
 Run `/wingman:init`. Claude does the setup itself:
 
-1. It finds the operating system, the CPU, the GPU and its memory, the free disk space, and the tools. It also finds ASR and TTS backends that already answer, and offers to use them.
+1. It finds the operating system, the CPU, the GPU and its memory, the free disk space, and the tools. It also finds ASR and TTS backends that already answer, and offers to use them. It asks for your TTS server, if you have one: a server that obeys the TTS contract, or a server with an OpenAI-compatible speech API.
 2. It shows one plan: the downloads, their sizes, their directories, and the ASR and TTS models that fit the hardware. One yes from you covers the whole plan.
 3. It makes a local CA and a server certificate (`bin/wingman-tls`). It installs the backends in Python environments and downloads the models and the default voice. Then it writes the configuration.
 
 All files go into the plugin data directory. For a marketplace install from `caasi-dong3`, it is `~/.claude/plugins/data/wingman-caasi-dong3/`. The only step that you do by hand: trust the CA certificate on the voice device. `/wingman:init` gives the steps for your device.
 
-Defaults: the ASR model is Breeze-ASR-25 for Taiwan Mandarin, and a general Whisper model for other languages. On a machine with no GPU, it is a smaller Whisper model. The TTS backend is CosyVoice 3. The default voice is `asset/zero_shot_prompt.wav` from the CosyVoice repository. wingman includes no voice file, and any voice is possible: see [references/backends.md](references/backends.md).
+Defaults: the ASR model is Breeze-ASR-25 for Taiwan Mandarin, and a general Whisper model for other languages. On a machine with no GPU, it is a smaller Whisper model. If you have no TTS server, the TTS server is the CosyVoice 3 example (`examples/tts/tts.py`). Its default voice is `asset/zero_shot_prompt.wav` from the CosyVoice repository. wingman includes no voice file, and any voice is possible: see [references/backends.md](references/backends.md).
+
+## Update from 0.1.0
+
+Version 0.2.0 moved the example TTS server from `backends/tts.py` to `examples/tts/tts.py`. A `config.json` of version 0.1.0 has the old path in `tts.command`. With it, the TTS backend does not start: the daemon starts it again 5 times, then the page shows an error. Do one of these steps:
+
+- Run `/wingman:init` again. It changes the path and keeps the other arguments.
+- Change `backends/tts.py` to `examples/tts/tts.py` in `tts.command` yourself, and keep the other arguments. The daemon uses the change after it starts again (see [Configuration](#configuration)).
 
 ## Configuration
 
@@ -75,7 +82,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
   },
   "tts": {
     "url": "http://127.0.0.1:52145",
-    "command": ["<data>/tts-venv/bin/python", "-I", "${CLAUDE_PLUGIN_ROOT}/backends/tts.py", "..."]
+    "command": ["<data>/tts-venv/bin/python", "-I", "${CLAUDE_PLUGIN_ROOT}/examples/tts/tts.py", "..."]
   }
 }
 ```
@@ -93,7 +100,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 
 The wingman daemon starts each backend that has a `command`, if the backend does not answer and no process runs its command line. The backend runs apart from Claude Code. Its output is in `asr.log` or `tts.log` in the data directory. When the daemon exits, it stops each process that runs the command line of a backend. It does not stop a backend with a different command line.
 
-If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2 seconds, then 10, then 30. After 5 starts in 5 minutes, the daemon stops trying, and the page shows an error. The reference TTS backend ends itself with an error when its speech thread fails, so that the daemon can start it again.
+If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2 seconds, then 10, then 30. After 5 starts in 5 minutes, the daemon stops trying, and the page shows an error. The example TTS server (`examples/tts/tts.py`) ends itself with an error when its speech thread fails or its engine cannot work any more, so that the daemon can start it again.
 
 ## Use
 
@@ -190,7 +197,7 @@ The `wingman` skill gives the session these rules:
 - The token in the URL is the only gate. Anyone on the LAN who has the URL can type into your session. Do not share the URL.
 - Each session has its own token. A token opens only the page of its session.
 - Each `/wingman:start` makes a new token, except `/wingman:start <network>` on a page that runs: it adds an address and keeps the token. `/wingman:stop` stops the page of the session, and the old token stops working.
-- The page listens on `host`, and on the address that `/wingman:start <network>` adds, until the last session that asked for it stops. The page is never on all interfaces. The reference backends listen on `127.0.0.1` by default. The browser connects only to the wingman server.
+- The page listens on `host`, and on the address that `/wingman:start <network>` adds, until the last session that asked for it stops. The page is never on all interfaces. The reference ASR backend and the example TTS server listen on `127.0.0.1` by default. The browser connects only to the wingman server.
 - `/ca.pem` and `/ca.crt` need no token. They are the same public CA certificate, so that the voice device can trust the page. A phone installs it from `/ca.crt`, which has the type `application/x-x509-ca-cert`. The keys of the CA and of the server never leave the data directory.
 - The session sockets are in a directory that only you can read. Only you can connect to `daemon.sock`.
 - A file from the drop zone is stored with its base name only, so a name such as `../x` stays in the folder of the session. wingman never replaces a file and never runs one. Only you can read the stored files. The folder is removed when the session stops.
@@ -208,7 +215,11 @@ The `wingman` skill gives the session these rules:
 | `server/voice.mjs` | The channel MCP server and the server of the page of one session |
 | `server/daemon.mjs` | The wingman daemon: the HTTPS port, and the start and stop of the backends |
 | `server/page.html` | The page |
-| `backends/asr.py`, `backends/tts.py` | The reference backends |
+| `backends/asr.py` | The reference ASR backend |
+| `examples/tts/tts.py` | The example TTS server |
+| `examples/tts/engines/` | The engines of `examples/tts/tts.py`: `cosyvoice`, `bluemagpie`, `indextts`, `qwen3`, `openai-speech` |
+| `examples/tts/ttslib.py` | The resampler and the sentence split that the engines share |
+| `examples/tts/index-tts-platform.sh` | Starts the IndexTTS-2.5 streaming server of index-tts-platform |
 | `bin/wingman-tls` | Makes the local CA and the server certificate |
 | `bin/wingman-daemon` | Shows or stops the wingman daemon |
 | `commands/` | `/wingman:init`, `/wingman:start`, `/wingman:stop` |
