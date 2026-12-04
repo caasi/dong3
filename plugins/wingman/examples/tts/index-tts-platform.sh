@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Example: start the IndexTTS-2.5 streaming server of index-tts-platform
 # (https://github.com/yangohuang/index-tts-platform), the way that it was measured with wingman.
-# wingman then talks to it through tts.py --engine openai-speech (references/backends.md).
+# wingman talks to it directly (tts.api "openai"), or through tts.py --engine openai-speech (references/backends.md).
 #
 # This does what `ttsctl.py start 2.5` of the platform does, with two changes:
 # - `ttsctl.py` asks for a config.json in the model directory. The official IndexTTS-2.5 package has none,
@@ -12,8 +12,9 @@ set -euo pipefail
 
 if [[ $# -lt 3 ]]; then
   cat >&2 <<'USAGE'
-usage: index-tts-platform.sh <platform checkout> <python of its 2.5 environment> <IndexTTS-2.5 model directory> [port]
+usage: index-tts-platform.sh <platform checkout> <python of its 2.5 environment> <IndexTTS-2.5 model directory> [port] [CUDA toolkit]
   port: default 18251
+  CUDA toolkit: as CUDA_HOME below. An argument, so that a tts.command of wingman can give it without env.
   STAGE0_GPU, STAGE1_GPU: fractions of the GPU memory for the two stages (default 0.36 and 0.50;
   the platform uses 0.24 and 0.34 on 24 GB)
   CUDA_HOME: the CUDA toolkit to use, if the default one does not match the PyTorch build
@@ -26,6 +27,8 @@ platform=$(realpath "$1")
 python=$(realpath --no-symlinks "$2")
 model=$(realpath "$3")
 port=${4:-18251}
+CUDA_HOME=${5:-${CUDA_HOME:-}}
+if [[ -n $CUDA_HOME ]]; then export CUDA_HOME; fi
 omni=$platform/sources/index-tts-2.5-vllm-omni
 source_deploy=$omni/vllm_omni/deploy/indextts2_5_streaming_index2_aligned.yaml
 # A directory of this user only: another user cannot replace the file before vLLM reads it.
