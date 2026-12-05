@@ -46,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.5.0' },
+  { name: 'wingman', version: '0.5.1' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -273,6 +273,7 @@ async function handle(req, res) {
   if (route === 'GET /') {
     const page = fs.readFileSync(path.join(HERE, 'page.html'), 'utf8')
       .replaceAll('{{NAME}}', () => escapeHtml(running.name))  // a function: a string would expand $& and $'
+      .replaceAll('{{NOSPEAKER}}', running.cfg.speaker?.url ? '' : ' hidden')
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
   } else if (route === 'GET /events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
@@ -319,6 +320,7 @@ async function handle(req, res) {
     let t = performance.now(), step = 'recv', text = '', error, check, dropped = false
     const done = next => { ms[step] = performance.now() - t; t = performance.now(); step = next }
     const wav = await body(req), ptt = url.searchParams.get('ptt') === '1'
+    const off = url.searchParams.get('check') === '0'  // the page switch for a guest
     try {
       done('asr')
       const r = await fetch(running.cfg.asr.url, { method: 'POST', body: wav })
@@ -326,12 +328,14 @@ async function handle(req, res) {
       text = (await r.text()).trim()
       if (text && running.cfg.speaker?.url) {
         done('speaker')
-        check = await speakerCheck(wav, text, ptt)
+        // Off: the backend is not asked at all, so a guest's voice is neither dropped nor learned.
+        check = off ? { state: 'off' } : await speakerCheck(wav, text, ptt)
       }
       done('deliver')
       dropped = check?.accept === false
-      if (dropped) broadcast({ kind: 'dbg', text: `(not your voice, score ${check.score}: ${text})` })
-      else await deliver(text, 'voice', ptt ? { ptt: 'true' } : {})
+      if (dropped) broadcast({ kind: 'drop', score: check.score, text })  // the page keeps the text closed
+      // speaker "off": the owner turned the check off for a guest, so these words can be someone else's.
+      else await deliver(text, 'voice', { ...(ptt && { ptt: 'true' }), ...(check?.state === 'off' && { speaker: 'off' }) })
       done(null)
     } catch (e) {
       error = e.message

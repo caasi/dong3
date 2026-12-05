@@ -331,7 +331,7 @@ try {
   assert.equal(checked.at(-1).ptt, '1', 'and for the speaker backend')
   const dropped = await say(0.5)
   assert.deepEqual([dropped.status, dropped.body], [200, 'dropped'], 'the page learns of a drop, to play its own sound')
-  await until('the dropped utterance is shown', () => evB.text.includes('(not your voice, score 0.12: hello)'))
+  await until('the dropped utterance is shown', () => evB.text.includes('"kind":"drop","score":0.12,"text":"hello"'))
   assert.equal((await say(0.25)).status, 204)
   await until('the failed check is shown', () => evB.text.includes('Speaker check: HTTP 500. The utterance was not checked.'))
   await until('the unchecked utterance reaches B', () => b.channel.length === 3)
@@ -350,6 +350,16 @@ try {
   await until('the timeout is shown', () => evB.text.includes('Speaker check: no answer in 2 s.'))
   assert.equal(b.channel.length, 5, 'the utterance of a stuck check reaches the session')
   assert.deepEqual([checks[0].dev, checks[0].mic, 'dev' in checks[1]], ['0123456789ab', 'Headset (BT)', false], 'the device id and the name of the microphone go to timing.jsonl when the page sends them')
+  // The switch for a guest: with check=0 the backend is not asked, so nothing is dropped and nothing is learned.
+  const asked = checked.length
+  assert.equal((await say(0.5, '&check=0&ptt=1')).status, 204, 'an utterance that the check would drop passes')
+  await until('the unchecked utterance reaches B', () => b.channel.length === 6)
+  assert.equal(checked.length, asked, 'the speaker backend is not asked, so it learns nothing')
+  assert.deepEqual(b.channel[5].meta, { via: 'voice', ptt: 'true', speaker: 'off' }, 'the session learns that a guest can be speaking')
+  await until('its timing line is written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 8)
+  assert.equal(JSON.parse(fs.readFileSync(timingFile, 'utf8').trim().split('\n').at(-1)).speaker, 'off', 'timing.jsonl records that the check was off')
+  const html = (await request(`${base}/${idB}/?t=${tokB}`)).body
+  assert.match(html, /<label class=opt id=checkopt><input type=checkbox id=check checked>/, 'the page shows the switch, on, when a speaker check is configured')
   const au = https.get(`${base}/${idB}/audio?t=${tokB}`, { ca: CA }).on('error', () => {})
   await until('the audio stream reaches TTS with the session id', async () => (await ttsLog()).audio.includes(idB))
   au.destroy()

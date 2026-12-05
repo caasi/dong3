@@ -30,7 +30,7 @@ const items = [], cues = []
 const el = () => {
   const d = { dataset: {}, style: {}, children: [], classes: [], value: '', textContent: '',
     classList: { add: c => d.classes.push(c) },
-    prepend() {}, append() {}, addEventListener() {},
+    prepend() {}, append(...xs) { d.children.push(...xs) }, addEventListener() {},
     remove: () => items.splice(items.indexOf(d), 1) }
   return d
 }
@@ -85,8 +85,8 @@ const win = {}  // the handlers that the page adds to the window
 const audioContexts = []
 let es
 const ctx = {
-  log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(), ptt: target(), talk: target(), half: target(), meter: el(), awake: target(),
-  document: Object.assign(doc, { createElement: el, visibilityState: 'visible' }),
+  log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(), ptt: target(), talk: target(), check: Object.assign(target(), { checked: true }), half: target(), meter: el(), awake: target(),
+  document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible' }),
   location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } close() {} },
@@ -119,6 +119,18 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.deepEqual(cues, ['ALERT'], 'a live server error plays ALERT')
   cues.length = 0
   console.log('ok: a server error plays ALERT, a replayed one does not')
+
+  // A drop of the speaker check: the line shows the score; the words of the other voice stay closed until a click.
+  send({ kind: 'drop', score: 0.18, text: 'words of a video' })
+  const drop = items[0], more = drop.children.find(c => c.tagName === 'DETAILS')
+  assert.equal(drop.className, 'dbg')
+  assert.match(drop.textContent, /not your voice, score 0\.18/)
+  assert.ok(!drop.textContent.includes('words of a video'), 'the text is not in the line itself')
+  assert.ok(more && !more.open, 'the text is in a closed details element')
+  assert.deepEqual(more.children.map(c => [c.tagName, c.textContent]), [['SUMMARY', 'show text'], ['SPAN', 'words of a video']])
+  assert.equal(drop.dataset.from, 'server', 'a reconnect removes it with the other server lines')
+  assert.deepEqual(cues, [], 'the line plays no cue: the page already played DROP for the answer of /utt')
+  console.log('ok: a dropped utterance shows its score, and its text only on a click')
 
   // A reply from Claude: an error reply has the error frame, renders Markdown, and plays ALERT.
   send({ kind: 'reply', text: '**build failed**', level: 'error' })
@@ -226,12 +238,19 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.match(ctx.st.textContent, /release the button/, 'Space does not end the utterance of the button')
   talk.fire('pointerup', {})
   assert.equal(ctx.st.textContent, '', 'the release of the button ends it')
+  // The speaker check switch: off sends check=0, on sends nothing more.
+  assert.ok(!uttUrls.at(-1).includes('check='), 'with the check on, the page adds nothing')
+  ctx.check.checked = false
+  await ctx.send(new Array(8000).fill(0))
+  assert.ok(uttUrls.at(-1).includes('&check=0'), 'with the check off, the page sends check=0')
+  ctx.check.checked = true
   ctx.ptt.checked = false; ctx.ptt.onchange()
   console.log('ok: the hold-to-talk button follows the push-to-talk option')
 
   // Keep screen on (#116). The button acts on the release: a tap starts the mode, a release after HOLD_MS ends it.
-  const { awake, ptt, half, thr, paste } = ctx
-  const controls = () => [ptt.disabled, half.disabled, thr.disabled, paste.readOnly]
+  const { awake, ptt, half, thr, paste, check } = ctx
+  // check: a touch in the bag must not turn the speaker check off either.
+  const controls = () => [ptt.disabled, half.disabled, thr.disabled, check.disabled, paste.readOnly]
   const on = () => awake.getAttribute('aria-pressed') === 'true'
   const down = (e = {}) => awake.fire('pointerdown', e), up = (e = {}) => awake.fire('pointerup', e)
   const press = async ms => { down(); await sleep(ms); up(); await sleep(20) }
@@ -244,7 +263,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.ok(!ptt.checked && ctx.localStorage.ptt === '0', 'the mode turns push-to-talk off')
   assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
   assert.ok(on(), 'a tap starts the mode (aria-pressed)')
-  assert.deepEqual(controls(), [true, true, true, true], 'in the mode, the other controls are disabled')
+  assert.deepEqual(controls(), [true, true, true, true, true], 'in the mode, the other controls are disabled')
   // A short touch in the bag changes nothing. While the button is held, it shows the press (class holding).
   down()
   assert.ok(awake.classList.contains('holding'), 'a press in the mode shows the fill of the hold')
@@ -289,7 +308,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   up(); await sleep(20)
   assert.ok(!on() && wake.requests[1].released, 'the release after a long press ends the mode and releases the lock')
   assert.ok(!awake.classList.contains('holding'), 'the end of the mode removes the fill')
-  assert.deepEqual(controls(), [false, false, false, false], 'after the mode, the controls work again')
+  assert.deepEqual(controls(), [false, false, false, false, false], 'after the mode, the controls work again')
   ptt.checked = true  // the mode turned it off when it took the lock again
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
   assert.ok(spaced, 'out of the mode, Space talks again')
@@ -316,7 +335,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   let errs2 = lines('error').length, q0 = quiet()
   await tap(); wake.requests.at(-1).lose(); await sleep(20)
   assert.ok(!on(), 'a lock lost while the page is visible ends the mode')
-  assert.deepEqual(controls(), [false, false, false, false], 'after a lost lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false], 'after a lost lock, the controls work')
   assert.equal(quiet(), q0 + 1, 'a lost lock is one quiet line')
   await tap()
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
@@ -346,13 +365,13 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   wake.fail = true
   await tap()
   assert.ok(lines('error').some(t => t.startsWith('keep screen on')), 'a failed lock is an error line')
-  assert.deepEqual(controls(), [false, false, false, false], 'after a failed lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false], 'after a failed lock, the controls work')
   const realWake = ctx.navigator.wakeLock
   delete ctx.navigator.wakeLock
   const before = lines('error').length
   await tap()
   assert.equal(lines('error').length, before + 1, 'a browser without a wake lock: an error line')
-  assert.deepEqual(controls(), [false, false, false, false], 'without a wake lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false], 'without a wake lock, the controls work')
   ctx.navigator.wakeLock = realWake
   console.log('ok: a failed or missing wake lock is an error line, and the controls stay')
 
@@ -378,6 +397,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.ok(!awake.classList.contains('holding'), 'the stop removes the fill')
   assert.ok(!on() && awake.textContent === 'Keep screen on', 'after the stop, the button is not in the mode')
   assert.ok(awake.disabled, 'after the stop, the button is disabled')
+  assert.ok(check.disabled, 'after the stop, the speaker check switch is disabled')
   console.log('ok: the stop of the session ends the mode and releases a lock that arrives late')
 }
 process.exit(0)  // the page tries to connect forever

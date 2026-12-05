@@ -32,6 +32,7 @@ fieldset{border:0;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.4rem 1.25r
 legend,.drop-label{margin-bottom:.35rem}
 legend::before,.drop-label::before{content:'▸ '}
 .opt{display:inline-flex;align-items:center;gap:.4rem;cursor:pointer}
+.opt[hidden]{display:none}  /* the display above would beat the hidden attribute */
 .opt input{width:1.1rem;height:1.1rem;margin:0}
 button{font:inherit;font-size:.85em;letter-spacing:.05em;color:var(--hud);text-shadow:inherit;background:transparent;
   border:1px solid var(--hud);padding:.15rem .6rem;cursor:pointer}
@@ -136,6 +137,8 @@ hr{border:0;border-top:1px solid var(--line)}
 <div class=name>wingman: {{NAME}}</div>
 <fieldset><legend>MIC</legend>
 <label class=opt><input type=checkbox id=ptt> Push-to-talk: hold Space or the button (off: always listening)</label>
+<!-- Not saved: a reload turns the check on again, so it is not left off after a guest. -->
+<label class=opt id=checkopt{{NOSPEAKER}}><input type=checkbox id=check checked> Speaker check (off for a guest)</label>
 <button type=button id=talk aria-pressed=false hidden>Hold to talk</button>
 <label class=opt><input type=checkbox id=half> Half duplex (mic off while Claude speaks)</label>
 
@@ -186,7 +189,7 @@ function ended(){ if(over) return;
   add('error','This wingman session stopped. Close this tab. Run /wingman:start in Claude Code for a new URL.');
   over=true; timers.forEach(clearTimeout); es.close(); mic?.getTracks().forEach(t=>t.stop()); meter.style.width=0;
   // readOnly, not disabled: text left in the drop zone stays selectable, and a dropped file does not open in the tab.
-  ptt.disabled=half.disabled=thr.disabled=awake.disabled=true; paste.readOnly=true; paste.placeholder='';
+  ptt.disabled=half.disabled=thr.disabled=check.disabled=awake.disabled=true; paste.readOnly=true; paste.placeholder='';
   unpress(); dropLock(); awakeOn=false; awake.setAttribute('aria-pressed',false); awake.textContent='Keep screen on';
  }
 es.onerror=()=>{ if(es.readyState===EventSource.CLOSED) ended(); else eventsLink.lost() };
@@ -198,6 +201,10 @@ es.onmessage=e=>{const m=JSON.parse(e.data);
   if(m.kind==='paste-clear'){ if(paste.value===m.text) paste.value='';
     for(const n of m.files||[]) [...dropped.children].find(li=>li.textContent===n)?.remove();
     if(m.text||m.files?.length) add('dbg','(Claude read the drop zone)'); return }
+  // A drop: the words of another voice (a video, a guest) stay closed, and show only on a click.
+  if(m.kind==='drop'){ add('dbg',`(not your voice, score ${m.score})`,m.at,m.replay); const d=log.firstElementChild; d.dataset.from='server';
+    const x=document.createElement('details'), s=document.createElement('summary'), w=document.createElement('span');
+    s.textContent='show text'; w.textContent=m.text; x.append(s,w); d.append(x); return }
   add(m.kind, m.kind==='user'?'You: '+m.text:m.text, m.at, m.replay); const d=log.firstElementChild; d.dataset.from='server';
   // Images are data URIs from the session, in img elements only: an SVG in an img cannot run a script.
   for(const src of m.images||[]) if(/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/.test(src)){
@@ -282,7 +289,7 @@ document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&ctx&&ctx
 const HOLD_MS=1500;
 let lock=null, awakeOn=false, asking=false, pressAt=null;
 // Push-to-talk in the mode sends nothing (the mode stops Space and the hold-to-talk button), so the mode turns it off.
-const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=on; paste.readOnly=on;
+const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=check.disabled=on; paste.readOnly=on;
   if(on&&ptt.checked){ ptt.checked=false; ptt.onchange() }
   awake.setAttribute('aria-pressed',on); awake.textContent=on?'Screen on: hold to end':'Keep screen on' };
 const dropLock=()=>{ const l=lock; lock=null; l?.release().catch(()=>{}) };
@@ -363,7 +370,7 @@ async function send(samples,endMs,byKey){  // byKey: push-to-talk
   status('Recognizing…');
   // The microphone, for timing.jsonl only: is the device id of a browser stable enough to tell microphones apart (#120)?
   const tr=mic?.getAudioTracks?.()[0], dev=(tr?.getSettings?.().deviceId||'').slice(0,12), name=tr?.label||'';
-  const more=`${byKey?'&ptt=1':''}${dev?'&dev='+encodeURIComponent(dev):''}${name?'&mic='+encodeURIComponent(name):''}`;
+  const more=`${check.checked?'':'&check=0'}${byKey?'&ptt=1':''}${dev?'&dev='+encodeURIComponent(dev):''}${name?'&mic='+encodeURIComponent(name):''}`;
   let r; try{ r=await fetch(`${q('utt')}&end=${endMs||0}${more}`,{method:'POST',body:wav16(samples)}) }  // end: for timing.jsonl
   catch(e){ status(''); add('error',`ASR: could not send the utterance, it is lost (${e.message})`); return }
   if(!r.ok){ status('ASR failed '+r.status); return }
