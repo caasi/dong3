@@ -1,7 +1,8 @@
 """A TTS server with an OpenAI-compatible speech API (POST /v1/audio/speech) as an engine: the engine sends
 each text to the server and streams back the PCM. It loads no model, so it needs only numpy.
 
-It asks for a raw PCM stream: "stream": true, "stream_format": "audio", "response_format": "pcm". vLLM-Omni
+It asks for a raw PCM stream: "stream": true, "stream_format": "audio", "response_format": "pcm".
+With --extra '{"stream": null}', it sends no "stream" field. vLLM-Omni
 (https://github.com/vllm-project/vllm-omni) and index-tts-platform (https://github.com/yangohuang/index-tts-platform)
 serve this API. "ref_audio" (the voice to clone) is an extension of vLLM-Omni, not of the OpenAI API.
 """
@@ -27,7 +28,8 @@ class Engine:
         ap.add_argument("--model", help='the "model" field')
         ap.add_argument("--voice", help='the "voice" field: a voice name that the server knows')
         ap.add_argument("--ref-wav", help='a recording of the voice, sent as "ref_audio" with each request')
-        ap.add_argument("--extra", default="{}", help="more fields of the request, as a JSON object")
+        ap.add_argument("--extra", default="{}",
+                        help='more fields of the request, as a JSON object. "stream": null leaves the stream field out')
         ap.add_argument("--no-speed", action="store_true", help='do not send "speed": for a server that accepts only 1.0')
         ap.add_argument("--timeout", type=float, default=300,
                         help="seconds to wait for the answer to a text, and for each chunk of it. Default 300")
@@ -38,6 +40,8 @@ class Engine:
         self.url = a.url.rstrip("/") + "/v1/audio/speech"
         self.rate, self.has_speed, self.timeout = a.rate, not a.no_speed, a.timeout
         self.body = json.loads(a.extra)
+        # "stream": null leaves the field out: speech.cpp refuses each field that it does not know.
+        self.send_stream = self.body.pop("stream", True) is not None
         for key, value in (("model", a.model), ("voice", a.voice)):
             if value:
                 self.body[key] = value
@@ -69,7 +73,9 @@ class Engine:
                 time.sleep(2)
 
     def say(self, text, speed):
-        body = dict(self.body, input=text, stream=True, stream_format="audio", response_format="pcm")
+        body = dict(self.body, input=text, stream_format="audio", response_format="pcm")
+        if self.send_stream:
+            body["stream"] = True
         if self.has_speed:
             body["speed"] = speed
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})

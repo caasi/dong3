@@ -15,6 +15,9 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
   const client = url.protocol === 'https:' ? https : http
   const rate = tts.rate || 24000
   const fields = { ...tts.request }
+  // "stream": null leaves the field out: speech.cpp refuses each field that it does not know.
+  const sendStream = fields.stream !== null
+  delete fields.stream
   if (tts.ref_wav) fields.ref_audio = `data:audio/wav;base64,${fs.readFileSync(tts.ref_wav).toString('base64')}`
   // The server can load its model for minutes, and the daemon starts it at the same time as the session.
   const waitMs = (tts.wait ?? 900) * 1000, timeoutMs = (tts.timeout ?? 300) * 1000
@@ -66,7 +69,7 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
         done()
       })
       open = { req, mine }
-      req.end(JSON.stringify({ ...fields, input: text, stream: true, stream_format: 'audio', response_format: 'pcm' }))
+      req.end(JSON.stringify({ ...fields, input: text, ...(sendStream && { stream: true }), stream_format: 'audio', response_format: 'pcm' }))
     }
     attempt()
   })
