@@ -50,7 +50,7 @@ import http from 'node:http'
 const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
-  if (mode === 'asr') { req.resume(); req.on('end', () => res.end(req.method === 'POST' ? 'hello' : '')); return }
+  if (mode === 'asr') { let b = ''; req.on('data', c => b += c).on('end', () => b === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' ? 'hello' : '')); return }
   if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
   if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio })); return }
   if (u.pathname === '/mode') { modes[u.searchParams.get('s')] = u.searchParams.get('audio'); res.writeHead(204).end(); return }
@@ -283,8 +283,23 @@ try {
   assert.deepEqual((await ttsLog()).said, [{ s: idA, text: 'spoken-for-A' }], 'the speech goes to TTS with the session id')
 
   await until('the ASR backend listens', () => listening(asrPort))
-  assert.equal((await request(`${base}/${idB}/utt?t=${tokB}`, { method: 'POST', body: 'RIFF' })).status, 204)
+  // One second of audio: a 44-byte WAV header, then 16 kHz of 16-bit samples.
+  const utt = await request(`${base}/${idB}/utt?t=${tokB}&end=700`, { method: 'POST', body: Buffer.alloc(44 + 32000) })
+  assert.equal(utt.status, 204)
+  assert.match(utt.headers['server-timing'] ?? '', /^recv;dur=\d+, asr;dur=\d+, deliver;dur=\d+$/, 'the daemon passes the Server-Timing of /utt to the page')
+  const timingFile = path.join(DATA, 'timing.jsonl')
+  await until('the timing line is written', () => fs.existsSync(timingFile) && fs.readFileSync(timingFile, 'utf8').endsWith('\n'))
+  const timing = fs.readFileSync(timingFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.deepEqual(timing.map(t => [t.session, t.audio_s, t.end_ms, t.chars, t.error, ...['recv_ms', 'asr_ms', 'deliver_ms'].map(k => typeof t[k])]),
+    [[idB, 1, 700, 5, undefined, 'number', 'number', 'number']], 'one timing line for the utterance, with the length of the audio and of the text')
   await until('the ASR text reaches B', () => evB.text.includes('"kind":"user","text":"hello"'))
+  // A failed utterance is timed and logged too: the slow and failed ones are part of the wait.
+  const failed = await request(`${base}/${idB}/utt?t=${tokB}`, { method: 'POST', body: 'FAIL' })
+  assert.equal(failed.status, 502)
+  assert.match(failed.headers['server-timing'] ?? '', /^recv;dur=\d+, asr;dur=\d+$/, 'a failed ASR request still gives the parts it measured')
+  await until('the timing line of the failure is written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 2)
+  const fail = JSON.parse(fs.readFileSync(timingFile, 'utf8').trim().split('\n')[1])
+  assert.deepEqual([fail.chars, fail.error, typeof fail.asr_ms, 'deliver_ms' in fail, 'end_ms' in fail], [0, 'HTTP 500', 'number', false, false], 'the failure line names the error; a request without end has no end_ms')
   assert.ok(!evA.text.includes('hello'), 'the utterance of B must not reach A')
   assert.equal((await request(`${base}/${idA}/msg?t=${tokA}`, { method: 'POST', body: 'typed for A' })).status, 204)
   await until('the channel messages reach their sessions', () => a.channel.length && b.channel.length)
