@@ -245,7 +245,7 @@ A voice message carries `meta.via` (`voice`, or `text` for typed text). It also 
 | `examples/tts/tts.py` | The example TTS server |
 | `examples/tts/engines/` | The engines of `examples/tts/tts.py`: `cosyvoice`, `bluemagpie`, `indextts`, `qwen3`, `openai-speech` |
 | `examples/tts/ttslib.py` | The resampler and the sentence split that the engines share |
-| `examples/tts/index-tts-platform.sh` | Starts the IndexTTS-2.5 streaming server of index-tts-platform |
+| `examples/tts/index-tts-platform.sh` | Starts the IndexTTS-2.5 server of index-tts-platform, with the streaming or the quality-segment profile |
 | `bin/wingman-tls` | Makes the local CA and the server certificate |
 | `bin/wingman-daemon` | Shows or stops the wingman daemon |
 | `commands/` | `/wingman:init`, `/wingman:start`, `/wingman:stop` |
