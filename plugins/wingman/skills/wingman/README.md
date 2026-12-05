@@ -197,7 +197,7 @@ node <plugin directory>/bin/wingman-daemon stop ~/.claude/plugins/data/wingman-c
 The page makes five sounds with Web Audio. There are no sound files. The sounds have a generic fighter-jet cockpit feel:
 
 - **ACK:** three low beeps, when the ASR backend returns your words.
-- **DROP:** a falling two-tone, when the speaker check dropped the utterance as not your voice. If you hear it after your own words, the check does not know your voice on this microphone: hold to talk for the next 3 sentences. See [Speaker check](#the-page).
+- **DROP:** two low buzzes, when the speaker check dropped the utterance as not your voice. If you hear it after your own words, the check does not know your voice on this microphone: hold to talk for the next 3 sentences. See [Speaker check](#the-page).
 - **ALERT:** a low and high two-tone, four pairs with no gap, only for a reply that needs your attention now (a decision, an approval, an error), and for each error line. A reloaded page plays no sound for the old messages.
 - **REPLY:** one soft, quiet beep for an ordinary reply and for a progress reply.
 - **DONE:** the REPLY beep twice, when work that you asked for is finished.
