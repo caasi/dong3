@@ -46,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.4.0' },
+  { name: 'wingman', version: '0.4.1' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -185,6 +185,19 @@ function say(text) {
   saying = saying.then(post)
 }
 
+// One JSON line per utterance in <data>/timing.jsonl, to find where the wait after speech goes.
+// A measurement aid only: a failed write must not lose the utterance, so its error is dropped.
+// endMs is the end wait in the audio as the page reports it (0 for push-to-talk), chars the length of the text
+// (0 for noise), error the reason a failed utterance is lost.
+function logTiming(wavBytes, endMs, chars, ms, error) {
+  const line = { at: new Date().toISOString(), session: running.id, audio_s: Math.max(0, (wavBytes - 44) / 32000).toFixed(2) * 1 }
+  if (Number.isFinite(endMs)) line.end_ms = endMs
+  line.chars = chars
+  for (const [k, v] of Object.entries(ms)) line[`${k}_ms`] = Math.round(v)
+  if (error !== undefined) line.error = error
+  fs.appendFile(path.join(DATA, 'timing.jsonl'), JSON.stringify(line) + '\n', () => {})
+}
+
 async function deliver(text, via) {
   if (!text) return
   broadcast({ kind: 'user', text })
@@ -274,16 +287,29 @@ async function handle(req, res) {
     dropped.push(file)
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ name: path.basename(file) }))
   } else if (route === 'POST /utt') {  // one spoken utterance as a WAV
+    // Each part ends when its step ends, also when the step fails: a failed utterance is part of the wait too.
+    const ms = {}
+    let t = performance.now(), step = 'recv', text = '', error
+    const done = next => { ms[step] = performance.now() - t; t = performance.now(); step = next }
     const wav = await body(req)
     try {
+      done('asr')
       const r = await fetch(running.cfg.asr.url, { method: 'POST', body: wav })
       if (!r.ok) throw new Error(`HTTP ${r.status}`)
-      await deliver((await r.text()).trim(), 'voice')
-      res.writeHead(204).end()
+      text = (await r.text()).trim()
+      done('deliver')
+      await deliver(text, 'voice')
+      done(null)
     } catch (e) {
-      broadcast({ kind: 'error', text: `ASR: ${e.message}` })
-      res.writeHead(502).end()
+      error = e.message
+      done(null)
     }
+    const end = url.searchParams.get('end')
+    logTiming(wav.length, end === null ? undefined : Number(end), text.length, ms, error)
+    const timing = { 'Server-Timing': Object.entries(ms).map(([k, v]) => `${k};dur=${Math.round(v)}`).join(', ') }
+    if (error === undefined) { res.writeHead(204, timing).end(); return }
+    broadcast({ kind: 'error', text: `ASR: ${error}` })
+    res.writeHead(502, timing).end()
   } else {
     res.writeHead(404).end()
   }
