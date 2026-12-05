@@ -336,9 +336,9 @@ async function listen(){
     }
   };
 }
-// Four cues with a generic fighter-jet cockpit feel, synthesized here (no sound files).
+// Five cues with a generic fighter-jet cockpit feel, synthesized here (no sound files).
 // ACK: three low beeps when the speech is recognized. DROP: two low buzzes when the speaker check dropped it. ALERT: an alternating two-tone, four low-high pairs without a gap, for a reply with level attention or error. REPLY: one soft beep for an ordinary or a progress reply. DONE: REPLY twice, for level done.
-// Each cue is [wave, [Hz, seconds]...]; 0 Hz is a gap. Beep 105 ms, gap 95 ms.
+// Each cue is [wave, [Hz, seconds]...]; 0 Hz is a gap. ACK and ALERT: beep 105 ms, gap 95 ms.
 const CUES={
   ACK:['triangle',[[240,.105],[0,.095],[240,.105],[0,.095],[240,.105]]],
   DROP:['square',[[160,.13],[0,.07],[160,.13]]],  // two low buzzes: the speaker check dropped the utterance; the owner chose 2, not ACK's 3
