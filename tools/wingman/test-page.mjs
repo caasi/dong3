@@ -44,12 +44,12 @@ const log = { prepend: d => items.unshift(d), get firstElementChild() { return i
 const steps = []
 let audioCalls = 0, cut = () => {}
 const rates = []  // the sample rate of each buffer that the page makes
-// /utt answers after 60 ms with the Server-Timing in uttTiming ('' for a server without it).
-let uttTiming = '', uttStatus = 204
+// /utt answers after 60 ms with uttStatus.
+let uttStatus = 204
 const uttUrls = []
 function fetchStub(url, opts = {}) {
   if (String(url).startsWith('utt')) uttUrls.push(String(url))
-  if (String(url).startsWith('utt')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus, headers: { get: name => name === 'Server-Timing' && uttTiming || null } }))
+  if (String(url).startsWith('utt')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus }))
   if (!String(url).startsWith('audio')) return Promise.resolve({ ok: true, status: 204 })
   audioCalls++
   const step = steps.shift() ?? 'fail'
@@ -137,32 +137,22 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   cues.length = 0
   console.log('ok: an error reply has the red frame and plays ALERT, also in the history without a cue')
 
-  // An utterance: the page splits the round trip with the Server-Timing of /utt, in a line that stays in the log.
-  // A VAD cut keeps the END_MS of silence at the end of the samples: it is the end wait, not speech.
-  const timingLines = () => dbgOf('s speech ')
-  // The upload is well above the rounding of the line (0.01 s), so a formula that leaves it out fails.
-  uttTiming = 'recv;dur=30, asr;dur=20, deliver;dur=10'
+  // An utterance: the page shows no timing (it goes only to timing.jsonl), but sends the end wait for it.
+  const logBefore = items.length
   await ctx.send(new Array(27200).fill(0), 700)
-  const vad = timingLines()[0] ?? ''
-  assert.match(vad, /^\(1\.0s speech \+ 0\.70s end wait · round trip (0\.\d\d)s = upload 0\.03s \+ ASR 0\.02s \+ deliver 0\.01s \+ other (-?0\.\d\d)s\)$/)
-  const [rt, other] = /round trip ([\d.]+)s.*other (-?[\d.]+)s/.exec(vad).slice(1).map(Number)
-  assert.ok(Math.abs(rt - (0.03 + 0.02 + 0.01) - other) <= 0.011, `other is the round trip less the server parts: ${vad}`)
-  // Push-to-talk sends at the key release: no end wait.
-  uttTiming = ''
-  await ctx.send(new Array(8000).fill(0))
-  assert.match(timingLines()[0] ?? '', /^\(0\.5s speech · push-to-talk · round trip 0\.\d\ds\)$/, 'push-to-talk, and a server without Server-Timing: no split')
+  assert.equal(ctx.st.textContent, '', 'the status clears after a recognized utterance')
+  await ctx.send(new Array(8000).fill(0))  // push-to-talk: no end wait
+  assert.equal(items.length, logBefore, 'an utterance adds no line to the page log')
   assert.deepEqual(cues.filter(c => c === 'ACK'), ['ACK', 'ACK'], 'each recognized utterance plays ACK')
   assert.deepEqual(uttUrls.map(u => new URLSearchParams(u.split('?')[1]).get('end')), ['700', '0'], 'the page sends the end wait to the server: 0 for push-to-talk')
-  // A failed utterance: no ACK and no timing line; the status line names the failure.
-  const timingsBefore = timingLines().length
-  uttStatus = 502; uttTiming = 'recv;dur=5, asr;dur=30'
+  // A failed utterance: no ACK; the status line names the failure.
+  uttStatus = 502
   await ctx.send(new Array(16000).fill(0), 700)
-  uttStatus = 204; uttTiming = ''
+  uttStatus = 204
   assert.equal(ctx.st.textContent, 'ASR failed 502')
-  assert.equal(timingLines().length, timingsBefore, 'a failed utterance adds no timing line')
   assert.deepEqual(cues.filter(c => c === 'ACK'), ['ACK', 'ACK'], 'a failed utterance plays no ACK')
   cues.length = 0
-  console.log('ok: each utterance adds a timing line, split by the Server-Timing of /utt')
+  console.log('ok: an utterance shows no timing on the page, and sends the end wait for timing.jsonl')
 
   // The first /audio failed at the start, and the page retries every RETRY_MS: one line for the loss, however many tries.
   await sleep(200)

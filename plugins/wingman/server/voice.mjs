@@ -46,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.4.1' },
+  { name: 'wingman', version: '0.4.2' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -306,10 +306,9 @@ async function handle(req, res) {
     }
     const end = url.searchParams.get('end')
     logTiming(wav.length, end === null ? undefined : Number(end), text.length, ms, error)
-    const timing = { 'Server-Timing': Object.entries(ms).map(([k, v]) => `${k};dur=${Math.round(v)}`).join(', ') }
-    if (error === undefined) { res.writeHead(204, timing).end(); return }
+    if (error === undefined) { res.writeHead(204).end(); return }
     broadcast({ kind: 'error', text: `ASR: ${error}` })
-    res.writeHead(502, timing).end()
+    res.writeHead(502).end()
   } else {
     res.writeHead(404).end()
   }

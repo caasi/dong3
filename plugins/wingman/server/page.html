@@ -355,24 +355,11 @@ function playCue(name){
 // endMs: the silence at the end of the samples that made the cut (VAD); push-to-talk has none.
 async function send(samples,endMs){
   if(over||!visible()) return;
-  const t0=performance.now(); status('Recognizing…');
+  status('Recognizing…');
   let r; try{ r=await fetch(`${q('utt')}&end=${endMs||0}`,{method:'POST',body:wav16(samples)}) }  // end: for timing.jsonl
   catch(e){ status(''); add('error',`ASR: could not send the utterance, it is lost (${e.message})`); return }
   if(!r.ok){ status('ASR failed '+r.status); return }
-  playCue('ACK');
-  const line=timingLine(samples.length/16000, endMs, performance.now()-t0, r.headers?.get('Server-Timing'));
-  status(line); add('dbg',line);
-}
-// Where the wait after speech goes: the end wait (the configured silence before a VAD cut, not a measured time),
-// then the round trip of /utt. The server gives its own parts in Server-Timing (voice.mjs); "other" is the rest of
-// the round trip: the WAV encoding here, the daemon, and the network apart from the upload.
-function timingLine(audioS, endMs, rtMs, serverTiming){
-  const s=ms=>(ms/1000).toFixed(2)+'s', t={};
-  for(const m of (serverTiming||'').matchAll(/(\w+);dur=([\d.]+)/g)) t[m[1]]=+m[2];
-  const wait=endMs?` + ${s(endMs)} end wait`:' · push-to-talk';
-  const split=t.recv!=null&&t.asr!=null&&t.deliver!=null
-    ?` = upload ${s(t.recv)} + ASR ${s(t.asr)} + deliver ${s(t.deliver)} + other ${s(rtMs-t.recv-t.asr-t.deliver)}`:'';
-  return `(${(audioS-(endMs||0)/1000).toFixed(1)}s speech${wait} · round trip ${s(rtMs)}${split})`;
+  playCue('ACK'); status('');
 }
 // Push-to-talk: hold the space key. The pre-roll buffer keeps the first word that starts with the key press.
 let utt=null, pre=[], voiced=0;
