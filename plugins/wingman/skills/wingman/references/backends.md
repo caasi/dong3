@@ -1,6 +1,6 @@
 # Backends
 
-wingman uses two local HTTP backends: one for ASR (automatic speech recognition) and one for TTS (text-to-speech). The wingman server is the only client of each backend. The browser never connects to a backend. For this reason, a backend can listen on `127.0.0.1` and needs no TLS.
+wingman uses two local HTTP backends: one for ASR (automatic speech recognition) and one for TTS (text-to-speech). A third backend is optional: the speaker check, which drops an utterance that is not the voice of the owner. The wingman server is the only client of each backend. The browser never connects to a backend. For this reason, a backend can listen on `127.0.0.1` and needs no TLS.
 
 Any program that obeys the contract below can be a backend. wingman knows only the contract, not the model behind it. For TTS, wingman can also use a server with an OpenAI-compatible speech API directly (see "TTS with an OpenAI-compatible server"). The plugin includes a reference ASR backend in `backends/`, and example TTS servers in `examples/tts/`.
 
@@ -8,8 +8,8 @@ Any program that obeys the contract below can be a backend. wingman knows only t
 
 The wingman daemon starts and stops the backends (see the README). The `command` of a backend in `config.json` is optional.
 
-- When a session connects, the daemon starts each backend that has a `command`. It does not start a backend that answers on its URL. It also does not start a backend when a process with the exact command line runs: it uses that process.
-- The daemon starts a backend in its own process group. The output goes to `asr.log` or `tts.log` in the data directory.
+- When a session connects, the daemon starts each backend that has a `command` (`asr`, `tts` and `speaker`). It does not start a backend that answers on its URL. It also does not start a backend when a process with the exact command line runs: it uses that process.
+- The daemon starts a backend in its own process group. The output goes to `asr.log`, `tts.log` or `speaker.log` in the data directory.
 - When the daemon exits, it stops each process group whose command line is the `command` of a backend. This includes a backend that you started by hand with the same command line. A backend with a different command line continues to run.
 - The daemon sends SIGTERM to the process group. If the group still runs after 5 seconds, the daemon sends SIGKILL.
 - If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2, 10, then 30 seconds. After 5 starts in 5 minutes, it stops trying and the page shows an error. It does not watch a program with a different command line.
@@ -32,6 +32,22 @@ Example:
 ```bash
 curl --data-binary @utterance.wav http://127.0.0.1:52148/
 ```
+
+## Speaker check contract (optional)
+
+The configuration value `speaker.url` is the full URL of the check. Without `speaker`, wingman sends every utterance with text to the session, as before. With it, wingman sends each utterance that the ASR gave text for to this URL, after the ASR.
+
+| Request | Body | Response |
+|---|---|---|
+| `POST <speaker_url>?text=<ASR text>`, with the header `X-Wingman-Speaker: 1` | The same WAV file as for the ASR | `200` with JSON: `{"accept": true or false, "score": number or null, "state": "enrolling" or "checking"}` |
+| The same, with `&ptt=1` | The same | The same. `ptt=1`: the owner held push-to-talk for this utterance. |
+
+- `accept: false` drops the utterance: it does not reach the session. The page shows it as a dim line with the score and the text, so that you can see a wrong drop.
+- `score` and `state` go to `timing.jsonl`. `score` is `null` while the backend has no voiceprint yet.
+- A status other than `200`, or no answer, lets the utterance through. The page shows an error. A lost check is better than lost words.
+- The backend must refuse a request without the header `X-Wingman-Speaker: 1` (the reference backend answers `403`). A web page in a browser on this machine can send a POST to `127.0.0.1`, and could then reset the voiceprints or teach the backend another voice. A browser sends a custom header only after a CORS preflight, and the backend does not answer a preflight.
+- The ASR text goes in the query. A request line of more than 64 KB is refused (`414` from Python `http.server`), which is about 7000 Chinese characters after percent-encoding. Not measured: an utterance with that much text is not expected. The check then fails open.
+- The check has state: the voiceprints of the owner. All sessions use the same backend, so they share the voiceprints.
 
 ## TTS contract
 
@@ -104,6 +120,37 @@ It keeps a Whisper-family model loaded with Hugging Face Transformers. Install `
 ```bash
 python -I backends/asr.py --model openai/whisper-large-v3 --port 52148 --language en
 ```
+
+## Reference speaker check: `backends/speaker.py`
+
+It compares each utterance with voiceprints of the owner. It uses sherpa-onnx and a speaker-embedding model, on the CPU. Install `numpy`, `soundfile` and `sherpa-onnx` in a Python environment. The reference model is CAM++ for Chinese and English, 28 MB: `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` from the `speaker-recongition-models` release of sherpa-onnx (the misspelling is in the name of the release).
+
+| Argument | Meaning |
+|---|---|
+| `--model` | The speaker-embedding model (`.onnx`) |
+| `--store` | The JSON file of the voiceprints. The backend writes it with mode 600. |
+| `--port` | Port to listen on |
+| `--host` | Address to listen on. Default `127.0.0.1` |
+| `--threshold` | The lowest score that passes. Default 0.35 |
+| `--threads` | CPU threads. Default 1 |
+
+```bash
+python -I backends/speaker.py --model 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx \
+  --store voiceprints.json --port 52150
+```
+
+How it learns the voice:
+
+1. **Enrollment.** While there is no voiceprint, every utterance passes. An utterance is a candidate when the ASR gave text, the text is not a repeat loop (the same short text 5 times or more), and the audio is longer than 1.5 seconds. Of the first 8 candidates, the 5 that agree most with the others make the first voiceprint. Push-to-talk candidates are kept first.
+2. **Check.** After that, an utterance passes when its score against one voiceprint is at the threshold or more. A push-to-talk utterance always passes.
+3. **A new microphone.** A different microphone changes the voice too much for one voiceprint. When 3 push-to-talk candidates in a row fit every voiceprint badly (a score under 0.5, also when they pass), they make a new voiceprint. A push-to-talk candidate that fits well (0.5 or more) sets the count back to 0. An automatic cut never makes one, so that the voice of a guest is not learned. Thus, after you change the microphone, hold to talk for the first 3 sentences longer than 2 seconds. The backend keeps at most 4 voiceprints. When it needs a fifth, the one that matched least recently goes.
+4. **Start again.** `curl --request POST --header 'X-Wingman-Speaker: 1' http://127.0.0.1:52150/reset` deletes the voiceprints, and the enrollment starts again.
+
+The numbers come from a spike on the voice of the owner, through wingman (issue #120 of caasi/dong3): the owner scored 0.40 or more, and noise cuts with invented ASR text scored 0.25 or less. On recordings of other people (Common Voice), 1% of the other speakers scored 0.437 or more. So the check removes noise and the speech of a TV well, but it can let through a person whose voice is near yours. CPU time for one utterance was 19 ms for 1 second of audio, and 46 ms for 3 seconds.
+
+A run of this backend on the same recordings, in time order, with push-to-talk for the first 3 utterances after each change of microphone: after the enrollment, 0 of 56 automatic cuts of the owner were dropped, and 0 of 8 noise cuts passed. The backend made 2 voiceprints, one for the headset and one for the iPhone. The owner scored 0.389 or more, the noise 0.247 or less. A run after the change to "3 in a row" gave the same: 0 of 56 dropped, and 2 voiceprints.
+
+Note: a voiceprint identifies your voice. It does not contain your words. The backend keeps no audio.
 
 ## Example TTS servers: `examples/tts/`
 

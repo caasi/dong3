@@ -6,7 +6,9 @@
 // - a daemon killed with SIGKILL: the sessions start a new one and register again, so the URLs stay valid;
 // - a session with a newer daemon replaces an older running daemon;
 // - the daemon exits after the grace when the last session left, and stops the backends that run its commands.
-// Fake ASR and TTS backends (small Node servers) stand in for the real ones.
+// - the speaker check: the WAV and the ASR text go to it, a dropped utterance stays out of the session,
+//   a failed check lets the utterance through, push-to-talk is marked;
+// Fake ASR, TTS and speaker backends (small Node servers) stand in for the real ones.
 // Usage: node tools/wingman/test-start-stop.mjs   (needs npm ci in plugins/wingman, bash and openssl)
 import { spawn, execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
@@ -30,7 +32,7 @@ const GRACE = 1500  // the grace of the daemon in this test (10 s by default)
 const freePort = () => new Promise(resolve => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
 })
-const [port, asrPort, ttsPort] = [await freePort(), await freePort(), await freePort()]
+const [port, asrPort, ttsPort, speakerPort] = [await freePort(), await freePort(), await freePort(), await freePort()]
 const listening = p => new Promise(resolve => {
   const c = net.connect(p, '127.0.0.1')
   c.on('connect', () => { c.destroy(); resolve(true) }).on('error', () => resolve(false))
@@ -67,6 +69,21 @@ server.on('error', () => process.exit(1))
 setTimeout(() => server.listen(Number(port), '127.0.0.1'), Number(delay))
 process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500))
 `)
+// The fake speaker backend runs in this process, with no command: the daemon does not start it.
+// It drops 0.5 s of audio, fails on 0.25 s, answers {} on 0.125 s, never answers on 0.0625 s, and passes the rest.
+// checked: each request.
+const checked = []
+http.createServer((req, res) => {
+  let bytes = 0
+  req.on('data', c => bytes += c.length).on('end', () => {
+    const u = new URL(req.url, 'http://x')
+    checked.push({ text: u.searchParams.get('text'), ptt: u.searchParams.get('ptt'), bytes, header: req.headers['x-wingman-speaker'] })
+    if (bytes === 44 + 8000) { res.writeHead(500).end(); return }
+    if (bytes === 44 + 4000) { res.end('{}'); return }
+    if (bytes === 44 + 2000) return  // a stuck backend
+    res.end(JSON.stringify(bytes === 44 + 16000 ? { accept: false, score: 0.12, state: 'checking' } : { accept: true, score: 0.8, state: 'checking' }))
+  })
+}).listen(speakerPort, '127.0.0.1').unref()
 const backend = (mode, p, ...more) => [process.execPath, FAKE, mode, String(p), ...more]
 const asrCmd = backend('asr', asrPort, '1500'), ttsCmd = backend('tts', ttsPort)
 fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({
@@ -74,6 +91,7 @@ fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({
   tls: { cert: path.join(TLS, 'server.pem'), key: path.join(TLS, 'server-key.pem'), ca: path.join(TLS, 'ca.pem') },
   asr: { url: `http://127.0.0.1:${asrPort}/`, command: asrCmd },
   tts: { url: `http://127.0.0.1:${ttsPort}`, command: ttsCmd },
+  speaker: { url: `http://127.0.0.1:${speakerPort}/` },
 }))
 
 // HTTPS client that trusts only the test CA.
@@ -304,6 +322,34 @@ try {
   await until('the channel messages reach their sessions', () => a.channel.length && b.channel.length)
   assert.deepEqual(b.channel, [{ content: 'hello', meta: { via: 'voice' } }], 'the ASR text goes into session B only')
   assert.deepEqual(a.channel, [{ content: 'typed for A', meta: { via: 'text' } }], 'the /msg text goes into session A only')
+  assert.deepEqual(checked, [{ text: 'hello', ptt: null, bytes: 44 + 32000, header: '1' }], 'the speaker backend gets the WAV, the ASR text and the header; a failed ASR is not checked')
+  assert.deepEqual([timing[0].speaker, timing[0].score, timing[0].accept, typeof timing[0].speaker_ms], ['checking', 0.8, true, 'number'], 'the timing line has the check')
+  const say = (secs, more = '') => request(`${base}/${idB}/utt?t=${tokB}&end=0${more}`, { method: 'POST', body: Buffer.alloc(44 + 32000 * secs) })
+  assert.equal((await say(1, '&ptt=1&dev=0123456789ab&mic=Headset%20(BT)')).status, 204)
+  await until('the push-to-talk utterance reaches B', () => b.channel.length === 2)
+  assert.deepEqual(b.channel[1], { content: 'hello', meta: { via: 'voice', ptt: 'true' } }, 'push-to-talk is marked for the session')
+  assert.equal(checked.at(-1).ptt, '1', 'and for the speaker backend')
+  const dropped = await say(0.5)
+  assert.deepEqual([dropped.status, dropped.body], [200, 'dropped'], 'the page learns of a drop, to play its own sound')
+  await until('the dropped utterance is shown', () => evB.text.includes('(not your voice, score 0.12: hello)'))
+  assert.equal((await say(0.25)).status, 204)
+  await until('the failed check is shown', () => evB.text.includes('Speaker check: HTTP 500. The utterance was not checked.'))
+  await until('the unchecked utterance reaches B', () => b.channel.length === 3)
+  await sleep(300)
+  assert.equal(b.channel.length, 3, 'the dropped utterance does not reach the session')
+  await until('the timing lines of the checks are written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 5)
+  const checks = fs.readFileSync(timingFile, 'utf8').trim().split('\n').slice(2).map(l => JSON.parse(l))
+  assert.deepEqual(checks.map(t => [t.accept, t.score, t.chars]), [[true, 0.8, 5], [false, 0.12, 5], [undefined, undefined, 5]], 'a dropped utterance is logged with its score; a failed check without one')
+  // A malformed answer and a stuck backend fail open, as a failed status does.
+  assert.equal((await say(0.125)).status, 204)
+  await until('the malformed answer is shown', () => evB.text.includes('Speaker check: no accept in the answer.'))
+  await until('the unchecked utterance reaches B', () => b.channel.length === 4)
+  const t0 = Date.now()
+  assert.equal((await say(0.0625)).status, 204)
+  assert.ok(Date.now() - t0 < 5000, 'a stuck check ends after its timeout')
+  await until('the timeout is shown', () => evB.text.includes('Speaker check: no answer in 2 s.'))
+  assert.equal(b.channel.length, 5, 'the utterance of a stuck check reaches the session')
+  assert.deepEqual([checks[0].dev, checks[0].mic, 'dev' in checks[1]], ['0123456789ab', 'Headset (BT)', false], 'the device id and the name of the microphone go to timing.jsonl when the page sends them')
   const au = https.get(`${base}/${idB}/audio?t=${tokB}`, { ca: CA }).on('error', () => {})
   await until('the audio stream reaches TTS with the session id', async () => (await ttsLog()).audio.includes(idB))
   au.destroy()

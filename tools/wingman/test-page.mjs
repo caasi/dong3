@@ -45,11 +45,11 @@ const steps = []
 let audioCalls = 0, cut = () => {}
 const rates = []  // the sample rate of each buffer that the page makes
 // /utt answers after 60 ms with uttStatus.
-let uttStatus = 204
+let uttStatus = 204, uttBody = ''
 const uttUrls = []
 function fetchStub(url, opts = {}) {
   if (String(url).startsWith('utt')) uttUrls.push(String(url))
-  if (String(url).startsWith('utt')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus }))
+  if (String(url).startsWith('utt')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus, text: () => Promise.resolve(uttBody) }))
   if (!String(url).startsWith('audio')) return Promise.resolve({ ok: true, status: 204 })
   audioCalls++
   const step = steps.shift() ?? 'fail'
@@ -85,7 +85,7 @@ const win = {}  // the handlers that the page adds to the window
 const audioContexts = []
 let es
 const ctx = {
-  log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(), ptt: target(), half: target(), meter: el(), awake: target(),
+  log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(), ptt: target(), talk: target(), half: target(), meter: el(), awake: target(),
   document: Object.assign(doc, { createElement: el, visibilityState: 'visible' }),
   location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
@@ -145,6 +145,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.equal(items.length, logBefore, 'an utterance adds no line to the page log')
   assert.deepEqual(cues.filter(c => c === 'ACK'), ['ACK', 'ACK'], 'each recognized utterance plays ACK')
   assert.deepEqual(uttUrls.map(u => new URLSearchParams(u.split('?')[1]).get('end')), ['700', '0'], 'the page sends the end wait to the server: 0 for push-to-talk')
+  // A drop of the speaker check (#120) has its own sound, so a wrong drop is heard with the screen off.
+  uttStatus = 200; uttBody = 'dropped'
+  await ctx.send(new Array(8000).fill(0))
+  assert.equal(cues.at(-1), 'DROP', 'a dropped utterance plays DROP, not ACK')
+  uttStatus = 204; uttBody = ''
   // A failed utterance: no ACK; the status line names the failure.
   uttStatus = 502
   await ctx.send(new Array(16000).fill(0), 700)
@@ -197,6 +202,33 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.equal(rates[1], 24000, 'without the header, the rate is 24000')
   console.log('ok: the page plays the PCM at the rate of the X-Wingman-Rate header, else at 24000')
 
+  // The hold-to-talk button: push-to-talk for a touch screen, which has no Space key (#120).
+  const { talk } = ctx, pressed = () => talk.getAttribute('aria-pressed') === 'true'
+  ctx.ptt.checked = false; ctx.ptt.onchange()
+  assert.ok(talk.hidden, 'without push-to-talk, the button is hidden')
+  ctx.ptt.checked = true; ctx.ptt.onchange()
+  assert.ok(!talk.hidden, 'with push-to-talk, the button shows')
+  talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
+  assert.ok(pressed(), 'a press shows on the button')
+  talk.fire('pointercancel', {})
+  assert.ok(!pressed(), 'a cancelled touch ends the press')
+  // While Space holds an utterance, the button does nothing: its release would end the Space utterance.
+  const space = { code: 'Space', target: {}, preventDefault() {} }
+  win.keydown.forEach(f => f(space))
+  assert.match(ctx.st.textContent, /release Space/, 'Space started an utterance')
+  talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
+  assert.ok(!pressed(), 'the button does nothing while Space holds an utterance')
+  win.keyup.forEach(f => f(space))
+  // The other way: while the button holds an utterance, a Space press and release do not end it.
+  talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
+  win.keydown.forEach(f => f(space))
+  win.keyup.forEach(f => f(space))
+  assert.match(ctx.st.textContent, /release the button/, 'Space does not end the utterance of the button')
+  talk.fire('pointerup', {})
+  assert.equal(ctx.st.textContent, '', 'the release of the button ends it')
+  ctx.ptt.checked = false; ctx.ptt.onchange()
+  console.log('ok: the hold-to-talk button follows the push-to-talk option')
+
   // Keep screen on (#116). The button acts on the release: a tap starts the mode, a release after HOLD_MS ends it.
   const { awake, ptt, half, thr, paste } = ctx
   const controls = () => [ptt.disabled, half.disabled, thr.disabled, paste.readOnly]
@@ -237,6 +269,8 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   let spaced = false
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
   assert.ok(!spaced, 'in the mode, Space does not talk')
+  ctx.talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
+  assert.equal(ctx.talk.getAttribute('aria-pressed'), 'false', 'in the mode, the hold-to-talk button does not talk')
   // When the page is hidden, the system releases the lock; when it is visible again, the page takes a new one.
   doc.visibilityState = 'hidden'; wake.requests[0].lose(); doc.fire('visibilitychange')
   assert.ok(on(), 'a lock released while the page is hidden does not end the mode')

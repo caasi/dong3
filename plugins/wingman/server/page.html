@@ -74,6 +74,9 @@ body>header{width:min(50em,100% - 2rem);margin-inline:auto}
 #awake{position:relative;isolation:isolate;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 /* a desktop has no bag: the button shows only where the main pointer is a finger (a phone, a tablet) */
 @media not (pointer:coarse){#awake{display:none}}
+/* push-to-talk on a touch screen, which has no Space key: no text selection or callout on a long press */
+#talk{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#talk[aria-pressed=true]{background:var(--hud);color:var(--bg);text-shadow:none}
 #awake:disabled{opacity:.4;cursor:not-allowed;background:transparent;color:var(--hud)}
 /* in the mode, a touch in the bag must not open a link of a reply */
 body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
@@ -132,7 +135,8 @@ hr{border:0;border-top:1px solid var(--line)}
 <header class=panel>
 <div class=name>wingman: {{NAME}}</div>
 <fieldset><legend>MIC</legend>
-<label class=opt><input type=checkbox id=ptt> Hold Space to talk (off: always listening)</label>
+<label class=opt><input type=checkbox id=ptt> Push-to-talk: hold Space or the button (off: always listening)</label>
+<button type=button id=talk aria-pressed=false hidden>Hold to talk</button>
 <label class=opt><input type=checkbox id=half> Half duplex (mic off while Claude speaks)</label>
 
 <label class=thr>Threshold <input type=range id=thr min=0.005 max=0.06 step=0.001> <span id=thrv></span></label>
@@ -277,7 +281,7 @@ document.addEventListener('visibilitychange',()=>{ if(visible()&&!over&&ctx&&ctx
 // the page is visible, or a re-take that fails, ends the mode with a quiet line: an ALERT in a bag helps nobody.
 const HOLD_MS=1500;
 let lock=null, awakeOn=false, asking=false, pressAt=null;
-// Push-to-talk in the mode sends nothing (the mode stops Space, and a phone has no Space), so the mode turns it off.
+// Push-to-talk in the mode sends nothing (the mode stops Space and the hold-to-talk button), so the mode turns it off.
 const setAwake=on=>{ awakeOn=on; ptt.disabled=half.disabled=thr.disabled=on; paste.readOnly=on;
   if(on&&ptt.checked){ ptt.checked=false; ptt.onchange() }
   awake.setAttribute('aria-pressed',on); awake.textContent=on?'Screen on: hold to end':'Keep screen on' };
@@ -332,11 +336,12 @@ async function listen(){
     }
   };
 }
-// Four cues with a generic fighter-jet cockpit feel, synthesized here (no sound files).
-// ACK: three low beeps when the speech is recognized. ALERT: an alternating two-tone, four low-high pairs without a gap, for a reply with level attention or error. REPLY: one soft beep for an ordinary or a progress reply. DONE: REPLY twice, for level done.
-// Each cue is [wave, [Hz, seconds]...]; 0 Hz is a gap. Beep 105 ms, gap 95 ms.
+// Five cues with a generic fighter-jet cockpit feel, synthesized here (no sound files).
+// ACK: three low beeps when the speech is recognized. DROP: two low buzzes when the speaker check dropped it. ALERT: an alternating two-tone, four low-high pairs without a gap, for a reply with level attention or error. REPLY: one soft beep for an ordinary or a progress reply. DONE: REPLY twice, for level done.
+// Each cue is [wave, [Hz, seconds]...]; 0 Hz is a gap. ACK and ALERT: beep 105 ms, gap 95 ms.
 const CUES={
   ACK:['triangle',[[240,.105],[0,.095],[240,.105],[0,.095],[240,.105]]],
+  DROP:['square',[[160,.13],[0,.07],[160,.13]]],  // two low buzzes: the speaker check dropped the utterance; the owner chose 2, not ACK's 3
   ALERT:['square',Array(4).fill([[700,.105],[1050,.105]]).flat()],  // 4 low-high pairs, no gap
   REPLY:['sine',[[660,.09]],.08,.012],  // one soft beep for an ordinary reply: quiet sine, slow edges
   DONE:['sine',[[660,.09],[0,.07],[660,.09]],.08,.012],  // REPLY twice: done is an ordinary reply too
@@ -353,15 +358,19 @@ function playCue(name){
     t+=d }
 }
 // endMs: the silence at the end of the samples that made the cut (VAD); push-to-talk has none.
-async function send(samples,endMs){
+async function send(samples,endMs,byKey){  // byKey: push-to-talk
   if(over||!visible()) return;
   status('Recognizing…');
-  let r; try{ r=await fetch(`${q('utt')}&end=${endMs||0}`,{method:'POST',body:wav16(samples)}) }  // end: for timing.jsonl
+  // The microphone, for timing.jsonl only: is the device id of a browser stable enough to tell microphones apart (#120)?
+  const tr=mic?.getAudioTracks?.()[0], dev=(tr?.getSettings?.().deviceId||'').slice(0,12), name=tr?.label||'';
+  const more=`${byKey?'&ptt=1':''}${dev?'&dev='+encodeURIComponent(dev):''}${name?'&mic='+encodeURIComponent(name):''}`;
+  let r; try{ r=await fetch(`${q('utt')}&end=${endMs||0}${more}`,{method:'POST',body:wav16(samples)}) }  // end: for timing.jsonl
   catch(e){ status(''); add('error',`ASR: could not send the utterance, it is lost (${e.message})`); return }
   if(!r.ok){ status('ASR failed '+r.status); return }
-  playCue('ACK'); status('');
+  const dropped=r.status===200&&await r.text()==='dropped';  // the speaker check: not your voice
+  playCue(dropped?'DROP':'ACK'); status('');
 }
-// Push-to-talk: hold the space key. The pre-roll buffer keeps the first word that starts with the key press.
+// Push-to-talk: hold the space key or the button. The pre-roll buffer keeps the first word that starts with the key press.
 let utt=null, pre=[], voiced=0;
 // A failed save is tried once more after 2 s, with the text of that moment.
 const savePaste=(retry=true)=>{ if(over) return;  // a save that was waiting when the session stopped
@@ -386,13 +395,20 @@ paste.addEventListener('drop',e=>{ if(!e.dataTransfer.files.length) return; e.pr
 paste.addEventListener('paste',e=>{ if(!e.clipboardData.files.length) return; e.preventDefault(); if(!awakeOn) dropFiles(e.clipboardData.files) });
 const keepPre=f=>{pre.push(f); if(pre.length>PRE_MS/FRAME_MS) pre.shift()};
 ptt.checked=localStorage.ptt==='1';
-ptt.onchange=()=>{localStorage.ptt=ptt.checked?'1':'0'; utt=null; voiced=0; status(''); ptt.blur()};
+ptt.onchange=()=>{localStorage.ptt=ptt.checked?'1':'0'; utt=null; voiced=0; status(''); talk.hidden=!ptt.checked; talking(false); ptt.blur()};
+talk.hidden=!ptt.checked;
 // A space typed in the paste box is text; a Space on the Keep screen on button belongs to that button.
 const pttKey=e=>!over&&!awakeOn&&e.code==='Space'&&ptt.checked&&e.target!==paste&&e.target!==awake;
-addEventListener('keydown',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(e.repeat||utt||!ctx||!visible()) return;
-  utt=pre.flat(); pre=[]; status('Listening… (release Space to send)'); bargeIn() });
-addEventListener('keyup',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(!utt) return;
-  const s=utt; utt=null; status(''); if(s.length>=16*MIN_MS) send(s) });
+const pttStart=how=>{ if(utt||!ctx||!visible()) return; utt=pre.flat(); pre=[]; status(`Listening… (release ${how} to send)`); bargeIn() };
+const pttEnd=()=>{ if(!utt) return; const s=utt; utt=null; status(''); if(s.length>=16*MIN_MS) send(s,0,true) };
+addEventListener('keydown',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(!e.repeat) pttStart('Space') });
+// Only the input that started an utterance ends it: Space does not end the utterance of the button.
+addEventListener('keyup',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(talk.getAttribute('aria-pressed')!=='true') pttEnd() });
+// The button: the same push-to-talk for a touch screen. The capture keeps the release on the button when the finger moves.
+const talking=on=>talk.setAttribute('aria-pressed',on);
+// While Space holds an utterance, the button does nothing, for the same reason.
+talk.addEventListener('pointerdown',e=>{ if(over||awakeOn||!ptt.checked||utt) return; e.preventDefault(); talk.setPointerCapture?.(e.pointerId); talking(true); pttStart('the button') });
+for(const ev of ['pointerup','pointercancel']) talk.addEventListener(ev,()=>{ if(talk.getAttribute('aria-pressed')!=='true') return; talking(false); pttEnd() });
 
 // The mic starts with the page. Chrome keeps the AudioContext suspended until the first click or key press on the page.
 (async()=>{ try{

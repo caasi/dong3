@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 6
+const DAEMON_VERSION = 7
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -204,14 +204,15 @@ async function ensure(name) {
   return `${name}: started (pid ${child.pid}). A model can take a minute to load. Log: ${logPath}`
 }
 
-const ensureAll = () => Promise.all(['asr', 'tts'].map(ensure)).then(n => n.filter(Boolean), e => [`backends: ${e.message}`])
+const BACKENDS = ['asr', 'tts', 'speaker']  // speaker is optional: no command, nothing to start
+const ensureAll = () => Promise.all(BACKENDS.map(ensure)).then(n => n.filter(Boolean), e => [`backends: ${e.message}`])
 
 const alive = pgid => { try { process.kill(-pgid, 0); return true } catch { return false } }
 
 // Rule 12: every process group whose command line matches, also one that a person started by hand.
 // The whole group: a launcher such as uv runs the backend as its child.
 async function stopBackends() {
-  const want = ['asr', 'tts'].map(commandLine).filter(Boolean)
+  const want = BACKENDS.map(commandLine).filter(Boolean)
   const all = procs(), own = all.find(p => p.pid === process.pid)?.pgid
   const groups = new Set(all.filter(p => want.includes(p.args)).map(p => p.pgid))
   await Promise.all([...groups].filter(g => g > 1 && g !== own).map(async g => {
