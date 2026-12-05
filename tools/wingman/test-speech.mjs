@@ -2,6 +2,7 @@
 // Checks plugins/wingman/server/speech.mjs, the client for an OpenAI-compatible /v1/audio/speech server
 // (tts.api "openai"), against a fake server:
 // - the request has the fields of tts.request, ref_audio from tts.ref_wav, and the stream fields;
+//   "stream": null in tts.request leaves the stream field out;
 // - the PCM of the server goes to every listener unchanged, in writes of whole samples;
 // - texts are said one after the other, in order;
 // - stop() closes the open request, drops the queue, and sends no more audio of the stopped texts;
@@ -97,6 +98,16 @@ try {
     assert.deepEqual({ ...a.body, ref_audio: undefined }, { model: 'm', voice: 'v', speed: 1.1, input: 'hello', stream: true, stream_format: 'audio', response_format: 'pcm', ref_audio: undefined })
     assert.equal(a.body.ref_audio, `data:audio/wav;base64,${Buffer.from('RIFF-fake-wav').toString('base64')}`)
     assert.equal(b.body.input, 'world')
+    s.close()
+  }
+
+  // --- "stream": null in tts.request leaves the field out (speech.cpp refuses a field that it does not know)
+  {
+    const s = make({ request: { voice: 'v', stream: null } })
+    const before = requests.length
+    s.say('plain')
+    await until(() => requests.length === before + 1 && requests[before].done, 'the text without stream is said')
+    assert.deepEqual(requests[before].body, { voice: 'v', input: 'plain', stream_format: 'audio', response_format: 'pcm' })
     s.close()
   }
 

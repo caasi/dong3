@@ -85,14 +85,14 @@ Set `tts.api` to `"openai"` in `config.json` to use a server with an OpenAI-comp
 | `tts.api` | `"openai"`. Without this key, wingman uses the TTS contract above. |
 | `tts.url` | Base URL of the server, for example `http://127.0.0.1:18251`. wingman adds `/v1/audio/speech`. |
 | `tts.rate` | Sample rate of the PCM that the server sends. Default `24000` (the OpenAI API). IndexTTS-2.5 sends `22050`. |
-| `tts.request` | Fixed fields of each request, as a JSON object, for example `{"model": "...", "voice": "...", "speed": 1.0}` |
+| `tts.request` | Fixed fields of each request, as a JSON object, for example `{"model": "...", "voice": "...", "speed": 1.0}`. `"stream": null` leaves the `stream` field out, for a server that refuses it (speech.cpp, below). |
 | `tts.ref_wav` | The full path of a recording of the voice. wingman does not expand `~` or a placeholder in it. wingman sends the recording as `ref_audio` with each request. `ref_audio` is a field of vLLM-Omni, not of the OpenAI API. |
 | `tts.wait` | Seconds to try again while the server refuses the connection. Default `900`. The server can load its model at the same time. |
 | `tts.timeout` | Seconds to wait for the answer to a text, and for each chunk of it. Default `300`. |
 | `tts.warm_up` | Texts that the session sends first, when it starts. Their audio is not played. Give one text for each language of the replies. |
 | `tts.command` | Optional, as for each backend: the command that starts the server. |
 
-Each request asks for a raw PCM stream: `"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`, and the text in `input`.
+Each request asks for a raw PCM stream: `"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`, and the text in `input`. These fields replace the same fields of `tts.request`, except `"stream": null`.
 
 - Each session sends its texts one at a time, in order.
 - The page plays the PCM at `tts.rate`. The browser converts the rate.
@@ -257,7 +257,7 @@ Credits: the streaming code is by the authors of Qwen3-TTS-streaming, a fork of 
 
 ### `openai-speech`
 
-This engine loads no model. It sends each text to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. wingman can also use such a server directly, with no `tts.py` (see "TTS with an OpenAI-compatible server"). This engine is an example of the TTS contract in front of such a server. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). Any Python environment with numpy can run it.
+This engine loads no model. It sends each text to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. wingman can also use such a server directly, with no `tts.py` (see "TTS with an OpenAI-compatible server"). This engine is an example of the TTS contract in front of such a server. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). With `--extra '{"stream": null}'`, it sends no `stream` field. Any Python environment with numpy can run it.
 
 | Argument | Meaning |
 |---|---|
@@ -265,7 +265,7 @@ This engine loads no model. It sends each text to a TTS server with an OpenAI-co
 | `--rate` | Sample rate of the PCM that the server sends. Default `24000` (the OpenAI API). IndexTTS-2.5 sends `22050`. |
 | `--model`, `--voice` | The `model` and `voice` fields of the request |
 | `--ref-wav` | A recording of the voice. The engine sends it as `ref_audio` with each request. `ref_audio` is a field of vLLM-Omni, not of the OpenAI API. |
-| `--extra` | More fields of the request, as a JSON object |
+| `--extra` | More fields of the request, as a JSON object. `{"stream": null}` leaves the `stream` field out. |
 | `--no-speed` | Do not send `speed`, for a server that accepts only 1.0 |
 | `--timeout` | Seconds to wait for the answer to a text, and for each chunk of it. Default `300`. |
 | `--wait` | Seconds to wait for the server to answer. Default `900`. The server can load its model at the same time. |
@@ -315,11 +315,61 @@ Then the `command` of TTS is `tts.py`, so the wingman daemon does not start or s
 The script differs from `ttsctl.py start 2.5` of the platform in two ways:
 
 - `ttsctl.py` asks for a `config.json` in the model directory. The IndexTTS-2.5 package has none, and vLLM-Omni loads the package without it.
-- The GPU memory shares of the platform are for a 24 GB GPU. With them, a 16 GB GPU had no memory left for the KV cache of stage 0. The script uses 0.36 and 0.50 in place of 0.24 and 0.34: the same sizes in GB on a 16 GB GPU. `STAGE0_GPU` and `STAGE1_GPU` change them.
+- The GPU memory shares of the platform are for a 24 GB GPU. With them, a 16 GB GPU had no memory left for the KV cache of stage 0. The script uses 0.36 and 0.50 in place of 0.24 and 0.34: the same sizes in GB on a 16 GB GPU. The quality-segment profile of the platform uses 0.4 and 0.4, and the script replaces them with 0.36 and 0.50 too. The measurements below used these values. `STAGE0_GPU` and `STAGE1_GPU` change them.
+
+The platform has two profiles. Give `--profile` as the first argument of the script to choose one:
+
+| Profile | What it does | Measured on the development machine (RTX 4060 Ti 16 GB) |
+|---|---|---|
+| `streaming` (the default) | Sends audio while it decodes the start of a sentence again and again, and crossfades the parts. The platform says that this "can sound hollow or doubled". | First audio after about 0.8 s. The user heard a noise between words on one machine, and none on a phone. |
+| `quality-segment` | Splits the text at the ends of sentences and decodes each part once, with no crossfade. | Three English sentences: first audio after 1.99 s, all of it after 3.95 s. Two Chinese sentences, one part: 3.32 s. The user heard no noise. |
+
+For example, in `command`: `["bash", "${CLAUDE_PLUGIN_ROOT}/examples/tts/index-tts-platform.sh", "--profile", "quality-segment", "/home/me/index-tts-platform", ...]`. The script gives both profiles the same GPU shares, by the order of the stages in the deploy file. If a new version of the platform changes the shares in a deploy file, the script stops and shows the shares that it found: then the defaults are possibly wrong for that version.
 
 Note: on the development machine, the first English text after the start took 40 seconds. The second took 0.8 seconds. For this reason, give a warm-up text in each language (`tts.warm_up`, or `--warm-up` of `tts.py`).
 
 Credits: index-tts-platform is by yangohuang, under the Apache-2.0 license. It includes code of [IndexTTS](https://github.com/index-tts/index-tts) by the IndexTeam of bilibili, [index-tts-vllm](https://github.com/Ksuriuri/index-tts-vllm) by Ksuriuri, vLLM and vLLM-Omni. Each part keeps its own license (see `NOTICE` and `THIRD_PARTY.md` in index-tts-platform). The IndexTTS-2.5 model has its own license, the bilibili Model Use License Agreement.
+
+#### Irodori-TTS with speech.cpp
+
+[speech.cpp](https://github.com/nyosegawa/speech.cpp) serves [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) with an OpenAI-compatible speech API. Irodori-TTS speaks Japanese in the voice of a reference recording. English also works, with a Japanese accent. `speech serve` makes each sentence and then sends its audio, so the first audio comes after the first sentence. This was tested with speech.cpp v0.12.0.
+
+1. Build speech.cpp with the steps in its `docs/install.md`. On the development machine, the CUDA build worked: `cmake -S . -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release`. If `nvcc` is not in `PATH`, also give `-DCMAKE_CUDA_COMPILER=<CUDA toolkit>/bin/nvcc`. The speech.cpp documentation says that the CUDA build "builds, but is not checked or released".
+2. Download the model: `speech pull irodori-tts`.
+3. Make a voice file from a recording of the voice: `speech voice irodori-tts voice.wav /home/me/voices/me.voice.gguf`.
+4. Put the server in `config.json`. Use full paths.
+
+   ```json
+   "tts": {
+     "api": "openai",
+     "url": "http://127.0.0.1:18252",
+     "rate": 48000,
+     "request": {"voice": "me", "stream": null},
+     "command": ["/home/me/speech.cpp/build/speech", "serve", "irodori-tts", "--port", "18252", "--steps", "16",
+                 "--add-voice", "me=/home/me/voices/me.voice.gguf"]
+   }
+   ```
+
+5. For Japanese replies, set `language` to `"Japanese"`.
+
+- `"stream": null` is necessary: speech.cpp refuses each field that it does not know, also `stream`.
+- Do not set `tts.ref_wav`. speech.cpp refuses `ref_audio` too. The voice comes from `--add-voice`.
+- Irodori-TTS sends 48 kHz audio.
+
+Measured on the development machine (RTX 4060 Ti 16 GB), with a Japanese reference of 18.6 s:
+
+| Model and steps | First audio | GPU memory |
+|---|---|---|
+| `irodori-tts`, `--steps 16` | 0.32 s | 2250 MiB |
+| `irodori-tts`, 40 steps (the default) | 0.77 s | 2250 MiB |
+| `irodori-tts-mf` (Irodori-TTS-v4.1-Small-MF, 4 steps) | 0.08 s | 2240 MiB |
+
+- The server was ready 1.5 s after the start.
+- Three Japanese test sentences, made two times each, were right with each setting, as Qwen3-ASR-1.7B heard them. The English test sentences had a word error rate of 13% to 16%.
+
+Note: speech.cpp sees a barge-in only after it has made the sentence that it is working on. Then it stops. At 40 steps, the next text waited up to 0.5 s.
+
+Credits: speech.cpp is by Sakasegawa, under the MIT license. Irodori-TTS is by Aratako, under the MIT license, with the ethical restrictions in its model card: do not clone the voice of a person without the consent of that person.
 
 ### Your own engine
 

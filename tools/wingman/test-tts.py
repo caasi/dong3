@@ -10,7 +10,7 @@
 - the openai-speech engine against a fake /v1/audio/speech server: the fields of the request, the warm-up
   texts, PCM at another rate, a chunk that ends inside a sample, /stop closes the connection, an HTTP
   error stops only its text, tts.py ends with exit code 1 when the server is gone or the stream stalls,
-  and a failed warm-up text does not stop the start.
+  a failed warm-up text does not stop the start, and "stream": null in --extra leaves the stream field out.
 Usage: python3 -I tools/wingman/test-tts.py   (needs numpy)
 """
 import os
@@ -293,6 +293,19 @@ finally:
     fake.shutdown()
     fake.server_close()
     os.remove(ref.name)
+
+fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeSpeech)
+threading.Thread(target=fake.serve_forever, daemon=True).start()
+p, base = start("--engine", "openai-speech", "--url", f"http://127.0.0.1:{fake.server_port}", "--extra", '{"stream": null}')
+try:
+    b = FakeSpeech.bodies[-1]
+    assert "stream" not in b and (b["stream_format"], b["response_format"]) == ("audio", "pcm"), b
+    ok('openai-speech: "stream": null in --extra leaves the stream field out')
+finally:
+    p.terminate()
+    p.wait()
+    fake.shutdown()
+    fake.server_close()
 
 fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeSpeech)
 threading.Thread(target=fake.serve_forever, daemon=True).start()
