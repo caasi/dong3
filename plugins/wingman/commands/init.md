@@ -25,7 +25,7 @@ Do these steps without a question to the user.
 5. Make sure that `${CLAUDE_PLUGIN_ROOT}/node_modules` exists. If it does not exist, add `npm ci` in `${CLAUDE_PLUGIN_ROOT}` to the plan. A marketplace that was added from a local path does not install the Node.js dependencies.
 6. Find the LAN addresses: `ip -brief address` on Linux, `ifconfig` on macOS. Use the private IPv4 addresses (`10.*`, `172.16.*` to `172.31.*`, `192.168.*`). Leave out the addresses of a container bridge (for example `docker0`). If the machine has a Tailscale address (`100.64.*` to `100.127.*`), add it too.
 7. Read `<data>/config.json` if it exists. Use its values as the default for each step below. Version 0.2.0 moved the example TTS server: if `tts.command` names `${CLAUDE_PLUGIN_ROOT}/backends/tts.py`, use `${CLAUDE_PLUGIN_ROOT}/examples/tts/tts.py` in its place, and keep the other arguments. Say this change in the plan.
-8. Look for backends that already answer. Send a request to each ASR and TTS URL in `config.json`, and to `http://127.0.0.1:52148/` (ASR) and `http://127.0.0.1:52145` (TTS):
+8. Look for backends that already answer. Send a request to each ASR, TTS and speaker URL in `config.json`, and to `http://127.0.0.1:52148/` (ASR), `http://127.0.0.1:52145` (TTS) and `http://127.0.0.1:52150/` (speaker check):
 
    ```bash
    curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 2 <url>
@@ -66,6 +66,8 @@ The user's answer decides. Say in the plan which values you chose. This is the o
 - On the development machine, CosyVoice used about 4.7 GB and Breeze-ASR-25 about 4.8 GB of GPU memory. If the free GPU memory is less than the sum, tell the user. Then propose a smaller ASR model, or ASR on the CPU.
 - `/wingman:init` installs only the `cosyvoice` engine. `references/backends.md` describes the other engines of `examples/tts/tts.py` (`bluemagpie`, `indextts`, `qwen3`, `openai-speech`) and the index-tts-platform server. If the user asks for one of them, give its section to the user. Do not install it in this step.
 - Without an NVIDIA GPU, the speed of CosyVoice is not measured. Tell the user that the speech can come too slowly to use. Give these alternatives: a different TTS program that obeys the contract in `references/backends.md`, a TTS backend on a different machine of the LAN, or no TTS. With no TTS, the page shows each reply as text, with a TTS error.
+
+**Speaker check** (optional, `backends/speaker.py`, sherpa-onnx with the CAM++ model, CPU only): it drops an utterance that is not the voice of the user, for example noise or a TV. Put it in the plan as an item that the user can remove. It needs no GPU. The model is 28 MB: `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` (the misspelling is in the URL). If `config.json` already has `speaker`, keep it.
 
 **The voice.** For an OpenAI-compatible server, use the recording or the voice name from the answer in step 2. For the CosyVoice example, by default, use `asset/zero_shot_prompt.wav` from the CosyVoice checkout. Its transcript is `希望你以后能够做的比我还好呦。`. The plugin includes no voice file. Tell the user in one sentence that any voice is possible: a recording of 5 to 15 seconds of clear speech, and its exact words.
 
@@ -120,8 +122,18 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
    ```
 
    The CosyVoice README uses Python 3.10. If a package of `requirements.txt` does not install, tell the user which package and the error.
+
+   **Speaker check**, if it is in the plan:
+
+   ```bash
+   uv venv --python 3.12 <data>/speaker-venv
+   uv pip install --python <data>/speaker-venv/bin/python numpy soundfile sherpa-onnx
+   curl --location --fail --create-dirs --output <data>/models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx <the model URL above>
+   ```
+
+   In `config.json`, write `speaker.url` as `http://127.0.0.1:52150/` and give the same port to `--port` in `speaker.command`, as in the README example. If step 8 found a program on that port that is not a speaker check, choose a free port for both. `speaker.command` gives `--store ${CLAUDE_PLUGIN_DATA}/voiceprints.json`. Tell the user: the check learns the voice from the first 8 good utterances, and after a change of microphone, the user holds to talk for the first 3 sentences longer than 2 seconds.
 5. **Configuration.** Write `<data>/config.json`. The format is in the README, section "Configuration". For the plain first person, leave out `self`. Write each backend command as a list of arguments. For the directory of the plugin, write the placeholder that the `command` example in the README uses, not the path. wingman replaces the placeholder when it starts the backend. The path changes with each plugin update, so a written path stops working. For a backend that you use with no install, leave out `command`. Then wingman does not start or stop it. The exception is an OpenAI-compatible TTS server: if the user gave the command that starts it, write it as `tts.command` (section 2).
-6. **Test each backend that you installed.** Run its command in the background, with its output to a file. For the test, replace the value of `--port` with a free port, and send the requests to that port: the configured port can be in use by the backend that wingman runs now. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. Then stop the test backend, also when a check fails: wingman does not know a process on the test port, so it does not stop it. If a check failed, show the error to the user, and stop here. wingman starts the configured backend at `/wingman:start`. For an OpenAI-compatible TTS server, install and start nothing. If the server runs now, send it one text, with the keys that you wrote:
+6. **Test each backend that you installed.** Run its command in the background, with its output to a file. For the test, replace the value of `--port` with a free port, and send the requests to that port: the configured port can be in use by the backend that wingman runs now. Wait for the line `ready on`. A model can take some minutes to load. For ASR, send a WAV file of 1 second of silence (16 kHz, mono, 16-bit). Make sure that the status is `200`. For the speaker check, use `--store` with a file in a new temporary directory, send the same file to `/?text=test` with the header `X-Wingman-Speaker: 1`, and make sure that the status is `200` and the body has `"state": "enrolling"`. Then stop the test backend, also when a check fails: wingman does not know a process on the test port, so it does not stop it. If a check failed, show the error to the user, and stop here. wingman starts the configured backend at `/wingman:start`. For an OpenAI-compatible TTS server, install and start nothing. If the server runs now, send it one text, with the keys that you wrote:
    ```bash
    curl --silent --output /tmp/wingman-tts-test.pcm --write-out '%{http_code}\n' \
      --header 'Content-Type: application/json' --data @<request file> <tts.url>/v1/audio/speech
