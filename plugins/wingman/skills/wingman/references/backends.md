@@ -35,14 +35,14 @@ curl --data-binary @utterance.wav http://127.0.0.1:52148/
 
 ## Speaker check contract (optional)
 
-The configuration value `speaker.url` is the full URL of the check. Without `speaker`, wingman sends every utterance with text to the session, as before. With it, wingman sends each utterance that the ASR gave text for to this URL, after the ASR.
+The configuration value `speaker.url` is the full URL of the check. Without `speaker`, wingman sends every utterance with text to the session, as before. With it, wingman sends each utterance that the ASR gave text for to this URL, after the ASR. The exception is an utterance that the page sends with `check=0` (the switch `Speaker check (off for a guest)` is clear): wingman does not send it, and it reaches the session.
 
 | Request | Body | Response |
 |---|---|---|
 | `POST <speaker_url>?text=<ASR text>`, with the header `X-Wingman-Speaker: 1` | The same WAV file as for the ASR | `200` with JSON: `{"accept": true or false, "score": number or null, "state": "enrolling" or "checking"}` |
 | The same, with `&ptt=1` | The same | The same. `ptt=1`: the owner held push-to-talk for this utterance. |
 
-- `accept: false` drops the utterance: it does not reach the session. The page shows it as a dim line with the score and the text, so that you can see a wrong drop.
+- `accept: false` drops the utterance: it does not reach the session. The page shows it as a dim line with the score, so that you can see a wrong drop. The text is under `show text`, closed.
 - `score` and `state` go to `timing.jsonl`. `score` is `null` while the backend has no voiceprint yet.
 - A status other than `200`, or no answer, lets the utterance through. The page shows an error. A lost check is better than lost words.
 - The backend must refuse a request without the header `X-Wingman-Speaker: 1` (the reference backend answers `403`). A web page in a browser on this machine can send a POST to `127.0.0.1`, and could then reset the voiceprints or teach the backend another voice. A browser sends a custom header only after a CORS preflight, and the backend does not answer a preflight.
