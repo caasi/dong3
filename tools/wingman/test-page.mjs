@@ -4,11 +4,14 @@
 // - a lost /audio or /events stream is one small line at the loss and one at the recovery, also over many retries;
 // - only a loss that lasts LOST_MS adds one error line;
 // - the audio watchdog aborts a stream that sends no bytes, and the page connects again;
-// - Keep screen on: a tap takes a wake lock and disables the other controls (also drop, paste and Space);
+// - LOCK (keep the screen on): a tap takes a wake lock and disables the other controls (also drop, paste and Space);
 //   the button acts on the release, and only a release after HOLD_MS ends the mode (pointer or key);
 //   the lock is taken again when the page is visible again; a lock lost in the mode ends it with a quiet line;
 //   a lock that arrives after the end or the stop is released; a failed first lock is an error line;
-// - a visible page resumes an AudioContext that is not running (iOS: 'interrupted' after a lock).
+// - a visible page resumes an AudioContext that is not running (iOS: 'interrupted' after a lock);
+// - the PTT key: a tap switches push-to-talk on and off, a hold in push-to-talk talks, and Space and the key do not end
+//   the utterance of the other;
+// - the log puts the newest message at the bottom; the meter lights its bars from the levels.
 // The time constants of the page are made shorter here, so the test runs in about 2 s.
 // Usage: node tools/wingman/test-page.mjs
 import assert from 'node:assert/strict'
@@ -19,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 
 const PAGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/page.html')
 let src = /<script>\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'))[1]
-for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150]]) {
+for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80]]) {
   const re = new RegExp(`\\b${name}=\\d+`)
   assert.match(src, re, `page.html defines ${name}`)
   src = src.replace(re, `${name}=${ms}`)
@@ -28,14 +31,19 @@ for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 20
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const items = [], cues = []
 const el = () => {
-  const d = { dataset: {}, style: {}, children: [], classes: [], value: '', textContent: '',
+  const d = { dataset: {}, style: { setProperty(k, v) { this[k] = v } }, children: [], classes: [], value: '', textContent: '',
+    attrs: {}, setAttribute(k, v) { d.attrs[k] = String(v) },
     classList: { add: c => d.classes.push(c) },
     prepend() {}, append(...xs) { d.children.push(...xs) }, addEventListener() {},
     remove: () => items.splice(items.indexOf(d), 1) }
   return d
 }
-const log = { prepend: d => items.unshift(d), get firstElementChild() { return items[0] }, set scrollTop(v) {},
-  querySelectorAll: () => items.filter(d => d.dataset.from === 'server') }
+// items: the lines of the log, oldest first, as the page appends them
+const log = { append: d => items.push(d), querySelectorAll: () => items.filter(d => d.dataset.from === 'server'),
+  scrollHeight: 1000, clientHeight: 400, clientWidth: 390, top: 600, on: {},
+  get scrollTop() { return this.top }, set scrollTop(v) { this.top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)) },
+  addEventListener(type, f) { (this.on[type] ??= []).push(f) }, scroll() { this.on.scroll?.forEach(f => f()) } }
+const resized = []  // the callbacks of ResizeObserver; the test calls them after it changes the size of the log
 
 // Each fetch of /audio takes the next step; with no step left it fails.
 // 'fail': rejects. 'silent': 200, one block of silence, then no bytes until aborted.
@@ -68,7 +76,8 @@ function fetchStub(url, opts = {}) {
 }
 
 // An element whose event handlers the test can call: fire(type, event).
-const target = () => { const h = {}, cls = new Set(), attrs = {}; return Object.assign(el(), { disabled: false, readOnly: false, blur() {},
+const target = (pressed) => { const h = {}, cls = new Set(), attrs = pressed === undefined ? {} : { 'aria-pressed': String(pressed) }
+  return Object.assign(el(), { disabled: false, readOnly: false, hidden: false, blur() {}, focus() {}, contains: () => false,
   classList: { add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c) },
   setAttribute: (k, v) => { attrs[k] = String(v) }, getAttribute: k => attrs[k] ?? null,
   addEventListener: (type, f) => { (h[type] ||= []).push(f) }, fire: (type, e = {}) => (h[type] || []).forEach(f => f(e)) }) }
@@ -85,17 +94,24 @@ const win = {}  // the handlers that the page adds to the window
 const audioContexts = []
 let es
 const ctx = {
-  log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(), ptt: target(), talk: target(), check: Object.assign(target(), { checked: true }), half: target(), meter: el(), awake: target(),
-  document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible' }),
-  location: { search: '?t=x' }, URLSearchParams, localStorage: {}, navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
+  log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(),
+  talk: target(false), check: target(true), half: target(false), meter: el(), awake: target(false), sid: el(), sname: el(),
+  menu: Object.assign(target(), { hidden: true }), menukey: target(false), pastekey: target(false), dropbox: Object.assign(target(), { hidden: true }),
+  left: target(false), right: target(false),
+  document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
+  location: { search: '?t=x', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => ({ matches: false }),
+  navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } close() {} },
   AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; destination = {}; resumes = 0
     constructor() { audioContexts.push(this) }
     resume() { this.resumes++; return Promise.resolve() }
     createBuffer(ch, n, rate) { rates.push(rate); return { duration: n / rate, getChannelData: () => new Float32Array(n) } }
-    createBufferSource() { return { connect() {}, start() {}, stop() {} } } },
+    createBufferSource() { return { connect() {}, start() {}, stop() {} } }
+    createGain() { return { connect() {} } }
+    createAnalyser() { return { fftSize: 0, connect() {}, getFloatTimeDomainData() {} } } },
   Float32Array,
+  ResizeObserver: class { constructor(f) { resized.push(f) } observe() {} },
   fetch: fetchStub, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, performance,
   Uint8Array, Int16Array, ArrayBuffer, DataView, Blob, URL, Promise, Date, Math, JSON, Error, String, Number,
   addEventListener: (t, f) => { (win[t] ||= []).push(f) }, console,
@@ -122,7 +138,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
 
   // A drop of the speaker check: the line shows the score; the words of the other voice stay closed until a click.
   send({ kind: 'drop', score: 0.18, text: 'words of a video' })
-  const drop = items[0], more = drop.children.find(c => c.tagName === 'DETAILS')
+  const drop = items.at(-1), more = drop.children.find(c => c.tagName === 'DETAILS')
   assert.equal(drop.className, 'dbg')
   assert.match(drop.textContent, /not your voice, score 0\.18/)
   assert.ok(!drop.textContent.includes('words of a video'), 'the text is not in the line itself')
@@ -134,17 +150,17 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
 
   // A reply from Claude: an error reply has the error frame, renders Markdown, and plays ALERT.
   send({ kind: 'reply', text: '**build failed**', level: 'error' })
-  assert.deepEqual(items[0].classes, ['error'], 'an error reply has the error frame')
-  assert.equal(items[0].className, 'reply', 'an error reply is a reply: its text is Markdown')
-  assert.equal(items[0].innerHTML, '**build failed**', 'the text goes through the Markdown renderer (a pass-through stub here)')
+  assert.deepEqual(items.at(-1).classes, ['error'], 'an error reply has the error frame')
+  assert.equal(items.at(-1).className, 'reply', 'an error reply is a reply: its text is Markdown')
+  assert.equal(items.at(-1).innerHTML, '**build failed**', 'the text goes through the Markdown renderer (a pass-through stub here)')
   send({ kind: 'reply', text: 'old failure', level: 'error', replay: true })
-  assert.deepEqual(items[0].classes, ['error'], 'a replayed error reply keeps its frame')
+  assert.deepEqual(items.at(-1).classes, ['error'], 'a replayed error reply keeps its frame')
   send({ kind: 'reply', text: 'test failed', level: 'error' })
-  assert.deepEqual(items[0].classes, ['error'], 'a second error reply has the error frame too')
+  assert.deepEqual(items.at(-1).classes, ['error'], 'a second error reply has the error frame too')
   send({ kind: 'reply', text: 'decide', level: 'attention' })
-  assert.deepEqual(items[0].classes, ['attention'])
+  assert.deepEqual(items.at(-1).classes, ['attention'])
   send({ kind: 'reply', text: 'fine' })
-  assert.deepEqual(items[0].classes, [])
+  assert.deepEqual(items.at(-1).classes, [])
   assert.deepEqual(cues, ['ALERT', 'ALERT', 'ALERT', 'REPLY'], 'error and attention replies play ALERT, a replay plays nothing, an ordinary reply plays REPLY')
   cues.length = 0
   console.log('ok: an error reply has the red frame and plays ALERT, also in the history without a cue')
@@ -167,6 +183,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await ctx.send(new Array(16000).fill(0), 700)
   uttStatus = 204
   assert.equal(ctx.st.textContent, 'ASR failed 502')
+  assert.equal(ctx.meter.dataset.st, undefined, 'an error is text: the id does not blink')
   assert.deepEqual(cues.filter(c => c === 'ACK'), ['ACK', 'ACK'], 'a failed utterance plays no ACK')
   cues.length = 0
   console.log('ok: an utterance shows no timing on the page, and sends the end wait for timing.jsonl')
@@ -214,43 +231,126 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.equal(rates[1], 24000, 'without the header, the rate is 24000')
   console.log('ok: the page plays the PCM at the rate of the X-Wingman-Rate header, else at 24000')
 
-  // The hold-to-talk button: push-to-talk for a touch screen, which has no Space key (#120).
-  const { talk } = ctx, pressed = () => talk.getAttribute('aria-pressed') === 'true'
-  ctx.ptt.checked = false; ctx.ptt.onchange()
-  assert.ok(talk.hidden, 'without push-to-talk, the button is hidden')
-  ctx.ptt.checked = true; ctx.ptt.onchange()
-  assert.ok(!talk.hidden, 'with push-to-talk, the button shows')
-  talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
-  assert.ok(pressed(), 'a press shows on the button')
-  talk.fire('pointercancel', {})
-  assert.ok(!pressed(), 'a cancelled touch ends the press')
-  // While Space holds an utterance, the button does nothing: its release would end the Space utterance.
+  // The PTT key (#115): one key with two modes. A tap switches push-to-talk on and off; in push-to-talk, a hold talks.
+  // A phone has no Space key, so the key is how a phone uses push-to-talk (#120).
+  const { talk } = ctx, mode = () => talk.getAttribute('aria-pressed') === 'true', tx = () => talk.classList.contains('tx')
+  const kdown = () => talk.fire('pointerdown', { pointerId: 1, preventDefault() {} }), kup = () => talk.fire('pointerup', {})
+  const ktap = async () => { kdown(); await sleep(10); kup() }, khold = async () => { kdown(); await sleep(100); kup() }
+  assert.ok(!mode(), 'push-to-talk is off by default')
+  await khold()
+  assert.ok(!mode() && !tx(), 'a hold while the page listens all the time changes nothing')
+  await ktap()
+  assert.ok(mode() && ctx.localStorage.ptt === '1', 'a tap turns push-to-talk on, and the page saves it')
+  kdown()
+  assert.ok(tx(), 'in push-to-talk, a press talks at once, so the first word is not lost')
+  assert.match(ctx.st.textContent, /release the key/)
+  assert.equal(ctx.meter.dataset.st, 'listen', 'an utterance blinks the session id')
+  await sleep(100); kup()
+  assert.ok(!tx() && mode(), 'the release after a hold ends the talk, and push-to-talk stays on')
+  assert.equal(ctx.st.textContent, '', 'the release sends the utterance')
+  assert.equal(ctx.meter.dataset.st, undefined, 'the id stops blinking with the status')
+  await ktap()
+  assert.ok(!mode() && !tx() && ctx.localStorage.ptt === '0', 'a tap in push-to-talk turns it off')
+  assert.equal(ctx.st.textContent, '', 'the tap drops the utterance that its press began')
+  await ktap()
+  kdown(); talk.fire('pointercancel', {})
+  assert.ok(!tx() && mode(), 'a cancelled touch ends the talk, and is not a tap')
+  // While Space holds an utterance, the key does nothing, and its release is not a tap.
   const space = { code: 'Space', target: {}, preventDefault() {} }
   win.keydown.forEach(f => f(space))
   assert.match(ctx.st.textContent, /release Space/, 'Space started an utterance')
-  talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
-  assert.ok(!pressed(), 'the button does nothing while Space holds an utterance')
+  await ktap()
+  assert.match(ctx.st.textContent, /release Space/, 'the key does nothing while Space holds an utterance')
+  assert.ok(mode(), 'a tap while Space holds an utterance does not switch the mode')
   win.keyup.forEach(f => f(space))
-  // The other way: while the button holds an utterance, a Space press and release do not end it.
-  talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
-  win.keydown.forEach(f => f(space))
-  win.keyup.forEach(f => f(space))
-  assert.match(ctx.st.textContent, /release the button/, 'Space does not end the utterance of the button')
-  talk.fire('pointerup', {})
-  assert.equal(ctx.st.textContent, '', 'the release of the button ends it')
-  // The speaker check switch: off sends check=0, on sends nothing more.
+  assert.equal(ctx.st.textContent, '', 'the release of Space ends its utterance')
+  // The other way: while the key holds an utterance, a Space press and release do not end it.
+  kdown()
+  win.keydown.forEach(f => f(space)); win.keyup.forEach(f => f(space))
+  assert.match(ctx.st.textContent, /release the key/, 'Space does not end the utterance of the key')
+  await sleep(100); kup()
+  assert.equal(ctx.st.textContent, '', 'the release of the key ends it')
+  // A Space on a focused key belongs to that key, not to push-to-talk.
+  let onKey = false
+  win.keydown.forEach(f => f({ code: 'Space', target: { tagName: 'BUTTON' }, preventDefault() { onKey = true } }))
+  assert.ok(!onKey, 'a Space on a key is not push-to-talk')
+  await ktap()
+  assert.ok(!mode(), 'push-to-talk is off again')
+  // A tap that switches the mode does not cut Claude's speech; a hold in push-to-talk does (barge-in at TAP_MS).
+  const stops = [], realFetch = ctx.fetch
+  ctx.fetch = (u, o) => { if (String(u).startsWith('stop')) stops.push(u); return realFetch(u, o) }
+  vm.runInContext('next=1e9', ctx)  // speaking() is true
+  await ktap(); await ktap()  // on, then off: two taps while Claude speaks
+  assert.equal(stops.length, 0, 'a tap does not stop the speech')
+  await ktap(); kdown(); await sleep(100)
+  assert.equal(stops.length, 1, 'a hold stops the speech at TAP_MS')
+  kup()
+  // A busy main thread can run the release before the timer: the release of a hold still stops the speech.
+  vm.runInContext('next=1e9;muted=false', ctx)
+  kdown(); vm.runInContext('clearTimeout(bargeTimer)', ctx); await sleep(100); kup()
+  assert.equal(stops.length, 2, 'a hold whose timer did not run yet stops the speech at the release')
+  // A reply that starts during a hold, after the barge-in, plays on: the release does not stop it.
+  vm.runInContext('next=1e9;muted=false', ctx)
+  kdown(); await sleep(100)
+  assert.equal(stops.length, 3, 'the hold barges in at TAP_MS')
+  vm.runInContext('next=1e9;muted=false', ctx)  // a new reply speaks
+  kup()
+  assert.equal(stops.length, 3, 'the release does not stop a reply that started during the hold')
+  await ktap()
+  ctx.fetch = realFetch; vm.runInContext('next=0;muted=false', ctx)
+  // In open-mic mode, a tap while the VAD records still turns push-to-talk on, and drops that utterance.
+  vm.runInContext("utt=[0,0,0]; status('Listening…')", ctx)
+  await ktap()
+  assert.ok(mode(), 'a tap during an utterance of the open mic turns push-to-talk on')
+  assert.equal(ctx.st.textContent, '', 'and drops that utterance')
+  await ktap()
+  assert.ok(!mode(), 'push-to-talk is off again')
+  // CHECK: off sends check=0, on sends nothing more. It is not saved.
   assert.ok(!uttUrls.at(-1).includes('check='), 'with the check on, the page adds nothing')
-  ctx.check.checked = false
+  ctx.check.fire('click')
   await ctx.send(new Array(8000).fill(0))
   assert.ok(uttUrls.at(-1).includes('&check=0'), 'with the check off, the page sends check=0')
-  ctx.check.checked = true
-  ctx.ptt.checked = false; ctx.ptt.onchange()
-  console.log('ok: the hold-to-talk button follows the push-to-talk option')
+  ctx.check.fire('click')
+  assert.equal(ctx.check.getAttribute('aria-pressed'), 'true')
+  // HALF is saved; MENU opens a panel that Escape closes; PASTE opens the drop zone.
+  ctx.half.fire('click')
+  assert.ok(ctx.half.getAttribute('aria-pressed') === 'true' && ctx.localStorage.half === '1', 'HALF turns on, and the page saves it')
+  ctx.half.fire('click')
+  ctx.menukey.fire('click')
+  assert.ok(!ctx.menu.hidden && ctx.menukey.getAttribute('aria-expanded') === 'true', 'MENU opens the panel')
+  win.keydown.forEach(f => f({ key: 'Escape', target: {}, preventDefault() {} }))
+  assert.ok(ctx.menu.hidden && ctx.menukey.getAttribute('aria-expanded') === 'false', 'Escape closes it')
+  ctx.pastekey.fire('click')
+  assert.ok(!ctx.dropbox.hidden, 'PASTE opens the drop zone')
+  ctx.pastekey.fire('click')
+  assert.ok(ctx.dropbox.hidden, 'a second tap closes it')
+  console.log('ok: the PTT key: a tap switches push-to-talk, a hold talks; Space and the key keep their own utterance; CHECK, HALF, MENU and PASTE')
 
-  // Keep screen on (#116). The button acts on the release: a tap starts the mode, a release after HOLD_MS ends it.
-  const { awake, ptt, half, thr, paste, check } = ctx
+  // The log: the newest message is at the bottom. The meter: the session id, and bars lit from the levels.
+  send({ kind: 'reply', text: 'older' }); send({ kind: 'reply', text: 'newer' })
+  assert.deepEqual(items.slice(-2).map(d => d.innerHTML), ['older', 'newer'], 'the newest message is the last line')
+  cues.length = 0
+  assert.equal(ctx.sid.textContent, 'C04EED29', 'the meter shows the first 8 characters of the session id')
+  const lit = () => ctx.meter.children.map(b => b.className)
+  assert.equal(ctx.meter.children.length, 10)
+  ctx.drawMeter(0.1, 0, 0)
+  assert.deepEqual(lit().filter(c => c === 'u').length, 8, 'a level of -20 dB lights 8 of 10 bars (-50 to -10 dB)')
+  ctx.drawMeter(0.005, 0.1, 0.01)  // -46 dB: 1 bar; -20 dB: 8 bars; the gate at -40 dB: bar 3
+  assert.deepEqual(lit(), ['u', 'a', 'a t', 'a', 'a', 'a', 'a', 'a', '', ''], 'the owner in front, the agent behind, the gate marked')
+  // A log at the bottom stays there when it gets shorter (PASTE opens, the phone turns); a log scrolled up does not move.
+  log.scrollTop = 1e9; log.scroll()
+  log.clientHeight = 290; resized.forEach(f => f())
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'a shorter log that was at the bottom stays at the bottom')
+  log.scrollTop = 100; log.scroll()
+  log.clientHeight = 200; resized.forEach(f => f())
+  assert.equal(log.scrollTop, 100, 'a log that the user scrolled up keeps its place')
+  log.clientHeight = 400; log.scrollTop = 1e9; log.scroll()
+  console.log('ok: the newest message is at the bottom; the meter shows the session id and the levels')
+
+  // LOCK, keep the screen on (#116). The button acts on the release: a tap starts the mode, a release after HOLD_MS ends it.
+  const { awake, half, thr, paste, check, menukey, pastekey } = ctx
   // check: a touch in the bag must not turn the speaker check off either.
-  const controls = () => [ptt.disabled, half.disabled, thr.disabled, check.disabled, paste.readOnly]
+  const controls = () => [talk.disabled, half.disabled, thr.disabled, check.disabled, menukey.disabled, pastekey.disabled, paste.readOnly]
   const on = () => awake.getAttribute('aria-pressed') === 'true'
   const down = (e = {}) => awake.fire('pointerdown', e), up = (e = {}) => awake.fire('pointerup', e)
   const press = async ms => { down(); await sleep(ms); up(); await sleep(20) }
@@ -258,12 +358,12 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   const key = async (k, ms) => { const e = { key: k, preventDefault() {} }
     awake.fire('keydown', e); await sleep(ms); awake.fire('keyup', e); await sleep(20) }
   // Push-to-talk in the mode sends nothing (Space is off, and a phone has no Space): the mode turns it off.
-  ptt.checked = true; ctx.localStorage.ptt = '1'
+  await ktap(); assert.ok(mode())
   await tap()
-  assert.ok(!ptt.checked && ctx.localStorage.ptt === '0', 'the mode turns push-to-talk off')
+  assert.ok(!mode() && ctx.localStorage.ptt === '0', 'the mode turns push-to-talk off')
   assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
   assert.ok(on(), 'a tap starts the mode (aria-pressed)')
-  assert.deepEqual(controls(), [true, true, true, true, true], 'in the mode, the other controls are disabled')
+  assert.deepEqual(controls(), [true, true, true, true, true, true, true], 'in the mode, the other controls are disabled')
   // A short touch in the bag changes nothing. While the button is held, it shows the press (class holding).
   down()
   assert.ok(awake.classList.contains('holding'), 'a press in the mode shows the fill of the hold')
@@ -284,12 +384,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   paste.fire('paste', { clipboardData: big, preventDefault() {} })
   await sleep(20)
   assert.equal(lines('error').length, errs, 'in the mode, a dropped or pasted file is not sent')
-  ptt.checked = true
   let spaced = false
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
   assert.ok(!spaced, 'in the mode, Space does not talk')
-  ctx.talk.fire('pointerdown', { pointerId: 1, preventDefault() {} })
-  assert.equal(ctx.talk.getAttribute('aria-pressed'), 'false', 'in the mode, the hold-to-talk button does not talk')
+  await ktap()
+  assert.ok(!mode() && !tx(), 'in the mode, the PTT key does nothing')
   // When the page is hidden, the system releases the lock; when it is visible again, the page takes a new one.
   doc.visibilityState = 'hidden'; wake.requests[0].lose(); doc.fire('visibilitychange')
   assert.ok(on(), 'a lock released while the page is hidden does not end the mode')
@@ -308,11 +407,12 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   up(); await sleep(20)
   assert.ok(!on() && wake.requests[1].released, 'the release after a long press ends the mode and releases the lock')
   assert.ok(!awake.classList.contains('holding'), 'the end of the mode removes the fill')
-  assert.deepEqual(controls(), [false, false, false, false, false], 'after the mode, the controls work again')
-  ptt.checked = true  // the mode turned it off when it took the lock again
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'after the mode, the controls work again')
+  await ktap()  // the mode turned push-to-talk off
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
-  assert.ok(spaced, 'out of the mode, Space talks again')
-  ptt.checked = false
+  assert.ok(spaced, 'out of the mode, the PTT key and Space talk again')
+  win.keyup.forEach(f => f({ code: 'Space', target: {}, preventDefault() {} }))
+  await ktap()
   doc.fire('visibilitychange'); await sleep(20)
   assert.equal(wake.requests.length, 2, 'out of the mode, a visible page takes no lock')
   // After a long press, the next tap starts the mode at once.
@@ -326,16 +426,16 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.ok(on(), 'a short Space does not end the mode')
   await key(' ', 250)
   assert.ok(!on() && wake.requests[3].released, 'a long Space ends the mode')
-  console.log('ok: Keep screen on: a tap starts the mode and disables the controls, drop, paste and Space; only a release after a long press or a long key ends it; the lock comes back when the page is visible')
+  console.log('ok: LOCK (keep the screen on): a tap starts the mode and disables the controls, drop, paste and Space; only a release after a long press or a long key ends it; the lock comes back when the page is visible')
 
   // A lock that the system releases while the page is visible, or a re-take that fails, ends the mode
   // with a quiet line (no error line, no ALERT): the phone can be in a bag.
   cues.length = 0
-  const quiet = () => dbgOf('keep screen on').length
+  const quiet = () => dbgOf('LOCK ended').length
   let errs2 = lines('error').length, q0 = quiet()
   await tap(); wake.requests.at(-1).lose(); await sleep(20)
   assert.ok(!on(), 'a lock lost while the page is visible ends the mode')
-  assert.deepEqual(controls(), [false, false, false, false, false], 'after a lost lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'after a lost lock, the controls work')
   assert.equal(quiet(), q0 + 1, 'a lost lock is one quiet line')
   await tap()
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
@@ -364,14 +464,14 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   // A failed lock, or a browser without one: an error line, and the mode stays off.
   wake.fail = true
   await tap()
-  assert.ok(lines('error').some(t => t.startsWith('keep screen on')), 'a failed lock is an error line')
-  assert.deepEqual(controls(), [false, false, false, false, false], 'after a failed lock, the controls work')
+  assert.ok(lines('error').some(t => t.startsWith('LOCK: ')), 'a failed lock is an error line')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'after a failed lock, the controls work')
   const realWake = ctx.navigator.wakeLock
   delete ctx.navigator.wakeLock
   const before = lines('error').length
   await tap()
   assert.equal(lines('error').length, before + 1, 'a browser without a wake lock: an error line')
-  assert.deepEqual(controls(), [false, false, false, false, false], 'without a wake lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'without a wake lock, the controls work')
   ctx.navigator.wakeLock = realWake
   console.log('ok: a failed or missing wake lock is an error line, and the controls stay')
 
@@ -385,19 +485,51 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.equal(ac.resumes, n + 1, 'a running AudioContext is not resumed')
   console.log('ok: a visible page resumes an AudioContext that is not running')
 
+  // Before the first touch the browser holds the AudioContext: TAP TO START, and the keys are inert until it runs.
+  const body = ctx.document.body, keys = () => [talk.disabled, awake.disabled, pastekey.disabled, menukey.disabled]
+  ac.state = 'suspended'; ctx.asleep(true)
+  assert.ok(body.classList.contains('asleep'), 'a held AudioContext shows TAP TO START')
+  assert.deepEqual(keys(), [true, true, true, true], 'the keys are inert before the first touch')
+  ac.state = 'running'; ac.onstatechange()
+  assert.ok(!body.classList.contains('asleep'), 'a running AudioContext wakes the page')
+  assert.deepEqual(keys(), [false, false, false, false], 'the keys work after the first touch')
+  // The start path (9d32130): a resume that lands after the mic starts shows no TAP TO START; a held context shows it.
+  const realResume = ac.resume
+  ac.state = 'suspended'; ac.resume = () => new Promise(r => setTimeout(() => { ac.state = 'running'; r() }, 20))
+  await ctx.settle()
+  assert.ok(!body.classList.contains('asleep'), 'a resume that lands late does not show TAP TO START')
+  ac.state = 'suspended'; ac.resume = () => new Promise(() => {})
+  await ctx.settle()
+  assert.ok(body.classList.contains('asleep'), 'a context that stays held shows TAP TO START after RESUME_WAIT_MS')
+  ac.state = 'running'; ac.onstatechange(); ac.resume = realResume
+  // Under TAP TO START, Space is inert too: the first key press only wakes the page.
+  vm.runInContext('setPtt(true)', ctx); ctx.asleep(true)
+  const sp = { code: 'Space', target: {}, preventDefault() {} }
+  win.keydown.forEach(f => f(sp))
+  assert.doesNotMatch(ctx.st.textContent, /Listening/, 'Space does not start push-to-talk under TAP TO START')
+  win.keyup.forEach(f => f(sp)); ctx.asleep(false); vm.runInContext('setPtt(false)', ctx)
+  console.log('ok: before the first touch the page shows TAP TO START and the keys are inert')
+
   // The session stops while the lock request waits, and while the button is held in the mode.
   await tap(); assert.ok(on())
   wake.delay = 100
   down()
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
   doc.visibilityState = 'visible'; doc.fire('visibilitychange')  // a re-take that waits
+  ctx.asleep(true)  // the browser still holds the sound when the session stops
   es.readyState = 2; es.onerror()
   await sleep(150)
   assert.ok(wake.requests.at(-1).released, 'a lock that arrives after the stop is released')
   assert.ok(!awake.classList.contains('holding'), 'the stop removes the fill')
-  assert.ok(!on() && awake.textContent === 'Keep screen on', 'after the stop, the button is not in the mode')
+  assert.ok(!on(), 'after the stop, the button is not in the mode')
   assert.ok(awake.disabled, 'after the stop, the button is disabled')
-  assert.ok(check.disabled, 'after the stop, the speaker check switch is disabled')
+  ac.state = 'suspended'; ac.resume = () => new Promise(() => {})
+  await ctx.settle()
+  assert.ok(!ctx.document.body.classList.contains('asleep'), 'a start wait that ends after the stop does not show TAP TO START')
+  ac.state = 'running'
+  assert.ok(check.disabled && talk.disabled && menukey.disabled, 'after the stop, the keys are disabled')
+  assert.ok(!ctx.document.body.classList.contains('asleep'), 'the stop removes TAP TO START, so the stop line shows')
+  assert.ok(!pastekey.disabled, 'after the stop, PASTE still opens the text left in the drop zone')
   console.log('ok: the stop of the session ends the mode and releases a lock that arrives late')
 }
 process.exit(0)  // the page tries to connect forever

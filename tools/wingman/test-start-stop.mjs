@@ -359,7 +359,7 @@ try {
   await until('its timing line is written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 8)
   assert.equal(JSON.parse(fs.readFileSync(timingFile, 'utf8').trim().split('\n').at(-1)).speaker, 'off', 'timing.jsonl records that the check was off')
   const html = (await request(`${base}/${idB}/?t=${tokB}`)).body
-  assert.match(html, /<label class=opt id=checkopt><input type=checkbox id=check checked>/, 'the page shows the switch, on, when a speaker check is configured')
+  assert.match(html, /<button type=button id=check aria-pressed=true title="[^"]*">CHECK</, 'the page shows the CHECK key, on, when a speaker check is configured')
   const au = https.get(`${base}/${idB}/audio?t=${tokB}`, { ca: CA }).on('error', () => {})
   await until('the audio stream reaches TTS with the session id', async () => (await ttsLog()).audio.includes(idB))
   au.destroy()
