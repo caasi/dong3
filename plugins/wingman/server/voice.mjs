@@ -46,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.7.0' },
+  { name: 'wingman', version: '0.7.1' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:

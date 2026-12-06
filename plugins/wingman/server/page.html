@@ -22,14 +22,14 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
   color:var(--text);text-shadow:var(--glow);scrollbar-color:var(--line) var(--bg);
   margin:0;height:100%;display:flex;flex-direction:column}
 /* viewport-fit=cover lets the page fill the sides of a phone in landscape. Each part adds the safe-area inset on its
-   outer side, so its fill reaches the edge of the screen and its text stays off the notch and the home bar. */
+   outer side, so its text stays off the notch and the home bar. */
 :focus-visible{outline:2px solid var(--amber);outline-offset:2px}
 #waker:focus-visible{outline-offset:-4px}  /* it covers the window: an outer ring is off screen */
 /* name the parts: a browser extension can inject its own element into body, and a body>* rule would restyle it */
 #view{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
 
 /* --- the call strip --- */
-#codec{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--s2);background:var(--surface);
+#codec{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--s2);
   --strip-x:max(var(--s3),(100% - 32em)/2);
   padding:var(--s2) max(calc(var(--s3) + env(safe-area-inset-right,0px)),(100% - 32em)/2) calc(var(--s2) + env(safe-area-inset-bottom,0px))
     max(calc(var(--s3) + env(safe-area-inset-left,0px)),(100% - 32em)/2)}
@@ -125,16 +125,15 @@ body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
 #menu .side{display:none}
 
 /* --- the drop zone: closed by default, PASTE opens it --- */
-#dropbox{flex:none;max-height:40dvh;overflow-y:auto;background:var(--surface);
+#dropbox{flex:none;max-height:40dvh;overflow-y:auto;
   padding:var(--s2) max(calc(var(--s3) + env(safe-area-inset-right,0px)),(100% - 50em)/2) var(--s2) max(calc(var(--s3) + env(safe-area-inset-left,0px)),(100% - 50em)/2)}
 #dropbox[hidden]{display:none}
 #paste{display:block;width:100%;min-height:4.5rem;resize:vertical;font:inherit;color:inherit;text-shadow:inherit;
-  border:1px dashed var(--hud);padding:.6rem .8rem;background:transparent;transition:background .15s}
-#paste:hover{background:var(--code-bg)}
-#paste:focus{border-style:solid;outline:2px solid var(--amber);outline-offset:2px}
+  border:0;border-block:1px solid var(--plate-on);padding:.6rem .8rem;background:var(--well);transition:border-color .15s}
+#paste:hover{border-color:var(--hud)}
+#paste:focus{outline:2px solid var(--amber);outline-offset:2px}
 #paste::placeholder{color:var(--muted);opacity:1}
 #paste:read-only{border-color:var(--line);opacity:.6}
-#paste:read-only:hover{background:transparent}
 #dropped{margin:.4rem 0 0;padding:0;list-style:none;font-size:.85em;color:var(--hud);overflow-wrap:anywhere}
 #dropped:empty{display:none}
 #dropped li::before{content:'▪ '}
@@ -567,18 +566,29 @@ const keepPre=f=>{pre.push(f); if(pre.length>PRE_MS/FRAME_MS) pre.shift()};
 // the press is a hold: a tap switches the mode and must not cut a reply.
 const TAP_MS=300;
 const RESUME_WAIT_MS=1000;  // a guess: long enough for the resume after the mic starts; not measured on a device
-let pttOn=false, txKey=false, skip=false, bargeTimer=0;  // txKey: the PTT key holds the utterance; skip: this press began while Space held one
+let pttOn=false, txKey=false, txSpace=false, skip=false, bargeTimer=0;  // txKey, txSpace: the PTT key, or Space, holds the utterance; skip: this press began while Space held one
 // In open-mic mode an utterance of the VAD does not block the key: a tap still switches to push-to-talk and drops it,
 // because a noisy room, which keeps the VAD recording, is when the user wants push-to-talk.
-const setPtt=on=>{ pttOn=on; localStorage.ptt=on?'1':'0'; setOn(talk,on); utt=null; voiced=0; status(''); txKey=false; talk.classList.remove('tx') };
+const setPtt=on=>{ pttOn=on; localStorage.ptt=on?'1':'0'; setOn(talk,on); utt=null; voiced=0; status(''); txKey=false; txSpace=false; talk.classList.remove('tx') };
 setPtt(localStorage.ptt==='1');
 // A Space in the paste box is text, and a Space on a key belongs to that key. Under TAP TO START, a Space only wakes the page.
 const pttKey=e=>!over&&!awakeOn&&!document.body.classList.contains('asleep')&&e.code==='Space'&&pttOn&&!['BUTTON','INPUT','TEXTAREA'].includes(e.target?.tagName);
+// A pointer press leaves the focus on its key or on the THR slider, so the next Space goes to that control and does not
+// talk. In push-to-talk, drop that focus after a pointer click. Drop the focus of what has it, not of the click target: a
+// press that slides off its key sends the click to a parent. A click from the keyboard (detail 0) keeps the focus: a
+// keyboard user must not lose their place on the page.
+addEventListener('click',e=>{ const f=document.activeElement; if(pttOn&&e.detail>0&&f?.matches?.('button,input[type=range]')) f.blur() });
 const pttStart=(how,barge=true)=>{ if(utt||!ctx||!visible()) return false; utt=pre.flat(); pre=[]; status(`Listening… (release ${how} to send)`); if(barge) bargeIn(); return true };
 const pttEnd=()=>{ if(!utt) return; const s=utt; utt=null; status(''); if(s.length>=16*MIN_MS) send(s,0,true) };
-addEventListener('keydown',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(!e.repeat) pttStart('Space') });
+// While Space holds the utterance, its autorepeat belongs to it: a click into the paste box must not make it type spaces.
+addEventListener('keydown',e=>{ if(txSpace&&e.code==='Space'){ e.preventDefault(); return } if(!pttKey(e)) return; e.preventDefault(); if(!e.repeat&&pttStart('Space')){ txSpace=true; talk.classList.add('tx') } });
 // Only the input that started an utterance ends it: Space does not end the utterance of the key, nor the key that of Space.
-addEventListener('keyup',e=>{ if(!pttKey(e)) return; e.preventDefault(); if(!txKey) pttEnd() });
+// The release of Space ends its utterance wherever the focus is now, so it is caught on the whole window, before any
+// element: a click into the paste box during the hold moves the focus there, and pttKey() refuses a Space in the box.
+const spaceEnd=()=>{ if(!txSpace) return; txSpace=false; talk.classList.remove('tx'); pttEnd() };
+addEventListener('keyup',e=>{ if(e.code!=='Space'||!txSpace) return; e.preventDefault(); spaceEnd() },{capture:true});
+// A release that the page does not see (another window or tab has the keys) must not leave it recording.
+addEventListener('blur',spaceEnd);
 const endTx=()=>{ clearTimeout(bargeTimer); bargeTimer=0; const was=txKey; txKey=false; talk.classList.remove('tx'); return was };
 pressable(talk,{capture:true,
   down(){ skip=pttOn&&!!utt&&!txKey; if(skip||!pttOn) return;

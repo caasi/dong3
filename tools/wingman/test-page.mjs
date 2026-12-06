@@ -259,11 +259,14 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   const space = { code: 'Space', target: {}, preventDefault() {} }
   win.keydown.forEach(f => f(space))
   assert.match(ctx.st.textContent, /release Space/, 'Space started an utterance')
+  assert.ok(tx(), 'Space lights the key, as the key does when it talks')
   await ktap()
   assert.match(ctx.st.textContent, /release Space/, 'the key does nothing while Space holds an utterance')
   assert.ok(mode(), 'a tap while Space holds an utterance does not switch the mode')
+  assert.ok(tx(), 'a tap on the key while Space talks does not turn the light off')
   win.keyup.forEach(f => f(space))
   assert.equal(ctx.st.textContent, '', 'the release of Space ends its utterance')
+  assert.ok(!tx(), 'the release of Space turns the light off')
   // The other way: while the key holds an utterance, a Space press and release do not end it.
   kdown()
   win.keydown.forEach(f => f(space)); win.keyup.forEach(f => f(space))
@@ -274,6 +277,46 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   let onKey = false
   win.keydown.forEach(f => f({ code: 'Space', target: { tagName: 'BUTTON' }, preventDefault() { onKey = true } }))
   assert.ok(!onKey, 'a Space on a key is not push-to-talk')
+  // A pointer click leaves the focus on its key, and the next Space would press that key again: in push-to-talk the
+  // page drops that focus. A click from the keyboard (detail 0) keeps it, so a keyboard user keeps their place.
+  let blurred = 0
+  // The handler drops the focus of what has it, not of the click target: a press that slides off its key before the
+  // release sends the click to a parent, and the key keeps the focus that the press gave it.
+  const click = (focused, detail, target = focused) => { ctx.document.activeElement = focused; win.click.forEach(f => f({ target, detail })) }
+  const clicked = { tagName: 'BUTTON', blur() { blurred++ }, matches: sel => sel.split(',').includes('button') }
+  click(clicked, 1)
+  assert.equal(blurred, 1, 'in push-to-talk, a pointer click drops the focus of its key')
+  click(clicked, 0)
+  assert.equal(blurred, 1, 'a click from the keyboard keeps the focus')
+  // The THR slider takes the focus on a drag too, and a Space on an input is not push-to-talk.
+  const slider = { tagName: 'INPUT', type: 'range', blur() { blurred++ }, matches: sel => sel.split(',').includes('input[type=range]') }
+  click(slider, 1)
+  assert.equal(blurred, 2, 'in push-to-talk, a pointer click drops the focus of the slider')
+  click(clicked, 1, {})
+  assert.equal(blurred, 3, 'a press that slides off its key drops the focus of the key too')
+  // The release of Space ends its utterance wherever the focus is: a click into the paste box during the hold
+  // moves the focus to the box, and the release must still end the utterance and turn the light off.
+  win.keydown.forEach(f => f(space))
+  assert.ok(tx(), 'Space talks again')
+  // While Space holds the utterance, its autorepeat must not type spaces into the paste box that the click focused.
+  let typed = true
+  win.keydown.forEach(f => f({ code: 'Space', repeat: true, target: { tagName: 'TEXTAREA' }, preventDefault() { typed = false } }))
+  assert.ok(!typed, 'the autorepeat of a held Space does not type into the paste box')
+  win.keyup.forEach(f => f({ code: 'Space', target: { tagName: 'TEXTAREA' }, preventDefault() {} }))
+  assert.ok(!tx() && ctx.st.textContent === '', 'a release of Space in the paste box ends its utterance')
+  // A release that the page does not see (the keys went to another window or tab) must not leave it recording.
+  win.keydown.forEach(f => f(space))
+  win.blur.forEach(f => f({}))
+  assert.ok(!tx() && ctx.st.textContent === '', 'when the window loses the keys, the utterance of Space ends')
+  win.keyup.forEach(f => f(space))
+  await ktap()
+  assert.ok(!mode(), 'push-to-talk is off again')
+  click(clicked, 1)
+  assert.equal(blurred, 3, 'with push-to-talk off, a click keeps the focus')
+  // The tap that turns push-to-talk on runs before its click, so that click drops the focus of the key too.
+  await ktap()
+  click(clicked, 1)
+  assert.equal(blurred, 4, 'the click that turns push-to-talk on drops the focus of its key')
   await ktap()
   assert.ok(!mode(), 'push-to-talk is off again')
   // A tap that switches the mode does not cut Claude's speech; a hold in push-to-talk does (barge-in at TAP_MS).
