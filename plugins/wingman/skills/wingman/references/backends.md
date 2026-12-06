@@ -35,7 +35,7 @@ curl --data-binary @utterance.wav http://127.0.0.1:52148/
 
 ## Speaker check contract (optional)
 
-The configuration value `speaker.url` is the full URL of the check. Without `speaker`, wingman sends every utterance with text to the session, as before. With it, wingman sends each utterance that the ASR gave text for to this URL, after the ASR. The exception is an utterance that the page sends with `check=0` (the switch `Speaker check (off for a guest)` is clear): wingman does not send it, and it reaches the session.
+The configuration value `speaker.url` is the full URL of the check. Without `speaker`, wingman sends every utterance with text to the session, as before. With it, wingman sends each utterance that the ASR gave text for to this URL, after the ASR. The exception is an utterance that the page sends with `check=0` (the `CHECK` key in `MENU` is off): wingman does not send it, and it reaches the session.
 
 | Request | Body | Response |
 |---|---|---|
