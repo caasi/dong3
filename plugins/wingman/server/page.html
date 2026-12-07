@@ -11,8 +11,8 @@
    with the gradient only, the sides were white */
 :root{accent-color:#3dff7a;background:linear-gradient(var(--bg),var(--bg)) var(--bg);height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;
   --bg:#020a04;--surface:#04130a;--hud:#3dff7a;--text:#b8ffcf;--muted:#5fcf85;--line:#1f7a3f;--code-bg:#082414;
-  --plate:#123a26;--plate-off:#0b2418;--plate-on:#1d5c3a;--well:#0a2616;
-  --lit:#8dffc0;--dim:#2a9a5a;--off:#123322;--led-off:#2a5a40;
+  --plate:#123a26;--plate-off:#0b2418;--plate-on:#1d5c3a;--well:#04120a;
+  --lit:#8dffc0;--dim:#2a9a5a;--off:#08190f;--led-off:#2a5a40;
   /* one spacing scale: inside a group, between parts, and from an edge */
   --s1:.4rem;--s2:.6rem;--s3:.8rem;
   --amber:#ffb627;--error:#ff6b5e;--glow:0 0 3px rgb(61 255 122/.45)}
@@ -35,18 +35,26 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
     max(calc(var(--s3) + env(safe-area-inset-left,0px)),(100% - 32em)/2)}
 #sname{flex:none;font-size:.7rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   text-align:right;padding-inline:var(--s1);margin-top:calc(var(--s1) - var(--s2))}  /* the name under the id, its frequency: one block, right edges level, nearer the meter than the keys */
-/* The meter: horizontal bars stacked from the bottom; each bar ends on a curve, so a level is a ramp that grows upward.
-   The owner's level is bright and in front, the agent's level (the TTS output) dim and behind. JS sets the class of each bar. */
-#meter{position:relative;container-type:size;height:8.5rem;padding:var(--s1);background:var(--well);border-block:1px solid var(--plate-on);
-  display:flex;flex-direction:column-reverse;gap:4px}
-#meter>i{flex:1;width:calc(var(--w)*100%);background-color:var(--off)}
-#meter>i.a{background-color:var(--dim)}
-#meter>i.u{background-color:var(--lit);box-shadow:0 0 4px var(--hud)}
+/* The meter: horizontal bars stacked from the bottom; their right edges make one curve, so a level is a ramp that grows
+   upward. The owner's level is bright and in front, the agent's level (the TTS output) dim and behind. JS sets the class
+   of each bar (a b element) and the shape of its i element.
+   The well is a background inset from the border lines by --gy (top, bottom) and --gx (sides): a clear gap frames it,
+   wider at the sides. The script sets the gap between the bars from GAP: the curve runs through the gaps, so the two
+   must be one value. */
+#meter{--gy:4px;--gx:8px;position:relative;container-type:size;height:10rem;padding:calc(var(--gy) + var(--s1)) calc(var(--gx) + var(--s1));
+  background:linear-gradient(var(--well),var(--well)) center/calc(100% - 2*var(--gx)) calc(100% - 2*var(--gy)) no-repeat;
+  border-block:1px solid var(--plate-on);display:flex;flex-direction:column-reverse}
+#meter>b{flex:1;display:flex;width:calc(var(--w)*100%)}
+#meter>b>i{flex:1;background-color:var(--off);clip-path:var(--clip)}
+#meter>b.a>i{background-color:var(--dim)}
+/* the glow is a filter on the b element: it follows the clipped shape, and a box-shadow would be clipped away */
+#meter>b.u{filter:drop-shadow(0 0 3px var(--hud))}
+#meter>b.u>i{background-color:var(--lit)}
 /* the bar where the threshold is: an amber wash over the bar's own colour, so the bar keeps its state and no frame is added */
-#meter>i.t{background-image:linear-gradient(rgb(255 182 39/.3),rgb(255 182 39/.3))}
+#meter>b.t>i{background-image:linear-gradient(rgb(255 182 39/.3),rgb(255 182 39/.3))}
 /* on a lit bar 30% amber reads as pale lime, next to the lit mint: a stronger wash keeps the gate visible */
-#meter>i.u.t{background-image:linear-gradient(rgb(255 182 39/.65),rgb(255 182 39/.65))}
-#st{position:absolute;right:var(--s1);top:var(--s1);font-size:.7rem;color:var(--muted);text-shadow:none}
+#meter>b.u.t>i{background-image:linear-gradient(rgb(255 182 39/.65),rgb(255 182 39/.65))}
+#st{position:absolute;right:calc(var(--gx) + var(--s1));top:calc(var(--gy) + var(--s1));font-size:.7rem;color:var(--muted);text-shadow:none}
 /* Listening and Recognizing are shown by the session id, not by text: the id is the largest thing on the strip, so a
    glance from the side sees it. The text stays for a screen reader. A fast blink (2 per second, under the 3 flashes of
    WCAG 2.3.1) while an utterance is recorded, a slow pulse while the ASR works. */
@@ -55,7 +63,7 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
 #tapmsg{display:none;font-size:min(74cqi / 12 / .65,40cqb);letter-spacing:.08em;animation:blink 1s steps(1,end) infinite}
 body.asleep #tapmsg{display:block}
 body.asleep #sid{display:none}
-body.asleep #meter>i{opacity:.35}
+body.asleep #meter>b{opacity:.35}
 /* The first touch only wakes the page: a layer over all of it takes the touch, so the touch does not also press a key.
    Some browsers send no pointer event for a touch on a disabled key. */
 #waker{display:none;position:fixed;inset:0;z-index:9;background:transparent;border:0;min-height:0;padding:0}
@@ -76,7 +84,7 @@ body.asleep #waker{display:block}
 /* the session id, in the space that the short lower bars leave: 8 characters fill 74% of the width, but the id stays
    in the lower 40% of the height, where the bars are short (a wide desktop meter would push it into the long bars) */
 #sid{font-size:min(74cqi / 8 / .65,40cqb);letter-spacing:.05em}
-#sid,#tapmsg{position:absolute;right:var(--s1);bottom:var(--s1);font-weight:700;line-height:1;color:var(--lit);text-shadow:0 0 6px var(--hud)}
+#sid,#tapmsg{position:absolute;right:calc(var(--gx) + var(--s1));bottom:calc(var(--gy) + var(--s1));font-weight:700;line-height:1;color:var(--lit);text-shadow:0 0 6px var(--hud)}
 .keys{display:flex;gap:var(--s1)}
 .keys button{flex:1}
 #talk{flex:2}
@@ -148,7 +156,6 @@ body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
   #dropbox{padding-right:var(--s3);padding-bottom:calc(var(--s2) + env(safe-area-inset-bottom,0px))}
   body.left #codec{order:-1;padding-left:calc(var(--s3) + env(safe-area-inset-left,0px));padding-right:var(--s3)}
   body.left :is(#log,#dropbox){padding-left:var(--s3);padding-right:calc(var(--s3) + env(safe-area-inset-right,0px))}
-  #meter{height:10rem}
   /* LOCK alone, then PASTE and MENU, then PTT, the largest (taller, so not only its place tells it from LOCK), nearest the thumb */
   .keys{flex-wrap:wrap}.keys button{flex:1 1 40%}#awake,#talk{flex:1 1 100%}#talk{order:9;min-height:4rem}
   #menu{left:auto;right:calc(100% + var(--s1));bottom:calc(var(--s3) + env(safe-area-inset-bottom,0px));width:18rem}
@@ -258,9 +265,13 @@ let stuck=true, size='';
 const sizeOf=()=>log.clientWidth+'x'+log.clientHeight;
 log.addEventListener('scroll',()=>{ if(sizeOf()===size) stuck=atBottom() });
 new ResizeObserver(()=>{ size=sizeOf(); if(stuck) toBottom() }).observe(log);
-// Returns the new line (nothing after the stop), so that the caller can add to it.
-const add=(cls,text,at=Date.now(),quiet=false)=>{ if(over) return; const d=document.createElement('div');d.className=cls;
+// Returns the new line, or nothing after the stop.
+// A line is built whole (its level, its parts, its origin) before it enters the log: a class or a part added after the
+// append makes the line taller after the log scrolled to it, and its last line stays below the view.
+const add=(cls,text,{at=Date.now(),quiet=false,level,from,parts=[]}={})=>{ if(over) return; const d=document.createElement('div');d.className=cls;
+  if(level) d.classList.add(level); if(from) d.dataset.from=from;
   if(cls==='reply') d.innerHTML=md(text); else d.textContent=text;
+  d.append(...parts);
   const w=new Date(at), t=document.createElement('time'), p2=n=>String(n).padStart(2,'0');
   t.className='t'; t.dateTime=w.toISOString(); t.title=w.toLocaleString(); t.textContent=[w.getHours(),w.getMinutes(),w.getSeconds()].map(p2).join(':');  // HH:MM:SS, 24-hour
   const stick=atBottom(); d.prepend(t); log.append(d); if(stick) toBottom();
@@ -309,17 +320,21 @@ es.onmessage=e=>{const m=JSON.parse(e.data);
   if(m.kind==='paste-clear'){ if(paste.value===m.text) paste.value='';
     for(const n of m.files||[]) [...dropped.children].find(li=>li.textContent===n)?.remove();
     if(m.text||m.files?.length) add('dbg','(Claude read the drop zone)'); return }
+  const from='server', at=m.at, quiet=m.replay;
   // A drop: the words of another voice (a video, a guest) stay closed, and show only on a click.
-  if(m.kind==='drop'){ const d=add('dbg',`(not your voice, score ${m.score})`,m.at,m.replay); if(!d) return; d.dataset.from='server';
+  if(m.kind==='drop'){
     const x=document.createElement('details'), s=document.createElement('summary'), w=document.createElement('span');
-    s.textContent='show text'; w.textContent=m.text; x.append(s,w); d.append(x); return }
-  const stick=atBottom(), d=add(m.kind, m.kind==='user'?'You: '+m.text:m.text, m.at, m.replay); if(!d) return; d.dataset.from='server';
+    s.textContent='show text'; w.textContent=m.text; x.append(s,w);
+    add('dbg',`(not your voice, score ${m.score})`,{at,quiet,from,parts:[x]}); return }
   // Images are data URIs from the session, in img elements only: an SVG in an img cannot run a script.
-  for(const src of m.images||[]) if(/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/.test(src)){
-    const i=document.createElement('img'); i.className='shown'; i.alt='image from Claude'; i.src=src; d.append(i);
-    if(stick) i.onload=toBottom }  // an image gets its height only when it loads
+  const stick=atBottom(), parts=(m.images||[]).filter(src=>/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/.test(src)).map(src=>{
+    const i=document.createElement('img'); i.className='shown'; i.alt='image from Claude'; i.src=src;
+    if(stick) i.onload=toBottom;  // an image gets its height only when it loads
+    return i });
   // attention and error have a frame and the ALERT cue. progress plays REPLY but has no speech, so it leaves muted as it is.
-  if(m.kind==='reply'){ const lv=m.level; if(['progress','attention','error'].includes(lv)) d.classList.add(lv);
+  const level=m.kind==='reply'&&['progress','attention','error'].includes(m.level)?m.level:undefined;
+  if(!add(m.kind, m.kind==='user'?'You: '+m.text:m.text, {at,quiet,from,parts,level})) return;
+  if(m.kind==='reply'){ const lv=m.level;
     if(m.replay) return;  // history: no cue, and the speech stays muted
     if(lv!=='progress') muted=false;
     const cue={attention:'ALERT',error:'ALERT',done:'DONE'};  // an own key only: "constructor" is a level too
@@ -460,9 +475,21 @@ setSide(localStorage.side==='left'?'left':'right');
 // The meter: BARS bars on a curve (the first is the lowest). Levels in dB from FLOOR_DB to TOP_DB, so that quiet speech
 // still lights bars; both bounds are first guesses. The bar of the gate (the threshold or the noise floor, whichever
 // is higher) has an amber wash. A bar changes its class only when its state changes.
-const BARS=10, FLOOR_DB=-50, TOP_DB=-10;
-const bars=Array.from({length:BARS},(_,i)=>{ const b=document.createElement('i'); b.setAttribute('aria-hidden','true');
-  b.style.setProperty('--w',.14+.86*(i/(BARS-1))**3); meter.append(b); return b });
+const BARS=9, FLOOR_DB=-50, TOP_DB=-10;
+// The right edges of the bars are one curve over the height t (0 at the bottom, 1 at the top). GAP is the gap of #meter,
+// a share of the height, and only the script sets it: the curve runs through each gap, so the edge at the top of a bar
+// meets the edge at the bottom of the next one. The shape is the flare of a horn, a width that grows as 1/(C - t), fitted to a screenshot of the codec of
+// the game: slow at the bottom, faster and faster upward, full at the bottom of the top bar (a plain rectangle).
+const GAP=.025, BAR=(1-(BARS-1)*GAP)/BARS, bottomOf=i=>i*(BAR+GAP), FULL=bottomOf(BARS-1);
+meter.style.gap=GAP*100+'%';
+const NARROW=.13, C=1.122*FULL, flare=t=>1/(C-t)-1/C;
+const edge=t=>t>=FULL?1:NARROW+(1-NARROW)*flare(t)/flare(FULL);
+const bars=Array.from({length:BARS},(_,i)=>{ const b=document.createElement('b'), bar=document.createElement('i');
+  const lo=bottomOf(i), top=edge(lo+BAR), N=8, pts=['0% 0%'];
+  for(let k=0;k<=N;k++) pts.push(`${(edge(lo+BAR*(1-k/N))/top*100).toFixed(2)}% ${(k/N*100).toFixed(2)}%`);
+  pts.push('0% 100%');
+  b.setAttribute('aria-hidden','true'); b.style.setProperty('--w',top); bar.style.setProperty('--clip',`polygon(${pts.join(',')})`);
+  b.append(bar); meter.append(b); return b });
 const toBars=rms=>rms>0?Math.max(0,Math.min(BARS,Math.round((20*Math.log10(rms)-FLOOR_DB)/(TOP_DB-FLOOR_DB)*BARS))):0;
 const outBuf=new Float32Array(512), outLevel=()=>{ tap2.getFloatTimeDomainData(outBuf); return Math.sqrt(outBuf.reduce((a,x)=>a+x*x,0)/outBuf.length) };
 let shown='';
