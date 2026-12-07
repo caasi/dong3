@@ -380,11 +380,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   cues.length = 0
   assert.equal(ctx.sid.textContent, 'C04EED29', 'the meter shows the first 8 characters of the session id')
   const lit = () => ctx.meter.children.map(b => b.className)
-  assert.equal(ctx.meter.children.length, 10)
+  assert.equal(ctx.meter.children.length, 9)
   ctx.drawMeter(0.1, 0, 0)
-  assert.deepEqual(lit().filter(c => c === 'u').length, 8, 'a level of -20 dB lights 8 of 10 bars (-50 to -10 dB)')
-  ctx.drawMeter(0.005, 0.1, 0.01)  // -46 dB: 1 bar; -20 dB: 8 bars; the gate at -40 dB: bar 3
-  assert.deepEqual(lit(), ['u', 'a', 'a t', 'a', 'a', 'a', 'a', 'a', '', ''], 'the owner in front, the agent behind, the gate marked')
+  assert.deepEqual(lit().filter(c => c === 'u').length, 7, 'a level of -20 dB lights 7 of 9 bars (-50 to -10 dB)')
+  ctx.drawMeter(0.005, 0.1, 0.01)  // -46 dB: 1 bar; -20 dB: 7 bars; the gate at -40 dB: bar 2
+  assert.deepEqual(lit(), ['u', 'a t', 'a', 'a', 'a', 'a', 'a', '', ''], 'the owner in front, the agent behind, the gate marked')
   // A log at the bottom stays there when it gets shorter (PASTE opens, the phone turns); a log scrolled up does not move.
   log.scrollTop = 1e9; log.scroll()
   log.clientHeight = 290; resized.forEach(f => f())
