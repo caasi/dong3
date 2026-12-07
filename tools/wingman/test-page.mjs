@@ -183,12 +183,18 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await ctx.send(new Array(8000).fill(0))
   assert.equal(cues.at(-1), 'DROP', 'a dropped utterance plays DROP, not ACK')
   uttStatus = 204; uttBody = ''
-  // A failed utterance: no ACK; the status line names the failure.
+  // A failed utterance: no ACK, the status clears. A 502 comes with the server's own error line, so the page adds none;
+  // any other status has no server line, so the page adds one.
+  const errors = () => items.filter(i => i.className === 'error').map(i => i.textContent)
+  const errorsBefore = errors().length
   uttStatus = 502
-  await ctx.send(new Array(16000).fill(0), 700)
+  const failing = ctx.send(new Array(16000).fill(0), 700)
+  send({ kind: 'error', text: 'ASR: HTTP 500' })  // what the server broadcasts before its 502
+  await failing
+  assert.deepEqual(errors().slice(errorsBefore), ['ASR: HTTP 500'], 'a failed recognition shows one error line: the one of the server')
+  assert.equal(ctx.st.textContent, '', 'the failure is not in the status')
   uttStatus = 204
-  assert.equal(ctx.st.textContent, 'ASR failed 502')
-  assert.equal(ctx.meter.dataset.st, undefined, 'an error is text: the id does not blink')
+  assert.equal(ctx.meter.dataset.st, undefined, 'the id does not blink after a failure')
   assert.deepEqual(cues.filter(c => c === 'ACK'), ['ACK', 'ACK'], 'a failed utterance plays no ACK')
   cues.length = 0
   console.log('ok: an utterance shows no timing on the page, and sends the end wait for timing.jsonl')
@@ -216,6 +222,17 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   steps.push('open')
   await until(() => dbgOf('audio reconnected').length === 3, 'the audio reconnects after the long loss')
   console.log('ok: a loss that lasts long gives one error line with ALERT')
+
+  // Here and not with the 502 above: the audio stream fails from the start, and an earlier send would push the test
+  // past LOST_MS before 'a short loss is not an error'.
+  cues.length = 0
+  uttStatus = 404
+  await ctx.send(new Array(16000).fill(0), 700)
+  uttStatus = 204
+  assert.equal(errors().at(-1), 'ASR failed with HTTP 404: the utterance is lost', 'a failure with no server line gets a page line')
+  assert.deepEqual(cues, ['ALERT'], 'the page line plays ALERT')
+  cues.length = 0
+  console.log('ok: a failed utterance with no server line gets one page line')
 
   // /events: EventSource retries by itself; the page reports the loss once and the recovery once.
   es.onerror(); es.onerror(); es.onerror()
@@ -378,13 +395,25 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   send({ kind: 'reply', text: 'older' }); send({ kind: 'reply', text: 'newer' })
   assert.deepEqual(items.slice(-2).map(d => d.innerHTML), ['older', 'newer'], 'the newest message is the last line')
   cues.length = 0
-  assert.equal(ctx.sid.textContent, 'C04EED29', 'the meter shows the first 8 characters of the session id')
-  const lit = () => ctx.meter.children.map(b => b.className)
+  assert.equal(ctx.sid.attrs['aria-label'], 'C04EED29', 'the meter shows the first 8 characters of the session id')
+  assert.equal(ctx.sid.innerHTML.match(/class=dg/g).length, 8, 'one seven-segment digit for each character')
+  // The standard hexadecimal glyphs, written out here and not read from the page, so a wrong glyph fails.
+  const HEX = { 0: 'abcdef', 1: 'bc', 2: 'abdeg', 3: 'abcdg', 4: 'bcfg', 5: 'acdfg', 6: 'acdefg', 7: 'abc', 8: 'abcdefg',
+    9: 'abcdfg', A: 'abcefg', B: 'cdefg', C: 'adef', D: 'bcdeg', E: 'adefg', F: 'aefg' }
+  const segOf = new Map(Object.entries(vm.runInContext('SEGS', ctx)).map(([k, s]) => [ctx.segment(s), k]))
+  const points = (html, cls) => [...html.matchAll(new RegExp(`class=${cls} points="([^"]*)"`, 'g'))].map(m => segOf.get(m[1]))
+  for (const [ch, want] of Object.entries(HEX)) {
+    const html = ctx.digit(ch)
+    assert.equal(points(html, 'on').sort().join(''), want, `digit ${ch} lights ${want} (B and D are small b and d)`)
+    assert.equal(points(html, 'g').sort().join(''), 'abcdefg', `digit ${ch} draws all 7 segments unlit`)
+    assert.ok(html.indexOf('class=unlit') < html.indexOf('class=lit'), `digit ${ch}: the unlit layer is below the lit one`)
+  }
+  const bars = () => ctx.meter.children.map(b => b.className)
   assert.equal(ctx.meter.children.length, 9)
   ctx.drawMeter(0.1, 0, 0)
-  assert.deepEqual(lit().filter(c => c === 'u').length, 7, 'a level of -20 dB lights 7 of 9 bars (-50 to -10 dB)')
+  assert.deepEqual(bars().filter(c => c === 'u').length, 7, 'a level of -20 dB lights 7 of 9 bars (-50 to -10 dB)')
   ctx.drawMeter(0.005, 0.1, 0.01)  // -46 dB: 1 bar; -20 dB: 7 bars; the gate at -40 dB: bar 2
-  assert.deepEqual(lit(), ['u', 'a t', 'a', 'a', 'a', 'a', 'a', '', ''], 'the owner in front, the agent behind, the gate marked')
+  assert.deepEqual(bars(), ['u', 'a t', 'a', 'a', 'a', 'a', 'a', '', ''], 'the owner in front, the agent behind, the gate marked')
   // A log at the bottom stays there when it gets shorter (PASTE opens, the phone turns); a log scrolled up does not move.
   log.scrollTop = 1e9; log.scroll()
   log.clientHeight = 290; resized.forEach(f => f())
@@ -565,8 +594,12 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
   doc.visibilityState = 'visible'; doc.fire('visibilitychange')  // a re-take that waits
   ctx.asleep(true)  // the browser still holds the sound when the session stops
+  log.scrollTop = 0  // the user scrolled up
   es.readyState = 2; es.onerror()
   await sleep(150)
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'the stop scrolls to the stop line, also from above')
+  assert.ok(ctx.sid.classes.includes('off'), 'the stop turns the id off')
+  assert.equal(ctx.sid.attrs['aria-label'], 'session stopped', 'a screen reader gets the stop from the id')
   assert.ok(wake.requests.at(-1).released, 'a lock that arrives after the stop is released')
   assert.ok(!awake.classList.contains('holding'), 'the stop removes the fill')
   assert.ok(!on(), 'after the stop, the button is not in the mode')

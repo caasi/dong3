@@ -314,6 +314,8 @@ try {
   // A failed utterance is timed and logged too: the slow and failed ones are part of the wait.
   const failed = await request(`${base}/${idB}/utt?t=${tokB}`, { method: 'POST', body: 'FAIL' })
   assert.equal(failed.status, 502)
+  // The page shows this line and adds none of its own for a 502: it is the only sign of the failure.
+  await until('the error line of the failure reaches B', () => evB.text.includes('"kind":"error","text":"ASR: HTTP 500"'))
   await until('the timing line of the failure is written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 2)
   const fail = JSON.parse(fs.readFileSync(timingFile, 'utf8').trim().split('\n')[1])
   assert.deepEqual([fail.chars, fail.error, typeof fail.asr_ms, 'deliver_ms' in fail, 'end_ms' in fail], [0, 'HTTP 500', 'number', false, false], 'the failure line names the error; a request without end has no end_ms')
