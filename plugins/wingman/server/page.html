@@ -12,7 +12,7 @@
 :root{accent-color:#3dff7a;background:linear-gradient(var(--bg),var(--bg)) var(--bg);height:100%;overflow:hidden;overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%;
   --bg:#020a04;--surface:#04130a;--hud:#3dff7a;--text:#b8ffcf;--muted:#5fcf85;--line:#1f7a3f;--code-bg:#082414;
   --plate:#123a26;--plate-off:#0b2418;--plate-on:#1d5c3a;--well:#04120a;
-  --lit:#8dffc0;--dim:#2a9a5a;--off:#08190f;--led-off:#2a5a40;
+  --lit:#8dffc0;--dim:#2a9a5a;--off:#0e2317;--led-off:#2a5a40;
   /* one spacing scale: inside a group, between parts, and from an edge */
   --s1:.4rem;--s2:.6rem;--s3:.8rem;
   --amber:#ffb627;--error:#ff6b5e;--glow:0 0 3px rgb(61 255 122/.45)}
@@ -52,6 +52,9 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
 #meter>b.u>i{background-color:var(--lit)}
 /* the bar where the threshold is: an amber wash over the bar's own colour, so the bar keeps its state and no frame is added */
 #meter>b.t>i{background-image:linear-gradient(rgb(255 182 39/.3),rgb(255 182 39/.3))}
+/* the agent's bars and the gate bar glow faintly in their own colour; a lit gate bar glows amber */
+#meter>b.a{filter:drop-shadow(0 0 2px rgb(42 154 90/.7))}
+#meter>b.t{filter:drop-shadow(0 0 2px rgb(255 182 39/.5))}
 /* on a lit bar 30% amber reads as pale lime, next to the lit mint: a stronger wash keeps the gate visible */
 #meter>b.u.t>i{background-image:linear-gradient(rgb(255 182 39/.65),rgb(255 182 39/.65))}
 #st{position:absolute;right:calc(var(--gx) + var(--s1));top:calc(var(--gy) + var(--s1));font-size:.7rem;color:var(--muted);text-shadow:none}
@@ -71,20 +74,36 @@ body.asleep #meter>b{opacity:.35}
 body.asleep #waker{display:block}
 #meter[data-st] #st{clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
 /* idle is dim, so the full brightness of a blink stands out */
-#meter #sid{opacity:.45;text-shadow:0 0 2px var(--hud)}  /* a dim id with the full glow looked out of focus */
-#meter[data-st] #sid{opacity:1;text-shadow:0 0 6px var(--hud)}
-#meter[data-st=listen] #sid{animation:blink .5s steps(1,end) infinite}
-#meter[data-st=recog] #sid{animation:pulse .8s ease-in-out infinite alternate}
+/* Only the lit segments dim, blink and pulse: the unlit ones stay as they are, as on a real display. */
+#meter #sid .on{opacity:.45}
+#meter #sid{--glow:1}  /* a dim id with the full glow looked out of focus */
+#meter[data-st] #sid .on{opacity:1}
+#meter[data-st] #sid{--glow:3}
+#meter[data-st=listen] #sid .on{animation:blink .5s steps(1,end) infinite}
+#meter[data-st=recog] #sid .on{animation:pulse .8s ease-in-out infinite alternate}
 @keyframes blink{50%{opacity:.2}}
 @keyframes pulse{to{opacity:.45}}
 @media (prefers-reduced-motion:reduce){
-  #tapmsg,#meter[data-st] #sid{animation:none}
-  #meter[data-st=recog] #sid{opacity:.75}
+  #tapmsg,#meter[data-st] #sid .on{animation:none}
+  #meter[data-st=recog] #sid .on{opacity:.75}
 }
-/* the session id, in the space that the short lower bars leave: 8 characters fill 74% of the width, but the id stays
-   in the lower 40% of the height, where the bars are short (a wide desktop meter would push it into the long bars) */
-#sid{font-size:min(74cqi / 8 / .65,40cqb);letter-spacing:.05em}
-#sid,#tapmsg{position:absolute;right:calc(var(--gx) + var(--s1));bottom:calc(var(--gy) + var(--s1));font-weight:700;line-height:1;color:var(--lit);text-shadow:0 0 6px var(--hud)}
+/* the session id, in the space that the short lower bars leave: 8 digits (10 x 16 each, a gap of 2) fill 74% of the
+   width, but the id stays in the lower 40% of the height, where the bars are short (a wide desktop meter would push it
+   into the long bars) */
+#sid{--h:min(74cqi * 16 / 94,40cqb);height:var(--h);display:flex;gap:calc(var(--h) / 8)}
+/* The glow is on the svg of the lit segments, not on the segments: Safari applies no CSS filter to an element inside an
+   svg. --glow is in units of the 10 x 16 box of a digit, so the glow keeps its size against the digit. */
+#sid .dg{position:relative;height:100%;aspect-ratio:10/16}
+#sid .dg svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#sid .lit{filter:drop-shadow(0 0 calc(var(--h) / 16 * var(--glow)) var(--hud))}
+#sid .g{fill:var(--off)}  /* one display: an unlit segment has the colour of an unlit bar */
+#sid .on{fill:var(--lit)}
+/* Forced colours (a high-contrast theme) do not change an svg fill, but they change the background: on a light theme
+   the dark unlit segments would stand out and the pale lit ones fade. So draw only the lit segments, in the text
+   colour of the theme. */
+@media (forced-colors:active){#sid .unlit{display:none} #sid .on{fill:CanvasText} #sid .lit{filter:none}}
+#sid,#tapmsg{position:absolute;right:calc(var(--gx) + var(--s1));bottom:calc(var(--gy) + var(--s1))}
+#tapmsg{font-weight:700;line-height:1;color:var(--lit);text-shadow:0 0 6px var(--hud)}
 .keys{display:flex;gap:var(--s1)}
 .keys button{flex:1}
 #talk{flex:2}
@@ -496,9 +515,23 @@ let shown='';
 function drawMeter(you,agent,gate){ const u=toBars(you), a=toBars(agent), g=gate?Math.max(1,toBars(gate)):0, key=`${u} ${a} ${g}`;
   if(key===shown) return; shown=key;
   bars.forEach((b,i)=>{ b.className=(i<u?'u':i<a?'a':'')+(i===g-1?' t':'') }) }
-// The session id, as in the URL (/<id>/): it tells the tabs of two sessions apart.
-const sessionId=(location.pathname||'').split('/').filter(Boolean)[0]||'';
-sid.textContent=sessionId.slice(0,8).toUpperCase(); sid.title='session '+sessionId;
+// The session id, as in the URL (/<id>/): it tells the tabs of two sessions apart. It is hex, so it shows on a
+// seven-segment display: b and d are small, because a capital B or D is the same as 8 or 0.
+// A segment is a hexagon with pointed ends, W thick, in a 10 x 16 box, with a dark gap between two segments that meet.
+const SEGS={a:[1,1,9,1],b:[9,1,9,8],c:[9,8,9,15],d:[1,15,9,15],e:[1,8,1,15],f:[1,1,1,8],g:[1,8,9,8]},
+  DIGITS={0:'abcdef',1:'bc',2:'abdeg',3:'abcdg',4:'bcfg',5:'acdfg',6:'acdefg',7:'abc',8:'abcdefg',9:'abcdfg',
+    A:'abcefg',B:'cdefg',C:'adef',D:'bcdeg',E:'adefg',F:'aefg'};
+function segment([x1,y1,x2,y2],W=1.7,gap=.35){ const h=W/2;
+  if(y1===y2){ x1+=gap; x2-=gap; return `${x1},${y1} ${x1+h},${y1-h} ${x2-h},${y1-h} ${x2},${y1} ${x2-h},${y1+h} ${x1+h},${y1+h}` }
+  y1+=gap; y2-=gap; return `${x1},${y1} ${x1+h},${y1+h} ${x1+h},${y2-h} ${x1},${y2} ${x1-h},${y2-h} ${x1-h},${y1+h}` }
+// One digit: two svgs on top of each other, every segment unlit (class g) below and the lit ones (class on) above. Only
+// the upper svg has the glow: a drop-shadow takes the shape of all that an svg draws, so the unlit segments would glow.
+function digit(ch){ const layer=(cls,keys,seg)=>`<svg class=${cls} viewBox="0 0 10 16"><g transform="skewX(-8) translate(1.1 0)">${
+    keys.map(k=>`<polygon class=${seg} points="${segment(SEGS[k])}"/>`).join('')}</g></svg>`;
+  return `<span class=dg>${layer('unlit',Object.keys(SEGS),'g')}${layer('lit',[...DIGITS[ch]],'on')}</span>` }
+const sessionId=(location.pathname||'').split('/').filter(Boolean)[0]||'', shortId=sessionId.slice(0,8).toUpperCase();
+sid.innerHTML=[...shortId].map(digit).join(''); sid.setAttribute('role','img'); sid.setAttribute('aria-label',shortId);
+sid.title='session '+sessionId;
 // A hidden page lets go of its lock, so a release event of the old lock that comes late (after the page is visible
 // again) does not count as a lost lock.
 document.addEventListener('visibilitychange',()=>{ if(!visible()){ dropLock(); return } if(!over&&awakeOn) takeLock(true) });
