@@ -148,9 +148,13 @@ def wait(what, check, seconds=10):
 
 
 log = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"fake-tts-{os.getpid()}.log")
-p, base = start("--engine", FAKE, "--rate", "48000", "--per-char", "0.1", "--log", log)
+p, base = start("--engine", FAKE, "--rate", "48000", "--per-char", "0.1", "--log", log,
+                "--voice-name", "narrator", "--languages", "English,Japanese")
 try:
     assert open(log).read().splitlines() == ["OK."], "the shell warms the engine up once before ready"
+    voices = json.loads(urllib.request.urlopen(f"{base}/voices").read())
+    assert voices == {"voices": [{"name": "narrator", "languages": ["English", "Japanese"]}]}, voices
+    ok("GET /voices gives the voice and its languages, and the engine does not get --voice-name or --languages")
     open(log, "w").close()
     a, b = Listener(base, "a"), Listener(base, "b")
     time.sleep(0.3)

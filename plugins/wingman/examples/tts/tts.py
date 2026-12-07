@@ -4,6 +4,8 @@ the contract below, not this file.
 POST /say?s=<session> takes text (&speed= sets the rate of this text), GET /audio?s=<session>
 streams 16-bit 24 kHz mono PCM of that session to its listeners, POST /stop?s=<session> drops what
 is queued and what is being said for that session. Other sessions are not affected.
+GET /voices gives the voice and its languages (--voice-name, --languages), so that /wingman:reload knows what
+this backend can do.
 The contract is in skills/wingman/references/backends.md.
 
 --engine picks the engine: cosyvoice (the default), bluemagpie, indextts, qwen3, openai-speech, or the path of a .py
@@ -11,6 +13,7 @@ file. Run this file with the Python environment of that engine. The arguments th
 know go to the engine; --engine <name> --help lists both.
 """
 import argparse
+import json
 import os
 import queue
 import sys
@@ -33,6 +36,8 @@ ap.add_argument("--port", type=int, required=not helping)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--speed", type=float, default=1.0, help="default speech rate")
 ap.add_argument("--opencc", help="OpenCC conversion applied to all text before synthesis, for example t2s")
+ap.add_argument("--voice-name", help="the name of the voice in GET /voices (default: the engine name)")
+ap.add_argument("--languages", default="", help="the languages of the voice in GET /voices, comma-separated, for example English,Japanese")
 args, rest = ap.parse_known_args()
 if helping:
     ap.print_help()
@@ -118,6 +123,16 @@ def session(url):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
+        if url.path == "/voices":
+            name = args.voice_name or os.path.splitext(os.path.basename(args.engine))[0]
+            languages = [x.strip() for x in args.languages.split(",") if x.strip()]
+            body = json.dumps({"voices": [{"name": name, "languages": languages}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if url.path != "/audio":
             self.send_error(404)
             return
