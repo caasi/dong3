@@ -57,7 +57,10 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
 #meter>b.t{filter:drop-shadow(0 0 2px rgb(255 182 39/.5))}
 /* on a lit bar 30% amber reads as pale lime, next to the lit mint: a stronger wash keeps the gate visible */
 #meter>b.u.t>i{background-image:linear-gradient(rgb(255 182 39/.65),rgb(255 182 39/.65))}
-#st{position:absolute;right:calc(var(--gx) + var(--s1));top:calc(var(--gy) + var(--s1));font-size:.7rem;color:var(--muted);text-shadow:none}
+/* The status text is for a screen reader only: the session id shows Listening and Recognizing, and an error is a red
+   line in the log. Text in the meter was covered by the bars, which glow (a filter makes each one a stacking
+   context) and fill its full width. Not display:none, which can keep a live region from being announced. */
+#st{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
 /* Listening and Recognizing are shown by the session id, not by text: the id is the largest thing on the strip, so a
    glance from the side sees it. The text stays for a screen reader. A fast blink (2 per second, under the 3 flashes of
    WCAG 2.3.1) while an utterance is recorded, a slow pulse while the ASR works. */
@@ -72,7 +75,6 @@ body.asleep #meter>b{opacity:.35}
 #waker{display:none;position:fixed;inset:0;z-index:9;background:transparent;border:0;min-height:0;padding:0}
 #waker::before{display:none}
 body.asleep #waker{display:block}
-#meter[data-st] #st{clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
 /* idle is dim, so the full brightness of a blink stands out */
 /* Only the lit segments dim, blink and pulse: the unlit ones stay as they are, as on a real display. */
 #meter #sid .on{opacity:.45}
@@ -98,6 +100,7 @@ body.asleep #waker{display:block}
 #sid .lit{filter:drop-shadow(0 0 calc(var(--h) / 16 * var(--glow)) var(--hud))}
 #sid .g{fill:var(--off)}  /* one display: an unlit segment has the colour of an unlit bar */
 #sid .on{fill:var(--lit)}
+#sid.off .lit{display:none}
 /* Forced colours (a high-contrast theme) do not change an svg fill, but they change the background: on a light theme
    the dark unlit segments would stand out and the pale lit ones fade. So draw only the lit segments, in the text
    colour of the theme. */
@@ -320,6 +323,9 @@ const timers=new Set(), later=(f,ms)=>{ if(over) return; const t=setTimeout(()=>
 function ended(){ if(over) return;
   status('session stopped: close this tab');
   add('error','This wingman session stopped. Close this tab. Run /wingman:start in Claude Code for a new URL.');
+  // The stop line is the last line the page shows, and the only text that tells of the stop: scroll to it also when
+  // the user scrolled up. The id goes dark, as a display that is off.
+  toBottom(); sid.classList.add('off'); sid.setAttribute('aria-label','session stopped');
   over=true; timers.forEach(clearTimeout); es.close(); mic?.getTracks().forEach(t=>t.stop()); drawMeter(0,0,0);
   document.body.classList.remove('asleep');  // the TAP TO START layer would cover the stop line
   // readOnly, not disabled: text left in the drop zone stays selectable, and a dropped file does not open in the tab.
@@ -592,7 +598,10 @@ async function send(samples,endMs,byKey){  // byKey: push-to-talk
   const more=`${isOn(check)?'':'&check=0'}${byKey?'&ptt=1':''}${dev?'&dev='+encodeURIComponent(dev):''}${name?'&mic='+encodeURIComponent(name):''}`;
   let r; try{ r=await fetch(`${q('utt')}&end=${endMs||0}${more}`,{method:'POST',body:wav16(samples)}) }  // end: for timing.jsonl
   catch(e){ status(''); add('error',`ASR: could not send the utterance, it is lost (${e.message})`); return }
-  if(!r.ok){ status('ASR failed '+r.status); return }
+  // A 502 comes after the server's own error line (ASR: <reason>), which names the cause: a second line would only
+  // repeat it, with a second ALERT. Any other failure has no server line.
+  // Limit: while /events reconnects, the server line comes later as a replay, which plays no ALERT.
+  if(!r.ok){ status(''); if(r.status!==502) add('error',`ASR failed with HTTP ${r.status}: the utterance is lost`); return }
   const dropped=r.status===200&&await r.text()==='dropped';  // the speaker check: not your voice
   playCue(dropped?'DROP':'ACK'); status('');
 }

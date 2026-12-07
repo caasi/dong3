@@ -183,12 +183,18 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await ctx.send(new Array(8000).fill(0))
   assert.equal(cues.at(-1), 'DROP', 'a dropped utterance plays DROP, not ACK')
   uttStatus = 204; uttBody = ''
-  // A failed utterance: no ACK; the status line names the failure.
+  // A failed utterance: no ACK, the status clears. A 502 comes with the server's own error line, so the page adds none;
+  // any other status has no server line, so the page adds one.
+  const errors = () => items.filter(i => i.className === 'error').map(i => i.textContent)
+  const errorsBefore = errors().length
   uttStatus = 502
-  await ctx.send(new Array(16000).fill(0), 700)
+  const failing = ctx.send(new Array(16000).fill(0), 700)
+  send({ kind: 'error', text: 'ASR: HTTP 500' })  // what the server broadcasts before its 502
+  await failing
+  assert.deepEqual(errors().slice(errorsBefore), ['ASR: HTTP 500'], 'a failed recognition shows one error line: the one of the server')
+  assert.equal(ctx.st.textContent, '', 'the failure is not in the status')
   uttStatus = 204
-  assert.equal(ctx.st.textContent, 'ASR failed 502')
-  assert.equal(ctx.meter.dataset.st, undefined, 'an error is text: the id does not blink')
+  assert.equal(ctx.meter.dataset.st, undefined, 'the id does not blink after a failure')
   assert.deepEqual(cues.filter(c => c === 'ACK'), ['ACK', 'ACK'], 'a failed utterance plays no ACK')
   cues.length = 0
   console.log('ok: an utterance shows no timing on the page, and sends the end wait for timing.jsonl')
@@ -216,6 +222,17 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   steps.push('open')
   await until(() => dbgOf('audio reconnected').length === 3, 'the audio reconnects after the long loss')
   console.log('ok: a loss that lasts long gives one error line with ALERT')
+
+  // Here and not with the 502 above: the audio stream fails from the start, and an earlier send would push the test
+  // past LOST_MS before 'a short loss is not an error'.
+  cues.length = 0
+  uttStatus = 404
+  await ctx.send(new Array(16000).fill(0), 700)
+  uttStatus = 204
+  assert.equal(errors().at(-1), 'ASR failed with HTTP 404: the utterance is lost', 'a failure with no server line gets a page line')
+  assert.deepEqual(cues, ['ALERT'], 'the page line plays ALERT')
+  cues.length = 0
+  console.log('ok: a failed utterance with no server line gets one page line')
 
   // /events: EventSource retries by itself; the page reports the loss once and the recovery once.
   es.onerror(); es.onerror(); es.onerror()
@@ -577,8 +594,12 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
   doc.visibilityState = 'visible'; doc.fire('visibilitychange')  // a re-take that waits
   ctx.asleep(true)  // the browser still holds the sound when the session stops
+  log.scrollTop = 0  // the user scrolled up
   es.readyState = 2; es.onerror()
   await sleep(150)
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'the stop scrolls to the stop line, also from above')
+  assert.ok(ctx.sid.classes.includes('off'), 'the stop turns the id off')
+  assert.equal(ctx.sid.attrs['aria-label'], 'session stopped', 'a screen reader gets the stop from the id')
   assert.ok(wake.requests.at(-1).released, 'a lock that arrives after the stop is released')
   assert.ok(!awake.classList.contains('holding'), 'the stop removes the fill')
   assert.ok(!on(), 'after the stop, the button is not in the mode')
