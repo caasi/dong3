@@ -39,7 +39,8 @@ const el = () => {
   return d
 }
 // items: the lines of the log, oldest first, as the page appends them
-const log = { append: d => items.push(d), querySelectorAll: () => items.filter(d => d.dataset.from === 'server'),
+// atAppend: the classes and parts of a line when it enters the log; the log scrolls to the line at that height
+const log = { append: d => { d.atAppend = { classes: [...d.classes], children: [...d.children] }; items.push(d) }, querySelectorAll: () => items.filter(d => d.dataset.from === 'server'),
   scrollHeight: 1000, clientHeight: 400, clientWidth: 390, top: 600, on: {},
   get scrollTop() { return this.top }, set scrollTop(v) { this.top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)) },
   addEventListener(type, f) { (this.on[type] ??= []).push(f) }, scroll() { this.on.scroll?.forEach(f => f()) } }
@@ -143,6 +144,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.match(drop.textContent, /not your voice, score 0\.18/)
   assert.ok(!drop.textContent.includes('words of a video'), 'the text is not in the line itself')
   assert.ok(more && !more.open, 'the text is in a closed details element')
+  assert.ok(drop.atAppend.children.includes(more), 'the details element is there when the line enters the log')
   assert.deepEqual(more.children.map(c => [c.tagName, c.textContent]), [['SUMMARY', 'show text'], ['SPAN', 'words of a video']])
   assert.equal(drop.dataset.from, 'server', 'a reconnect removes it with the other server lines')
   assert.deepEqual(cues, [], 'the line plays no cue: the page already played DROP for the answer of /utt')
@@ -159,9 +161,12 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.deepEqual(items.at(-1).classes, ['error'], 'a second error reply has the error frame too')
   send({ kind: 'reply', text: 'decide', level: 'attention' })
   assert.deepEqual(items.at(-1).classes, ['attention'])
+  assert.deepEqual(items.at(-1).atAppend.classes, ['attention'], 'the frame is there when the line enters the log, so the scroll to the bottom sees its full height')
   send({ kind: 'reply', text: 'fine' })
   assert.deepEqual(items.at(-1).classes, [])
   assert.deepEqual(cues, ['ALERT', 'ALERT', 'ALERT', 'REPLY'], 'error and attention replies play ALERT, a replay plays nothing, an ordinary reply plays REPLY')
+  send({ kind: 'reply', text: 'see', images: ['data:image/png;base64,AA==', 'https://example.com/x.png'] })
+  assert.deepEqual(items.at(-1).atAppend.children.map(c => [c.tagName, c.src]), [['IMG', 'data:image/png;base64,AA==']], 'an image is in the line when it enters the log, and a URL is not loaded')
   cues.length = 0
   console.log('ok: an error reply has the red frame and plays ALERT, also in the history without a cue')
 

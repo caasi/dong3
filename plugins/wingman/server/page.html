@@ -258,9 +258,13 @@ let stuck=true, size='';
 const sizeOf=()=>log.clientWidth+'x'+log.clientHeight;
 log.addEventListener('scroll',()=>{ if(sizeOf()===size) stuck=atBottom() });
 new ResizeObserver(()=>{ size=sizeOf(); if(stuck) toBottom() }).observe(log);
-// Returns the new line (nothing after the stop), so that the caller can add to it.
-const add=(cls,text,at=Date.now(),quiet=false)=>{ if(over) return; const d=document.createElement('div');d.className=cls;
+// Returns the new line, or nothing after the stop.
+// A line is built whole (its level, its parts, its origin) before it enters the log: a class or a part added after the
+// append makes the line taller after the log scrolled to it, and its last line stays below the view.
+const add=(cls,text,{at=Date.now(),quiet=false,level,from,parts=[]}={})=>{ if(over) return; const d=document.createElement('div');d.className=cls;
+  if(level) d.classList.add(level); if(from) d.dataset.from=from;
   if(cls==='reply') d.innerHTML=md(text); else d.textContent=text;
+  d.append(...parts);
   const w=new Date(at), t=document.createElement('time'), p2=n=>String(n).padStart(2,'0');
   t.className='t'; t.dateTime=w.toISOString(); t.title=w.toLocaleString(); t.textContent=[w.getHours(),w.getMinutes(),w.getSeconds()].map(p2).join(':');  // HH:MM:SS, 24-hour
   const stick=atBottom(); d.prepend(t); log.append(d); if(stick) toBottom();
@@ -309,17 +313,21 @@ es.onmessage=e=>{const m=JSON.parse(e.data);
   if(m.kind==='paste-clear'){ if(paste.value===m.text) paste.value='';
     for(const n of m.files||[]) [...dropped.children].find(li=>li.textContent===n)?.remove();
     if(m.text||m.files?.length) add('dbg','(Claude read the drop zone)'); return }
+  const from='server', at=m.at, quiet=m.replay;
   // A drop: the words of another voice (a video, a guest) stay closed, and show only on a click.
-  if(m.kind==='drop'){ const d=add('dbg',`(not your voice, score ${m.score})`,m.at,m.replay); if(!d) return; d.dataset.from='server';
+  if(m.kind==='drop'){
     const x=document.createElement('details'), s=document.createElement('summary'), w=document.createElement('span');
-    s.textContent='show text'; w.textContent=m.text; x.append(s,w); d.append(x); return }
-  const stick=atBottom(), d=add(m.kind, m.kind==='user'?'You: '+m.text:m.text, m.at, m.replay); if(!d) return; d.dataset.from='server';
+    s.textContent='show text'; w.textContent=m.text; x.append(s,w);
+    add('dbg',`(not your voice, score ${m.score})`,{at,quiet,from,parts:[x]}); return }
   // Images are data URIs from the session, in img elements only: an SVG in an img cannot run a script.
-  for(const src of m.images||[]) if(/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/.test(src)){
-    const i=document.createElement('img'); i.className='shown'; i.alt='image from Claude'; i.src=src; d.append(i);
-    if(stick) i.onload=toBottom }  // an image gets its height only when it loads
+  const stick=atBottom(), parts=(m.images||[]).filter(src=>/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/.test(src)).map(src=>{
+    const i=document.createElement('img'); i.className='shown'; i.alt='image from Claude'; i.src=src;
+    if(stick) i.onload=toBottom;  // an image gets its height only when it loads
+    return i });
   // attention and error have a frame and the ALERT cue. progress plays REPLY but has no speech, so it leaves muted as it is.
-  if(m.kind==='reply'){ const lv=m.level; if(['progress','attention','error'].includes(lv)) d.classList.add(lv);
+  const level=m.kind==='reply'&&['progress','attention','error'].includes(m.level)?m.level:undefined;
+  if(!add(m.kind, m.kind==='user'?'You: '+m.text:m.text, {at,quiet,from,parts,level})) return;
+  if(m.kind==='reply'){ const lv=m.level;
     if(m.replay) return;  // history: no cue, and the speech stays muted
     if(lv!=='progress') muted=false;
     const cue={attention:'ALERT',error:'ALERT',done:'DONE'};  // an own key only: "constructor" is a level too
