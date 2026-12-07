@@ -1,6 +1,6 @@
 ---
 name: wingman
-description: Use when a message arrives from the wingman channel (the user speaks or types on the wingman voice page), for each message that the user types in the terminal while wingman is started, and when the user runs /wingman:init, /wingman:start or /wingman:stop. Rules for a voice conversation with the user through the wingman reply tool.
+description: Use when a message arrives from the wingman channel (the user speaks or types on the wingman voice page), for each message that the user types in the terminal while wingman is started, and when the user runs /wingman:init, /wingman:start, /wingman:stop or /wingman:reload. Rules for a voice conversation with the user through the wingman reply tool.
 ---
 
 # wingman
@@ -17,6 +17,7 @@ The page records speech. A local ASR (automatic speech recognition) backend chan
 - The page shows the title of this session, the one that Claude Code shows, so the user can tell the tabs of different sessions apart. When the title changes, the page changes it too.
 - If the user names a network for the page, for example `/wingman:start tailnet`, give it to the `start` tool as `on`.
 - Call the `stop` tool when the user asks to stop.
+- `/wingman:reload` applies a change of the configuration while wingman runs. Follow the command file: call the `reload` tool only through it.
 - Each session has its own page and token. Several sessions on one machine can run wingman at the same time.
 - The first start also starts the wingman daemon. The daemon holds the port for all sessions and starts the backends. It exits about 10 seconds after the last session stops, and stops the backends. `/wingman:stop` gives the command that stops it at once.
 - Do not choose or change the model of this session. The user chooses the model.

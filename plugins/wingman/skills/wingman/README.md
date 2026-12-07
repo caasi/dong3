@@ -62,7 +62,7 @@ Version 0.2.0 moved the example TTS server from `backends/tts.py` to `examples/t
 
 ## Configuration
 
-The configuration is `config.json` in the plugin data directory. `/wingman:init` writes it. The wingman daemon reads it when the daemon starts (see [The wingman daemon](#the-wingman-daemon)). A change needs no restart of Claude Code. The daemon uses the change after it starts again: about 10 seconds after the last session stops, or after `wingman-daemon stop`.
+The configuration is `config.json` in the plugin data directory. `/wingman:init` writes it. The wingman daemon reads it when the daemon starts (see [The wingman daemon](#the-wingman-daemon)). A change needs no restart of Claude Code. Run `/wingman:reload` to apply a change while the sessions run: only a backend whose `command` changed starts again, and each page keeps its URL and its token. An apply also starts a backend that does not run, also when nothing changed. A change of `host`, `port` or `tls` restarts the daemon, and each page stops while the daemon restarts. After a change of `host` or `port`, the URL of each page changes, and the token stays. Note: the reload compares the old and the new values as JSON text, so a tool that writes the same keys in a different order makes a change. In `tls`, that change is a full restart. Note: a full restart stops the daemon before the next daemon reads the file. If the next daemon cannot start (an address that is not on this machine, a port in use, a certificate that cannot be read), the pages of all sessions stop until `config.json` is correct. Each session then registers again by itself. Note: if the stop of an old backend fails (for example `ps` fails), the answer names the error, and the old backend can still run. Stop it by hand, then run `/wingman:reload` again. Without `/wingman:reload`, the daemon uses the change after it starts again: about 10 seconds after the last session stops, or after `wingman-daemon stop`.
 
 ```json
 {
@@ -104,6 +104,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 | `asr.url`, `tts.url` | The URLs of the backends (see [references/backends.md](references/backends.md)) |
 | `speaker.url` | Optional. The URL of the speaker check, which drops an utterance that is not your voice. Leave out `speaker` to send every utterance. The page shows the `CHECK` key in `MENU` only with this key. |
 | `tts.api` | Optional. `"openai"`: the TTS backend is a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), and wingman talks to it directly. Its other keys (`tts.rate`, `tts.request`, `tts.ref_wav`, `tts.wait`, `tts.timeout`, `tts.warm_up`) are in [references/backends.md](references/backends.md). Leave it out for a backend that obeys the TTS contract. |
+| `tts.languages` | Optional. The languages that the TTS backend can speak, as a list, for example `["English"]`. `/wingman:reload` uses it when the backend does not list its languages (see `GET /voices` in [references/backends.md](references/backends.md)). |
 | `asr.command`, `tts.command`, `speaker.command` | Optional. The command that starts the backend, as a list of arguments. wingman replaces `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` in it. |
 
 The wingman daemon starts each backend that has a `command`, if the backend does not answer and no process runs its command line. The backend runs apart from Claude Code. Its output is in `asr.log`, `tts.log` or `speaker.log` in the data directory. When the daemon exits, it stops each process that runs the command line of a backend. It does not stop a backend with a different command line.
@@ -280,7 +281,7 @@ A voice message carries `meta.via` (`voice`, or `text` for typed text). It also 
 | `examples/tts/index-tts-platform.sh` | Starts the IndexTTS-2.5 server of index-tts-platform, with the streaming or the quality-segment profile |
 | `bin/wingman-tls` | Makes the local CA and the server certificate |
 | `bin/wingman-daemon` | Shows or stops the wingman daemon |
-| `commands/` | `/wingman:init`, `/wingman:start`, `/wingman:stop` |
+| `commands/` | `/wingman:init`, `/wingman:start`, `/wingman:stop`, `/wingman:reload` |
 | `skills/wingman/SKILL.md` | The rules for the session |
 | `skills/wingman/references/backends.md` | The HTTP contract of the backends |
 
