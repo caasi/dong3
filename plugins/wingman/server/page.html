@@ -15,7 +15,13 @@
   --lit:#8dffc0;--dim:#2a9a5a;--off:#0e2317;--led-off:#2a5a40;
   /* one spacing scale: inside a group, between parts, and from an edge */
   --s1:.4rem;--s2:.6rem;--s3:.8rem;
-  --amber:#ffb627;--error:#ff6b5e;--glow:0 0 3px rgb(61 255 122/.45)}
+  --amber:#ffb627;--error:#ff6b5e;--glow:0 0 3px rgb(61 255 122/.45);
+  /* the colours of an ATTENTION and an ERROR reply. On the background of its level, each -muted keeps 4.5:1 (WCAG AA,
+     text) and each -line 3:1 (WCAG 1.4.11, borders), also on its -code background. The icons of the two labels cut
+     their mark out of a dark shape, so the band colour shows through: a data URI cannot read a variable. The meter
+     keeps its own amber washes: they mark the threshold, not a level */
+  --amber-glow:0 0 3px rgb(255 182 39/.45);--amber-bg:#1a1204;--amber-muted:#cf9a2a;--amber-line:#906a16;--amber-code:#2a1d06;
+  --error-bg:#1a0706;--error-muted:#cf6a60;--error-line:#b4443b;--error-code:#2a0c0a}
 *,*::before,*::after{box-sizing:border-box;border-radius:0}
 /* the body is the frame: only #log (and the drop zone) scroll */
 body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Noto Sans Mono CJK TC","PingFang TC","Microsoft JhengHei",monospace;
@@ -221,18 +227,23 @@ hr{border:0;border-top:1px solid var(--line)}
 /* a progress reply is not spoken: dimmer, smaller, a dashed edge, and no label, so it does not ask for attention.
    Dim it with the muted colour, not with opacity: opacity also dims the time stamp and quotes below 4.5:1 (WCAG AA). */
 #log .reply.progress{color:var(--muted);font-size:.9em;border-left-style:dashed}
-#log .reply.attention{color:var(--amber);text-shadow:0 0 3px rgb(255 182 39/.45);border-color:var(--amber);border-left-width:3px;background:#1a1204}
-#log .reply.attention :is(h1,h2,h3,h4,a,th){color:var(--amber)}
+/* A level rule sets its frame and the shared colour variables. It sets no colour of an element inside it: code,
+   quotes, tables and rules take the level colour from the variables. scrollbar-color is set again here, because it
+   inherits the colour that body computed, not the variable. An error line of the page gets the same variables. */
+#log .reply.attention{color:var(--amber);text-shadow:var(--amber-glow);border-color:var(--amber);border-left-width:3px;background:var(--amber-bg);
+  --hud:var(--amber);--muted:var(--amber-muted);--line:var(--amber-line);--code-bg:var(--amber-code);scrollbar-color:var(--line) var(--bg)}
 /* the warning triangle is an inline SVG (no file, nothing fetched): a text glyph like ⚠ renders too small in monospace fonts */
 #log .reply.attention::before{content:'ATTENTION';display:block;font-weight:700;letter-spacing:.1em;margin:-.7rem -1rem .6rem;padding:.2rem 1rem .2rem 2.6rem;
-  background:var(--amber) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2 23 21H1z' fill='%23020a04'/%3E%3Cpath d='M11 9h2v6h-2zm0 8h2v2h-2z' fill='%23ffb627'/%3E%3C/svg%3E") no-repeat 1rem center/1.3em;
+  background:var(--amber) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2 23 21H1zM11 9h2v6h-2zm0 8h2v2h-2z' fill='%23020a04' fill-rule='evenodd'/%3E%3C/svg%3E") no-repeat 1rem center/1.3em;
   color:var(--bg);text-shadow:none}
 /* an error: the frame of an ATTENTION reply, but red, with a stop sign (an octagon with an X) */
-#log .error{color:var(--error);text-shadow:none;border:1px solid var(--error);border-left-width:3px;background:#1a0706;padding:.7rem 1rem}
+#log .error{color:var(--error);text-shadow:none;border:1px solid var(--error);border-left-width:3px;background:var(--error-bg);padding:.7rem 1rem;
+  --hud:var(--error);--muted:var(--error-muted);--line:var(--error-line);--code-bg:var(--error-code);scrollbar-color:var(--line) var(--bg)}
+/* the time stamp is dimmed with opacity: at .65, red is 3.55:1 on its background; at .85, 5.32:1 (WCAG AA) */
+#log .error .t{opacity:.85}
 #log .error::before{content:'ERROR';display:block;font-weight:700;letter-spacing:.1em;margin:-.7rem -1rem .6rem;padding:.2rem 1rem .2rem 2.6rem;
-  background:var(--error) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M7 2h10l5 5v10l-5 5H7l-5-5V7z' fill='%23020a04'/%3E%3Cpath d='M8.5 7 12 10.5 15.5 7 17 8.5 13.5 12 17 15.5 15.5 17 12 13.5 8.5 17 7 15.5 10.5 12 7 8.5z' fill='%23ff6b5e'/%3E%3C/svg%3E") no-repeat 1rem center/1.3em;
+  background:var(--error) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M7 2h10l5 5v10l-5 5H7l-5-5V7zM8.5 7 12 10.5 15.5 7 17 8.5 13.5 12 17 15.5 15.5 17 12 13.5 8.5 17 7 15.5 10.5 12 7 8.5z' fill='%23020a04' fill-rule='evenodd'/%3E%3C/svg%3E") no-repeat 1rem center/1.3em;
   color:var(--bg)}
-#log .reply.error :is(h1,h2,h3,h4,a,th){color:var(--error)}
 </style>
 <main id=view>
 <div id=log role=log aria-label=Messages></div>
