@@ -12,6 +12,8 @@
 // - the PTT key: a tap switches push-to-talk on and off, a hold in push-to-talk talks, and Space and the key do not end
 //   the utterance of the other;
 // - the log puts the newest message at the bottom; the meter lights its bars from the levels.
+// The page runs with &debug, so the small lines of a loss and a recovery show. The test does not check that a page
+// without &debug hides them.
 // The time constants of the page are made shorter here, so the test runs in about 2 s.
 // Usage: node tools/wingman/test-page.mjs
 import assert from 'node:assert/strict'
@@ -100,7 +102,7 @@ const ctx = {
   menu: Object.assign(target(), { hidden: true }), menukey: target(false), pastekey: target(false), dropbox: Object.assign(target(), { hidden: true }),
   left: target(false), right: target(false),
   document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
-  location: { search: '?t=x', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => ({ matches: false }),
+  location: { search: '?t=x&debug', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => ({ matches: false }),
   navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } close() {} },
@@ -612,6 +614,56 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.ok(!ctx.document.body.classList.contains('asleep'), 'the stop removes TAP TO START, so the stop line shows')
   assert.ok(!pastekey.disabled, 'after the stop, PASTE still opens the text left in the drop zone')
   console.log('ok: the stop of the session ends the mode and releases a lock that arrives late')
+}
+
+// The burst line of &debug (the audio block of the page, with a fake clock): a burst that plays to its end gives no line;
+// a stall gives one gap; a barge-in ends the burst at once, counts the cut speech as not ended, and gives no false gap,
+// also when audio in flight arrives muted after it.
+{
+  const code = src.slice(src.indexOf('let ctx, out, tap2'), src.indexOf('// --- input: energy endpointing'))
+  const out = [], sources = [], timers = []
+  const A = { DEBUG: true, __wall: 0, performance: { now: () => A.__wall },
+    setTimeout: (f, ms) => timers.push({ f, at: A.__wall + ms }), clearTimeout: id => { if (id) timers[id - 1] = null },
+    add: (c, t) => out.push(t), dbg: t => out.push(t), q: p => p, fetch: () => Promise.resolve(), over: false,
+    later() {}, audioLink: { back() {}, lost() {} }, Uint8Array, Int16Array, Float32Array, Math, Promise, __src: sources }
+  vm.createContext(A)
+  vm.runInContext(code + `
+ctx={currentTime:0,state:'running',createBuffer:(c,n,r)=>({duration:n/r,getChannelData:()=>new Float32Array(n)}),
+  createBufferSource:()=>{ const s={connect(){},start(t){s.t=t},stop(){ s.stopped=true; s.onended&&s.onended() }}; __src.push(s); return s }};
+globalThis.__api={pump,bargeIn,unmute(){muted=false}};`, A)
+  const api = A.__api
+  // Advance the fake clock: run the timers that are due, and end each source that played to its end.
+  const advance = sec => { for (let i = 0; i < sec * 10; i++) { A.__wall += 100; vm.runInContext('ctx.currentTime+=0.1', A)
+    timers.forEach((t, k) => { if (t && t.at <= A.__wall) { timers[k] = null; t.f() } })
+    const now = vm.runInContext('ctx.currentTime', A)
+    for (const s of sources) if (!s.stopped && !s.done && s.t + 0.5 <= now + 1e-9) { s.done = true; s.onended?.() } } }
+  const chunk = () => new Uint8Array(24000).fill(1)  // 0.5 s of speech at 24 kHz
+  const feed = async n => { const q = Array.from({ length: n }, chunk)
+    api.pump({ read: async () => q.length ? { value: q.shift(), done: false } : new Promise(() => {}) }, () => {}, 24000)
+    await sleep(10) }
+  const burstLines = () => out.filter(t => t.startsWith('(audio burst'))
+
+  await feed(4); advance(15)
+  assert.deepEqual(burstLines(), [], 'a burst that plays to its end gives no line')
+
+  await feed(2); advance(4)  // 1 s of lead and 1 s of speech, then 2 s with no speech: a stall of the TTS
+  await feed(1); advance(15)
+  assert.equal(burstLines().length, 1, 'a stall gives one burst line')
+  assert.match(burstLines()[0], /not ended 0\.00 s, .*gaps 1 \[3\.00\]/, 'the gap is the stall and the lead; nothing was cut')
+
+  await feed(20); advance(3)  // 1 s of lead and 2 s of speech, then the user speaks
+  api.bargeIn()
+  assert.equal(burstLines().length, 2, 'a barge-in ends the burst at once')
+  assert.match(burstLines()[1], /not ended 8\.00 s, .*gaps 0 \[\]/, 'the cut speech is not ended, and there is no false gap')
+  advance(5); api.unmute(); await feed(2); advance(15)
+  assert.equal(burstLines().length, 2, 'the reply after the barge-in is a new burst with no gap')
+
+  await feed(20); advance(3); api.bargeIn()
+  await feed(2)  // audio in flight: the server sent it before it got the stop
+  advance(5); api.unmute(); await feed(2); advance(15)
+  assert.equal(burstLines().length, 4, 'the barge-in line, then one line for the audio dropped while muted')
+  assert.match(burstLines()[3], /dropped while muted 1\.00 s, gaps 0 \[\]/, 'audio in flight after a barge-in gives no false gap')
+  console.log('ok: the &debug burst line reports a stall and a barge-in, and nothing for a burst that plays to its end')
 }
 process.exit(0)  // the page tries to connect forever
 
