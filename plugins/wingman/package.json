@@ -1,6 +1,6 @@
 {
   "name": "wingman",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "description": "Voice channel for Claude Code: a token-gated LAN page, local ASR and TTS",
   "license": "MIT",

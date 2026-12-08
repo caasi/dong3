@@ -279,12 +279,13 @@ The `wingman` skill gives the session these rules:
 
 A voice message carries `meta.via` (`voice`, or `text` for typed text). It also carries `meta.ptt` `"true"` when you held push-to-talk for it, so the session knows that the words came on purpose and not from an automatic cut. It carries `meta.speaker` `"off"` when `CHECK` was off: the words can then be a guest's, not yours.
 
-With `tts.api` `"openai"`, the result of the `reply` tool can tell the session about the load of the TTS server. The page does not show these lines:
+With `tts.api` `"openai"`, the result of the `reply` tool can tell the session that the speech paused. The page does not show this line:
 
-- `TTS: 1 other request runs on the TTS server now. …`: another client uses the TTS server at the same time, for example the page of another session. The speech can then pause on the page. The count is known only on Linux, and only when the host in `tts.url` is `localhost`, the host name of this machine, or an IP address of this machine. Another name, also a DNS name of this machine, gives no line. A client that keeps an idle connection open to the TTS server also counts as a request. So does a client of another program that listens on the same port on another address of this machine.
 - `TTS: since the last reply, the speech paused 3 times on the page (4.1 s in all) …`: the audio of the earlier speech came slower than the page plays it. The session estimates this from the audio that it gets: it plays the stream out as the page does, without the network to the page. The time before a reply that came after all speech had played is not a pause, and nothing counts while no page listens.
 
-Each line asks the session to keep its speech short.
+The line asks the session to keep its speech short.
+
+Note: the session does not measure the load of the TTS server. An OpenAI-compatible server does not report its load, so the session does not know when another client uses the server at the same time.
 
 ## Security
 
