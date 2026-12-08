@@ -270,6 +270,8 @@ hr{border:0;border-top:1px solid var(--line)}
 <button type=button id=waker aria-label="Start: the browser holds the sound until a touch"></button>
 <script>
 const T=new URLSearchParams(location.search).get('t'), q=p=>`${p}?t=${T}`;
+// &debug in the URL shows the lines that only help to find a fault (README, Debug). A user sees errors and the lines about their own action.
+const DEBUG=new URLSearchParams(location.search).has('debug'), dbg=t=>{ if(DEBUG) add('dbg',t) };
 // Only the visible tab listens, so the user picks the session by its tab. Focus is not needed: the user can look at the terminal.
 const visible=()=>document.visibilityState==='visible';
 // The reply can quote untrusted text: DOMPurify removes any HTML that could run.
@@ -303,8 +305,8 @@ const add=(cls,text,{at=Date.now(),quiet=false,level,from,parts=[]}={})=>{ if(ov
 // line each; only a loss that lasts LOST_MS is an error, because then the user must act.
 const LOST_MS=60000;
 const watchLoss=(what,hint)=>{ let lost=false, timer; return {
-  lost(){ if(lost) return; lost=true; add('dbg',`(${what} lost, reconnecting)`); timer=later(()=>add('error',`${what} still lost after 60 s: ${hint}`),LOST_MS) },
-  back(){ if(!lost) return; lost=false; cancel(timer); add('dbg',`(${what} reconnected)`) } } };
+  lost(why){ if(lost) return; lost=true; dbg(`(${what} lost${why?': '+why:''}, reconnecting)`); timer=later(()=>add('error',`${what} still lost after 60 s: ${hint}`),LOST_MS) },
+  back(){ if(!lost) return; lost=false; cancel(timer); dbg(`(${what} reconnected)`) } } };
 const audioLink=watchLoss('audio','check the TTS service'), eventsLink=watchLoss('events','check that the Claude Code session still runs');
 // EventSource reconnects by itself, also while a new wingman daemon starts; it gives up only on an HTTP error.
 const es=new EventSource(q('events'));
@@ -375,29 +377,58 @@ const speaking=()=>next>ctx.currentTime;
 const RATE=24000, LEAD=1.0;
 // The TTS sends silence at least every 15 s (the TTS contract, references/backends.md), so a stream with no bytes for WATCHDOG_MS hangs: abort it.
 const RETRY_MS=2000, WATCHDOG_MS=20000;
+// Debug lines for speech that stops or is lost. A burst is the speech between two quiet moments of QUIET_MS, or up to a
+// barge-in. The audio stream has no reply boundaries, so the pause before the next reply inside a burst also counts as a gap.
+// The page reports a burst only when something in it is wrong: a gap, audio that did not play to its end, a chunk dropped
+// while muted, or a clock that did not move with the wall clock.
+const QUIET_MS=10000;
+let burst=null, burstTimer=0;
+const sec=x=>x.toFixed(2);
+function noteChunk(dur,gap,droppedMuted){
+  if(!burst) burst={got:0,sched:0,ended:0,gaps:[],muted:0,jumps:[],wall:performance.now(),clock:ctx.currentTime};
+  const b=burst, wall=performance.now(), clock=ctx.currentTime, drift=(clock-b.clock)-(wall-b.wall)/1000;
+  if(Math.abs(drift)>0.25) b.jumps.push(drift);
+  b.wall=wall; b.clock=clock; b.got+=dur;
+  if(droppedMuted) b.muted+=dur; else b.sched+=dur;
+  if(gap) b.gaps.push(gap);
+  clearTimeout(burstTimer); burstTimer=setTimeout(endBurst,Math.max(0,next-ctx.currentTime)*1000+QUIET_MS);
+}
+function endBurst(){ const b=burst; burst=null; if(!b) return;
+  const lost=b.sched-b.ended, bad=b.gaps.length||b.muted||b.jumps.length||lost>0.05||ctx.state!=='running';
+  if(!bad) return;
+  dbg(`(audio burst: got ${sec(b.got)} s, played to end ${sec(b.ended)} s, not ended ${sec(lost)} s`
+    +`, dropped while muted ${sec(b.muted)} s, gaps ${b.gaps.length} [${b.gaps.map(sec).join(' ')}]`
+    +`, clock jumps [${b.jumps.map(sec).join(' ')}], engine ${ctx.state})`) }
 // The stream breaks while the TTS or the wingman daemon restarts: connect again, until ended(). Only the event stream
 // decides that the session is gone: an audio error, also a 404 from a failed proxy request, is a lost stream.
 async function play(){
-  while(!over){ const ac=new AbortController(); let wd; const kick=()=>{ clearTimeout(wd); wd=setTimeout(()=>ac.abort(),WATCHDOG_MS) };
+  while(!over){ const ac=new AbortController(); let wd, why; const kick=()=>{ clearTimeout(wd); wd=setTimeout(()=>{ why=`no bytes for ${WATCHDOG_MS/1000} s`; ac.abort() },WATCHDOG_MS) };
     try{ kick(); const r=await fetch(q('audio'),{signal:ac.signal});
-      if(r.ok){ audioLink.back(); await pump(r.body.getReader(),kick,+r.headers.get('X-Wingman-Rate')||RATE) } }catch{}
-    clearTimeout(wd); audioLink.lost();
+      if(r.ok){ audioLink.back(); await pump(r.body.getReader(),kick,+r.headers.get('X-Wingman-Rate')||RATE); why='the server ended the stream' }
+      else why=`HTTP ${r.status}` }
+    catch(e){ why??=`${e.name}: ${e.message}` }
+    clearTimeout(wd); audioLink.lost(why);
     // ended() clears this wait, and then the promise never settles: play() stays pending, and nothing follows the loop.
     if(!over) await new Promise(t=>later(t,RETRY_MS)) }
 }
 async function pump(r,kick,rate){ let rest=new Uint8Array(0);
   for(;;){const {value,done}=await r.read(); if(done) return; kick();
     const all=new Uint8Array(rest.length+value.length); all.set(rest); all.set(value,rest.length);
-    const n=all.length>>1; rest=all.slice(n*2); if(!n||muted) continue;
+    const n=all.length>>1; rest=all.slice(n*2); if(!n) continue;
     const pcm=new Int16Array(all.buffer,0,n); if(!pcm.some(x=>x)) continue;  // keep-alive silence
+    if(muted){ if(DEBUG) noteChunk(n/rate,0,true); continue }
     const buf=ctx.createBuffer(1,n,rate), ch=buf.getChannelData(0); for(let i=0;i<n;i++) ch[i]=pcm[i]/32768;
     const src=ctx.createBufferSource(); src.buffer=buf; src.connect(out);
-    if(next<ctx.currentTime) next=ctx.currentTime+LEAD; src.start(next); next+=buf.duration;
-    playing.push(src); src.onended=()=>playing=playing.filter(x=>x!==src);}
+    // next is 0 after a barge-in, also when audio in flight arrived muted and started a burst: that is no gap.
+    let gap=0; if(next<ctx.currentTime){ if(burst&&next>0) gap=ctx.currentTime+LEAD-next; next=ctx.currentTime+LEAD }
+    src.start(next); next+=buf.duration; if(DEBUG) noteChunk(buf.duration,gap,false);
+    // A source that a barge-in stopped also fires ended: it did not play to its end.
+    const b=burst; playing.push(src); src.onended=()=>{ playing=playing.filter(x=>x!==src); if(b&&!src.cut) b.ended+=buf.duration };}
 }
 function bargeIn(){  // the user started to speak: stop the speech at once, here and on the server
   if(!speaking()) return;
-  for(const s of playing) s.stop(); playing=[]; next=0; muted=true;  // until the next reply event
+  for(const s of playing){ s.cut=true; s.stop() } playing=[]; next=0; muted=true;  // until the next reply event
+  clearTimeout(burstTimer); endBurst();  // the speech after a barge-in is a new burst, and its first chunk is no gap
   fetch(q('stop'),{method:'POST'}); add('dbg','(interrupted)');
 }
 
@@ -680,12 +711,12 @@ async function settle(){ await Promise.race([ctx.resume(),new Promise(r=>setTime
   ctx=new AudioContext(); ctx.resume();
   out=ctx.createGain(); out.connect(ctx.destination); tap2=ctx.createAnalyser(); tap2.fftSize=outBuf.length; out.connect(tap2);
   const wake=()=>ctx.resume();
-  ctx.onstatechange=()=>{ if(ctx.state==='running'&&document.body.classList.contains('asleep')) asleep(false) };
+  ctx.onstatechange=()=>{ dbg(`(audio engine: ${ctx.state})`); if(ctx.state==='running'&&document.body.classList.contains('asleep')) asleep(false) };
   addEventListener('pointerdown',wake); addEventListener('keydown',wake);
   play(); await listen();
   // WebKit lets the context run once the mic captures, but the resume lands a moment later: wait for it before the page
   // asks for a touch, or TAP TO START flashes on an iPhone. A browser that holds the sound leaves the promise pending.
   await settle();
-  add('dbg',`mic on, ctx ${ctx.sampleRate} Hz, ${ctx.state}, secure ${isSecureContext}`);
+  dbg(`mic on, ctx ${ctx.sampleRate} Hz, ${ctx.state}, secure ${isSecureContext}, latency ${sec(ctx.baseLatency||0)}+${sec(ctx.outputLatency||0)} s`);
  }catch(e){add('error','start: '+e)}})();
 </script>

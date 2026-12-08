@@ -55,7 +55,7 @@
       "name": "wingman",
       "source": "./plugins/wingman",
       "description": "Talk with a Claude Code session from another device: a token-gated HTTPS page on the LAN, a local ASR backend for your speech, and a short spoken reply through a local TTS backend. Starts nothing until /wingman:start",
-      "version": "0.8.0"
+      "version": "0.8.1"
     }
   ]
 }
