@@ -830,6 +830,16 @@ try {
   assert.deepEqual(asrsOf(asrCmd2), asrNow, 'the refused apply stopped nothing')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, ref_wav: tmp } }))
   assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.ref_wav is not a file\./, 'a directory as ref_wav')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, gain_db: 100 } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.gain_db is 100: give a gain from -60 to \+40 dB\./, 'a gain out of range')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, gain_db: '-6' } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.gain_db is not a number\./, 'a string as gain_db')
+  const gs = session(path.join(tmp, 'proj-gain'))
+  all.push(gs)
+  await gs.init()
+  const startRefused = await gs.call('start')
+  assert.equal(startRefused.isError, true, 'start refuses a config that a reload refuses: a gain_db of text is not a number')
+  assert.match(startRefused.content[0].text, /tts\.gain_db is not a number/)
   console.log('ok: a reload refuses a config that start refuses')
 
   // An error in one step of an apply: the apply goes on and names the error. A later reload starts the backend.

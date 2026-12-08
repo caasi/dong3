@@ -103,13 +103,34 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 | `tls.ca` | The CA certificate. The page serves it at `/ca.pem`, and for a phone at `/ca.crt`. |
 | `asr.url`, `tts.url` | The URLs of the backends (see [references/backends.md](references/backends.md)) |
 | `speaker.url` | Optional. The URL of the speaker check, which drops an utterance that is not your voice. Leave out `speaker` to send every utterance. The page shows the `CHECK` key in `MENU` only with this key. |
-| `tts.api` | Optional. `"openai"`: the TTS backend is a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), and wingman talks to it directly. Its other keys (`tts.rate`, `tts.request`, `tts.ref_wav`, `tts.wait`, `tts.timeout`, `tts.warm_up`) are in [references/backends.md](references/backends.md). Leave it out for a backend that obeys the TTS contract. |
+| `tts.api` | Optional. `"openai"`: the TTS backend is a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), and wingman talks to it directly. Its other keys (`tts.rate`, `tts.request`, `tts.ref_wav`, `tts.gain_db`, `tts.wait`, `tts.timeout`, `tts.warm_up`) are in [references/backends.md](references/backends.md). Leave it out for a backend that obeys the TTS contract. |
 | `tts.languages` | Optional. The languages that the TTS backend can speak, as a list, for example `["English"]`. `/wingman:reload` uses it when the backend does not list its languages (see `GET /voices` in [references/backends.md](references/backends.md)). |
 | `asr.command`, `tts.command`, `speaker.command` | Optional. The command that starts the backend, as a list of arguments. wingman replaces `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_PLUGIN_DATA}` in it. |
 
 The wingman daemon starts each backend that has a `command`, if the backend does not answer and no process runs its command line. The backend runs apart from Claude Code. Its output is in `asr.log`, `tts.log` or `speaker.log` in the data directory. When the daemon exits, it stops each process that runs the command line of a backend. It does not stop a backend with a different command line.
 
 If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2 seconds, then 10, then 30. After 5 starts in 5 minutes, the daemon stops trying, and the page shows an error. The example TTS server (`examples/tts/tts.py`) ends itself with an error when its speech thread fails or its engine cannot work any more, so that the daemon can start it again.
+
+## Calibrate a voice
+
+A cloned voice (`tts.ref_wav`) can come out too loud, and the model can clip inside its decoder. The output level of a model does not follow the level of the reference one to one. On IndexTTS-2.5, the output changed by about 1.5 LU for each dB of reference gain, and a noisy reference came out louder. So the level is set in two stages:
+
+1. The reference gain keeps the model from clipping. A gain after the model cannot undo a clipped sample.
+2. `tts.gain_db` sets the loudness. wingman applies it to the audio after the model, so the gain is linear.
+
+`bin/wingman-calibrate` of the plugin finds both, for a cloned voice: it always sends the reference. A voice of the server, named in `tts.request`, needs no reference gain, but the script cannot measure it. It sends real requests, so the TTS server must run. It needs `ffmpeg`. The reference must be a 16-bit mono WAV file. Convert another file with `ffmpeg -i <file> -ac 1 -c:a pcm_s16le <new file>.wav` first.
+
+```bash
+bin/wingman-calibrate <reference.wav> --config <data>/config.json --write <new reference.wav>
+```
+
+The script lowers the reference in steps of 3 dB until the median output has no clipped samples. It stops after 5 steps (`--rounds`). If the output still clips then, it warns. Then it measures the output and gives `gain_db` for the target (`--target`, default -22 LUFS). The gain keeps the highest true peak of the outputs at -1.1 dBTP or below: `ffmpeg` gives the peak rounded to 0.1 dB, so the real peak stays at -1 dBTP or below. When the peak sets the gain, the script says that it held the gain. The last line is JSON: put its `ref_wav` and `gain_db` in `tts`. Give each test text in the language of the replies with `--text`. Each text must give at least 0.4 s of speech: `ffmpeg` cannot measure the loudness of a shorter output, and the script stops and names the text.
+
+`--write` names a new file for the lowered reference. The script refuses a file that exists, and a folder that does not exist, before the first request. When the reference must be lowered and `--write` is not given, the script stops and prints no JSON. When the reference needs no change, the script writes no file, and `ref_wav` is the original.
+
+The script also warns about a reference that is longer than 15 s, that is noisy, or that does not end in silence. These warnings come from the levels of the file, not from a measurement of the noise: a clean reference that has no pause can get the noise warning.
+
+Note: the output of one text changes from take to take, by up to 5 LU on IndexTTS-2.5. The script uses the median of several texts and takes, so a single reply can still be louder or quieter. A take can also clip when the median does not: the stop rule follows the median, because one bad take would push the reference far down. wingman has no limiter: a reply with a higher peak than the measured takes is clipped to 16 bits after `gain_db`. A negative `gain_db` can also make a very quiet part of the audio exact zeros, and the page does not play a chunk of exact zeros, so a pause in the speech can become shorter.
 
 ## Use
 

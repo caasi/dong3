@@ -3,6 +3,8 @@
 // the /say contract: one text at a time, in order, and a stop that drops the texts of the replies and closes
 // the open request of a reply.
 // The PCM goes to the page at the rate of the server: the page reads the rate from the X-Wingman-Rate header.
+// tts.gain_db sets the loudness here, after the model: a gain on the reference recording also changes how the model
+// speaks and clips, so it cannot set the loudness by itself (README, "Calibrate a voice").
 import fs from 'node:fs'
 import os from 'node:os'
 import http from 'node:http'
@@ -13,10 +15,23 @@ const KEEPALIVE_MS = 15000
 // When the page runs out of audio, it plays the next chunk LEAD s after it arrives (page.html).
 const PAGE_LEAD_S = 1.0
 
+// The one check of tts.gain_db, for start, a reload and the client. Text such as "loud" would scale each sample by
+// NaN, 1e5 dB by Infinity, -1000 dB by 0: each time the page would play silence with no error.
+export function gainProblem(gainDb) {
+  if (gainDb == null) return null
+  if (!Number.isFinite(gainDb)) return 'tts.gain_db is not a number'
+  if (gainDb < -60 || gainDb > 40) return `tts.gain_db is ${gainDb}: give a gain from -60 to +40 dB`
+  return null
+}
+
 export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_MS, leadS = PAGE_LEAD_S } = {}) {
   const url = new URL(`${tts.url.replace(/\/$/, '')}/v1/audio/speech`)
   const client = url.protocol === 'https:' ? https : http
   const rate = tts.rate || 24000
+  // A daemon that starts again without a reload gives the session a config that no check has read.
+  const problem = gainProblem(tts.gain_db)
+  if (problem) throw new Error(problem)
+  const gain = 10 ** ((tts.gain_db ?? 0) / 20)
   const fields = { ...tts.request }
   // "stream": null leaves the field out: speech.cpp refuses each field that it does not know.
   const sendStream = fields.stream !== null
@@ -65,8 +80,8 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
           odd = all.subarray(n)
           if (!n) return
           // The play-out of the page, without the network to the page. With no page, nothing plays; the page skips
-          // a chunk of exact zeros (the keep-alive), also one of speech.
-          const now = performance.now() / 1000, pcm = all.subarray(0, n)
+          // a chunk of exact zeros (the keep-alive), also one of speech. The page gets the scaled audio, so count that.
+          const now = performance.now() / 1000, pcm = scaled(all.subarray(0, n), gain)
           if (!listeners.size) ends = 0
           else if (pcm.some(x => x)) {
             if (now > ends) {
@@ -97,6 +112,14 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
     }
     attempt()
   })
+
+  // A copy: the buffer belongs to the response. Clipped to 16 bits, because the page plays what it gets.
+  function scaled(pcm, g) {
+    if (g === 1) return pcm
+    const out = Buffer.alloc(pcm.length)
+    for (let i = 0; i < pcm.length; i += 2) out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(pcm.readInt16LE(i) * g))), i)
+    return out
+  }
 
   async function work() {
     if (working) return
