@@ -374,7 +374,7 @@ const speaking=()=>next>ctx.currentTime;
 // --- output: 16-bit mono PCM from the TTS server, scheduled with a lead because chunks arrive unevenly.
 // The rate is in the X-Wingman-Rate header (tts.api "openai": the rate of that server), else 24 kHz (the /say contract).
 // The browser converts the rate: iPhone Safari played 22050 Hz buffers at the right speed (2026-12-05).
-const RATE=24000, LEAD=1.0;
+const RATE=24000, LEAD=1.0;  // server/speech.mjs copies LEAD and the rules of pump() to estimate the pauses: change both
 // The TTS sends silence at least every 15 s (the TTS contract, references/backends.md), so a stream with no bytes for WATCHDOG_MS hangs: abort it.
 const RETRY_MS=2000, WATCHDOG_MS=20000;
 // Debug lines for speech that stops or is lost. A burst is the speech between two quiet moments of QUIET_MS, or up to a

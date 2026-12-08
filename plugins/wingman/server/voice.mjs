@@ -26,7 +26,7 @@ import readline from 'node:readline'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream'
-import { openaiSpeech } from './speech.mjs'
+import { openaiSpeech, serverClients } from './speech.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.dirname(HERE)
@@ -46,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.8.1' },
+  { name: 'wingman', version: '0.8.2' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -507,6 +507,18 @@ function follow(r, cfg) {
 
 // --- start and stop
 
+// Lines for the agent only, in the result of the reply tool, never on the page: the load of the TTS server, so that
+// the agent can say less while speech pauses. Only with tts.api "openai": with /say, the backend holds the requests.
+function ttsNotes() {
+  const s = running?.speech
+  if (!s) return []
+  const notes = [], others = serverClients(running.cfg.tts.url, s.ownPort())
+  if (others) notes.push(`TTS: ${others} other request${others > 1 ? 's run' : ' runs'} on the TTS server now. Speech can pause on the page: keep speech short.`)
+  const p = s.pauses()
+  if (p) notes.push(`TTS: since the last reply, the speech paused ${p.count} time${p.count > 1 ? 's' : ''} on the page (${p.seconds.toFixed(1)} s in all): the audio came slower than the page plays it. Keep speech short.`)
+  return notes
+}
+
 // The speech client of tts.api "openai" for the TTS config of the daemon (r.cfg), or null for the /say contract.
 function speechFor(r) {
   const { tts } = r.cfg
@@ -794,9 +806,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         try { uris.push(imageUri(f)) } catch (e) { refused.push(`${f}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`) }
       }
       broadcast({ kind: 'reply', text: full, speech, ...(level && { level }), ...(uris.length && { images: uris }) })
+      const notes = ttsNotes()  // before say(): ownPort() is then the request of the text before
       if (speech && level !== 'progress') say(speech)
-      if (refused.length) return { ...text(['The text was sent, without these images:', ...refused].join('\n')), isError: true }
-      return text('sent')
+      if (refused.length) return { ...text(['The text was sent, without these images:', ...refused, ...notes].join('\n')), isError: true }
+      return text(['sent', ...notes].join('\n'))
     }
     throw new Error(`unknown tool: ${name}`)
   } catch (e) {

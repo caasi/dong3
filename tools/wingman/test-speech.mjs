@@ -10,7 +10,14 @@
 // - an HTTP error, a stalled stream or a stream cut before its end is reported, and the next text is still said;
 // - the warm-up texts are said first, their audio goes to no listener, and a stop does not drop them;
 // - an idle stream gets silence, and only when it is idle; the listener gets the rate of the server in a header,
-//   and bytes at once.
+//   and bytes at once;
+// - pauses() counts the times the page runs out of audio, as the page plays the stream: one clock across texts,
+//   no pause for the time before a text that came after all audio had played, none after a stop, none while no
+//   page listens, none across a new page, none for a warm-up text; a chunk of exact zeros does not play (the page
+//   skips it); each pause is given once;
+// - serverClients() counts the open connections to the server of a URL on this machine, without the one of this
+//   client, and gives null when the host is another machine or no socket of this machine listens on the port.
+//   On a machine without /proc/net/tcp it gives null: the test checks only that there.
 // Usage: node tools/wingman/test-speech.mjs
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -30,7 +37,10 @@ async function until(ok, what, ms = 3000) {
 // 'bad' -> HTTP 500. 'badcut' -> HTTP 500, part of the body, then the connection is cut. 'stall' -> one chunk,
 // then nothing. 'badstall' -> HTTP 500, part of the body, then nothing. 'hang' -> no answer at all.
 // 'badslow' -> HTTP 500, then a part of the body every 50 ms until the client closes. 'cut' -> a chunk, then the connection is cut. 'slow' -> a chunk every 50 ms until the client closes.
-// 'fast' -> a chunk every 10 ms until the client closes.
+// 'fast' -> a chunk every 10 ms until the client closes. 'gappy' -> a chunk, 150 ms of nothing, a chunk, the end.
+// 'delayed' -> 150 ms of nothing, then a chunk. 'long' -> 0.3 s of audio (at 24000 Hz) at once.
+// 'leadzero' -> 0.1 s of exact zeros, 10 ms later a chunk.
+// 'zeros' -> a chunk, 10 ms later 0.2 s of exact zeros (a chunk of its own), 150 ms of nothing, a chunk.
 // Any other text -> PCM of the text's bytes in three uneven chunks (the first one ends inside a sample).
 const requests = []
 const pcmOf = text => Buffer.from(Array.from(Buffer.from(text), b => [b, 1]).flat())  // 2 bytes per character
@@ -51,6 +61,11 @@ function handler(req, res) {
     if (t === 'stall') { res.write(Buffer.alloc(4, 1)); return }
     if (t === 'cut') { res.write(Buffer.alloc(400, 1)); setTimeout(() => res.socket.destroy(), 20); return }
     if (t === 'fast') { const i = setInterval(() => res.write(Buffer.alloc(200, 1)), 10); res.on('close', () => clearInterval(i)); return }
+    if (t === 'gappy') { res.write(Buffer.alloc(200, 1)); await sleep(150); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
+    if (t === 'delayed') { await sleep(150); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
+    if (t === 'leadzero') { res.write(Buffer.alloc(2 * 2400)); await sleep(10); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
+    if (t === 'zeros') { res.write(Buffer.alloc(200, 1)); await sleep(10); res.write(Buffer.alloc(2 * 4800)); await sleep(150); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
+    if (t === 'long') { res.write(Buffer.alloc(2 * 7200, 1)); rec.done = true; res.end(); return }
     if (t === 'slow') { const i = setInterval(() => res.write(Buffer.alloc(200, 1)), 50); res.on('close', () => clearInterval(i)); return }
     const pcm = pcmOf(t)
     for (const part of [pcm.subarray(0, 3), pcm.subarray(3, 6), pcm.subarray(6)]) { res.write(part); await sleep(5) }
@@ -248,6 +263,93 @@ try {
     await sleep(150)
     assert.equal(l.chunks.length, n, 'a closed listener gets no more writes')
     s.close()
+  }
+  // --- pauses on the page: the audio comes slower than the page plays it
+  {
+    const said = async text => {  // waits for a new request of the text: the last request can be one of the same text
+      const from = requests.length
+      s.say(text)
+      await until(() => requests.slice(from).some(r => r.body.input === text && r.done), `${text} is said`)
+      await sleep(20)
+    }
+    const s = make({}, { leadS: 0.05 })
+    await said('gappy')
+    assert.equal(s.pauses(), null, 'no page listens: no pause')
+    const page = new Listener()
+    s.listen(page)
+    await said('hello')
+    assert.equal(s.pauses(), null, 'a text that comes in time gives no pause')
+    await said('gappy')
+    const p = s.pauses()
+    assert.equal(p?.count, 1, 'a chunk after the page ran out of audio is one pause')
+    assert.ok(p.seconds > 0.1 && p.seconds < 0.5, `the pause lasts about 150 ms: ${p.seconds}`)
+    assert.equal(s.pauses(), null, 'a pause is given once')
+    await sleep(100)
+    await said('delayed')
+    assert.equal(s.pauses(), null, 'a text that came after all audio had played: the wait before it is not a pause')
+    s.say('hello'); await said('delayed')
+    assert.equal(s.pauses()?.count, 1, 'a text that was queued while audio played, and came after it: one pause')
+    s.say('long'); await said('delayed')
+    assert.equal(s.pauses(), null, 'a late text while the page still plays the text before it: no pause')
+    await sleep(400)
+    await said('hello')  // its audio still plays (lead 50 ms) when the stop comes
+    s.stop(); await said('delayed')
+    assert.equal(s.pauses(), null, 'a stop drops the audio of the page, which starts again with the next text: no pause')
+    await sleep(400)
+    await said('hello')
+    page.emit('close'); s.listen(new Listener()); await said('delayed')  // a reload of the page
+    assert.equal(s.pauses(), null, 'a new page has no audio of the old one: no pause')
+    await sleep(400)
+    await said('zeros')
+    assert.equal(s.pauses()?.count, 1, 'exact zeros do not play on the page, so the chunk after them comes after a pause')
+    await sleep(400)
+    await said('leadzero')
+    assert.equal(s.pauses(), null, 'a text that came after all audio had played, with zeros first: still no pause')
+    s.close()
+    const w = make({ warm_up: ['gappy'] }, { leadS: 0.05 })
+    await until(() => requests.at(-1)?.body.input === 'gappy' && requests.at(-1).done, 'the warm-up text is said')
+    await sleep(20)
+    assert.equal(w.pauses(), null, 'a warm-up text goes to no page, so it gives no pause')
+    w.close()
+  }
+
+  // --- the clients of a local server
+  {
+    const { serverClients: count } = await import(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/speech.mjs'))
+    const serverClients = (p, except) => count(`http://127.0.0.1:${p}`, except)
+    if (!fs.existsSync('/proc/net/tcp')) assert.equal(serverClients(port), null, 'no /proc/net/tcp: not known')
+    else {
+      const s = make({})
+      s.say('hello')
+      await until(() => requests.at(-1)?.body.input === 'hello' && requests.at(-1).done, 'the text is said')
+      await until(() => serverClients(port) === 0, 'a said text leaves no idle connection: it would count as a request')
+      s.say('hang')
+      await until(() => requests.at(-1)?.body.input === 'hang', 'the text is open')
+      const own = s.ownPort()
+      assert.ok(own > 0, 'the client gives the port of its open request')
+      const other = http.request({ host: '127.0.0.1', port, path: '/v1/audio/speech', method: 'POST' })
+      other.on('error', () => {})  // destroy() below
+      other.end(JSON.stringify({ input: 'hang' }))
+      await until(() => requests.filter(r => r.body.input === 'hang' && !r.closed).length >= 2, 'the other request is open')
+      assert.equal(serverClients(port, own), 1, 'the other request counts, the own one does not')
+      assert.equal(serverClients(port), 2, 'without an own port, both count')
+      assert.equal(count(`http://localhost:${port}`), 2, 'localhost is this machine')
+      assert.equal(count(`http://192.0.2.1:${port}`), null, 'a server on another machine: not known, also when a local socket listens on its port')
+      const name = os.hostname, nif = os.networkInterfaces
+      os.hostname = () => name().toUpperCase()  // a URL host is always lower case
+      try { assert.equal(count(`http://${os.hostname()}:${port}`), 2, 'the host name of this machine, also in upper case') }
+      finally { os.hostname = name }
+      os.networkInterfaces = () => { throw new Error('uv_interface_addresses') }
+      try { assert.equal(count(`http://192.0.2.1:${port}`), null, 'no list of addresses: not known, and no throw into the reply') }
+      finally { os.networkInterfaces = nif }
+      other.destroy()
+      s.close()
+      await until(() => serverClients(port) === 0, 'closed requests do not count')
+      const free = http.createServer()
+      const p = await listen(free)
+      await new Promise(r => free.close(r))
+      assert.equal(serverClients(p), null, 'no socket listens on the port: not known')
+    }
   }
   console.log('ok: speech.mjs')
 } finally {
