@@ -17,9 +17,7 @@
 //   no pause for the time before a text that came after all audio had played, none after a stop, none while no
 //   page listens, none across a new page, none for a warm-up text; a chunk of exact zeros does not play (the page
 //   skips it); each pause is given once;
-// - serverClients() counts the open connections to the server of a URL on this machine, without the one of this
-//   client, and gives null when the host is another machine or no socket of this machine listens on the port.
-//   On a machine without /proc/net/tcp it gives null: the test checks only that there.
+// - each text opens its own connection: no idle connection is reused.
 // Usage: node tools/wingman/test-speech.mjs
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -54,7 +52,7 @@ function handler(req, res) {
   let raw = ''
   req.on('data', c => { raw += c })
   req.on('end', async () => {
-    const rec = { path: req.url, method: req.method, body: JSON.parse(raw), closed: false, done: false }
+    const rec = { path: req.url, method: req.method, body: JSON.parse(raw), closed: false, done: false, socket: req.socket }
     requests.push(rec)
     res.on('close', () => { rec.closed = !rec.done })
     const t = rec.body.input
@@ -119,6 +117,7 @@ try {
     assert.deepEqual({ ...a.body, ref_audio: undefined }, { model: 'm', voice: 'v', speed: 1.1, input: 'hello', stream: true, stream_format: 'audio', response_format: 'pcm', ref_audio: undefined })
     assert.equal(a.body.ref_audio, `data:audio/wav;base64,${Buffer.from('RIFF-fake-wav').toString('base64')}`)
     assert.equal(b.body.input, 'world')
+    assert.notEqual(a.socket, b.socket, 'each text opens its own connection: a reused idle one can be closed by the server as the text is sent')
     s.close()
   }
 
@@ -340,45 +339,6 @@ try {
     await sleep(20)
     assert.equal(w.pauses(), null, 'a warm-up text goes to no page, so it gives no pause')
     w.close()
-  }
-
-  // --- the clients of a local server
-  {
-    const { serverClients: count } = await import(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/speech.mjs'))
-    const serverClients = (p, except) => count(`http://127.0.0.1:${p}`, except)
-    if (!fs.existsSync('/proc/net/tcp')) assert.equal(serverClients(port), null, 'no /proc/net/tcp: not known')
-    else {
-      const s = make({})
-      s.say('hello')
-      await until(() => requests.at(-1)?.body.input === 'hello' && requests.at(-1).done, 'the text is said')
-      await until(() => serverClients(port) === 0, 'a said text leaves no idle connection: it would count as a request')
-      s.say('hang')
-      await until(() => requests.at(-1)?.body.input === 'hang', 'the text is open')
-      const own = s.ownPort()
-      assert.ok(own > 0, 'the client gives the port of its open request')
-      const other = http.request({ host: '127.0.0.1', port, path: '/v1/audio/speech', method: 'POST' })
-      other.on('error', () => {})  // destroy() below
-      other.end(JSON.stringify({ input: 'hang' }))
-      await until(() => requests.filter(r => r.body.input === 'hang' && !r.closed).length >= 2, 'the other request is open')
-      assert.equal(serverClients(port, own), 1, 'the other request counts, the own one does not')
-      assert.equal(serverClients(port), 2, 'without an own port, both count')
-      assert.equal(count(`http://localhost:${port}`), 2, 'localhost is this machine')
-      assert.equal(count(`http://192.0.2.1:${port}`), null, 'a server on another machine: not known, also when a local socket listens on its port')
-      const name = os.hostname, nif = os.networkInterfaces
-      os.hostname = () => name().toUpperCase()  // a URL host is always lower case
-      try { assert.equal(count(`http://${os.hostname()}:${port}`), 2, 'the host name of this machine, also in upper case') }
-      finally { os.hostname = name }
-      os.networkInterfaces = () => { throw new Error('uv_interface_addresses') }
-      try { assert.equal(count(`http://192.0.2.1:${port}`), null, 'no list of addresses: not known, and no throw into the reply') }
-      finally { os.networkInterfaces = nif }
-      other.destroy()
-      s.close()
-      await until(() => serverClients(port) === 0, 'closed requests do not count')
-      const free = http.createServer()
-      const p = await listen(free)
-      await new Promise(r => free.close(r))
-      assert.equal(serverClients(p), null, 'no socket listens on the port: not known')
-    }
   }
   console.log('ok: speech.mjs')
 } finally {

@@ -6,7 +6,6 @@
 // tts.gain_db sets the loudness here, after the model: a gain on the reference recording also changes how the model
 // speaks and clips, so it cannot set the loudness by itself (README, "Calibrate a voice").
 import fs from 'node:fs'
-import os from 'node:os'
 import http from 'node:http'
 import https from 'node:https'
 
@@ -40,7 +39,9 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
   // The server can load its model for minutes, and the daemon starts it at the same time as the session.
   const waitMs = (tts.wait ?? 900) * 1000, timeoutMs = (tts.timeout ?? 300) * 1000
 
-  // No keep-alive: an idle connection of this client would count as a request of another client in serverClients().
+  // No keep-alive: the server closes an idle connection after a few seconds (vLLM-Omni: 5 s, with no Keep-Alive
+  // header), the same time as the idle timeout of the default agent. A text sent at that moment goes out on a closed
+  // connection, fails with ECONNRESET, and is not spoken. A new connection for each text costs one local connect.
   const agent = new client.Agent({ keepAlive: false })
   const listeners = new Set(), queue = []
   // gen counts the stops. A text of the replies carries the gen of its time; a warm-up text carries null:
@@ -144,7 +145,6 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
       paused = { count: 0, seconds: 0 }
       return p
     },
-    ownPort: () => open?.req.socket?.localPort,
     stop() {  // barge-in: the server sees the closed connection and stops
       gen++
       ends = 0  // the page drops its audio, and starts again with the next text
@@ -166,25 +166,4 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
       listeners.clear()
     },
   }
-}
-
-// The open connections to the server of url, without the one from exceptPort: for a TTS server, the requests that
-// run now, from every client. Linux only (/proc/net/tcp). null when not known: another system, a host that is not
-// this machine, or no socket of this machine listens on the port (the server is down).
-// A client that keeps an idle connection open counts as a request.
-export function serverClients(url, exceptPort) {
-  const u = new URL(url), host = u.hostname.replace(/^\[|\]$/g, '')
-  const addresses = () => { try { return Object.values(os.networkInterfaces()).flat() } catch { return [] } }  // throws on some systems
-  const here = ['localhost', os.hostname().toLowerCase()].includes(host) || /^127\./.test(host) || host === '::1'
-    || addresses().some(i => i.address === host)
-  if (!here) return null
-  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
-  const rows = []
-  for (const f of ['/proc/net/tcp', '/proc/net/tcp6']) {
-    try { rows.push(...fs.readFileSync(f, 'utf8').trim().split('\n').slice(1)) } catch {}
-  }
-  const portOf = a => parseInt(a.split(':')[1], 16)
-  const socks = rows.map(r => r.trim().split(/\s+/)).map(([, l, r, st]) => ({ l: portOf(l), r: portOf(r), st }))
-  if (!socks.some(s => s.st === '0A' && s.l === port)) return null  // 0A: LISTEN
-  return socks.filter(s => s.st === '01' && s.l === port && s.r !== exceptPort).length  // 01: ESTABLISHED
 }
