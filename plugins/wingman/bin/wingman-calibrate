@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Calibrate a cloned voice for wingman (tts.api "openai" with tts.ref_wav), in two stages:
+
+1. Reference gain: the TTS model can clip inside its own decoder, and a later gain cannot undo that.
+   The script lowers the gain of the reference recording in steps of 3 dB until the median output
+   has no clipped samples, and writes the result to a new file (--write).
+2. Output gain: then it measures the loudness of the output and gives tts.gain_db, which wingman
+   applies after the model. That gain is linear, so one measurement is enough.
+
+The output of one text changes from take to take (by up to 5 LU on IndexTTS-2.5), so each
+stage uses the median of several texts.
+
+Requires ffmpeg (the ebur128 filter). The TTS server must run; the script sends real requests.
+
+usage: wingman-calibrate <reference.wav> [--config <data>/config.json] [--url URL] [--rate HZ]
+                         [--target LUFS] [--text TEXT ...] [--takes N] [--rounds N] [--write OUT.wav]
+"""
+import argparse, array, base64, http.client, json, math, os, shutil, statistics, subprocess, sys, tempfile, urllib.error, urllib.request, wave
+from pathlib import Path
+
+TEXTS = [
+    "I checked the build, and every test passed on the first try.",
+    "The page is ready. Open the link on your phone and press the button to talk.",
+    "Wait! That command deletes the whole folder. Are you sure?",
+]
+CEILING_DBTP = -1.0   # the highest true peak that the output gain may give
+MIN_SNR_DB = 20.0     # Azure custom voice: "Audio with an SNR below 20 can result in obvious noise"
+GAIN_RANGE = (-60.0, 40.0)  # gainProblem() of server/speech.mjs refuses a gain_db outside it: change both
+LONG_S = 15.0         # index-tts-platform keeps only the first 15 s of a reference
+
+
+def ffmpeg(*args, stdin=None):
+    try:
+        return subprocess.run(["ffmpeg", "-hide_banner", "-nostats", *args], input=stdin, capture_output=True, check=True)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"ffmpeg failed: {((e.stderr or b'').decode().strip().splitlines() or ['no message'])[-1]}")
+
+
+def loudness(path):
+    """Integrated loudness (LUFS) and true peak (dBTP) of a wav file."""
+    err = ffmpeg("-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-").stderr.decode()
+    value = lambda key: float([l for l in err.splitlines() if l.strip().startswith(key)][-1].split()[1])
+    try:
+        return value("I:"), value("Peak:")
+    except (IndexError, ValueError):
+        sys.exit(f"ffmpeg gave no loudness for {path}: it needs the ebur128 filter")
+
+
+def samples(path):
+    try:
+        w = wave.open(str(path))
+    except OSError as e:
+        sys.exit(f"{path}: cannot read it ({e.strerror or e})")
+    except (wave.Error, EOFError) as e:
+        sys.exit(f"{path}: not a wav file ({e})")
+    if w.getsampwidth() != 2 or w.getnchannels() != 1:
+        sys.exit(f"{path}: give a 16-bit mono wav file")
+    frames = w.readframes(w.getnframes())
+    if len(frames) % 2:
+        sys.exit(f"{path}: the wav file is damaged: its data ends inside a sample")
+    if w.getframerate() < 8000:  # the reference check reads 25 ms windows; a lower rate is not speech
+        sys.exit(f"{path}: the sample rate is {w.getframerate()} Hz; give a recording of 8000 Hz or more")
+    return array.array("h", frames), w.getframerate()
+
+
+def db(xs):
+    return 20 * math.log10(max(1e-9, math.sqrt(sum(x * x for x in xs) / max(1, len(xs)))) / 32768)
+
+
+def check_reference(path):
+    """Warnings about the reference itself. They do not stop the calibration."""
+    a, rate = samples(path)
+    win = rate // 40  # 25 ms
+    if len(a) < 2 * win:
+        sys.exit(f"{path}: the reference is too short ({len(a) / rate * 1000:.0f} ms); give a few seconds of speech")
+    levels = sorted(db(a[i:i + win]) for i in range(0, len(a) - win, win))
+    floor, speech = levels[len(levels) // 10], levels[len(levels) * 9 // 10]
+    notes = []
+    if len(a) / rate > LONG_S:
+        notes.append(f"it is {len(a) / rate:.1f} s long; some servers keep only the first {LONG_S:.0f} s: cut it at a pause")
+    if speech - floor < MIN_SNR_DB:
+        notes.append(f"the noise floor ({floor:.1f} dB) is only {speech - floor:.1f} dB below the speech; noise can make the output louder and clip")
+    if db(a[-rate // 20:]) > floor + 20:
+        notes.append("it does not end in silence")
+    return notes
+
+
+def synthesize(cfg, ref, text, out):
+    body = {**cfg["request"], "input": text, "stream": True, "stream_format": "audio", "response_format": "pcm",
+            "ref_audio": "data:audio/wav;base64," + base64.b64encode(ref.read_bytes()).decode()}
+    if cfg["request"].get("stream", True) is None:
+        del body["stream"]
+    req = urllib.request.Request(cfg["url"].rstrip("/") + "/v1/audio/speech", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as res:
+            pcm = res.read()
+    except urllib.error.HTTPError as e:
+        body = e.read(200).decode(errors="replace").strip().replace("\n", " ")
+        sys.exit(f"the TTS server at {cfg['url']} answered HTTP {e.code}: {body or e.reason}")
+    except urllib.error.URLError as e:
+        sys.exit(f"the TTS server at {cfg['url']} did not answer: {e.reason}")
+    except (http.client.HTTPException, OSError) as e:  # a timeout, a cut connection, a body cut before its end
+        sys.exit(f"the TTS server at {cfg['url']} failed: {e!r}")
+    w = wave.open(str(out), "wb")
+    w.setnchannels(1), w.setsampwidth(2), w.setframerate(cfg["rate"])
+    w.writeframes(pcm[: len(pcm) // 2 * 2])
+    w.close()
+
+
+def measure(cfg, ref, texts, takes, work, tag):
+    """Median loudness, highest true peak and median clipped samples of the outputs."""
+    rows = []
+    for t in range(takes):
+        for i, text in enumerate(texts):
+            out = work / f"{tag}-{i}-{t}.wav"
+            synthesize(cfg, ref, text, out)
+            lufs, peak = loudness(out)
+            # ebur128 gives -70 LUFS for silence and for audio shorter than 0.4 s. In the median, that value would
+            # make gain_db many dB too high.
+            if lufs <= -70 or not math.isfinite(peak):
+                sys.exit(f'the output of the text "{text}" is silent or shorter than 0.4 s, so its loudness cannot be '
+                         'measured: give a longer text')
+            clipped = sum(1 for x in samples(out)[0] if x >= 32767 or x <= -32767)
+            rows.append((lufs, peak, clipped))
+    return statistics.median(r[0] for r in rows), max(r[1] for r in rows), statistics.median(r[2] for r in rows)
+
+
+def gain_for(lufs, peak, target):
+    """gain_db for the target, and whether the peak held it below the target.
+    ffmpeg gives the peak rounded to 0.1 dB, so the real peak can be 0.05 dB higher. by_peak keeps 0.1 dB below the
+    ceiling; both terms are on the 0.1 dB grid, so the smaller one keeps the real peak at the ceiling or below."""
+    by_peak = round(CEILING_DBTP - peak - 0.1, 1)
+    by_target = round(target - lufs, 1)
+    return min(by_peak, by_target) + 0.0, by_peak < by_target  # + 0.0: no -0.0 in the JSON
+
+
+def write_new(path, data):
+    """Write a new file. A file that another program made at that path while the script ran stays; a part of
+    the file of the script is removed, so that a run again does not find it."""
+    try:
+        f = open(path, "xb")
+    except FileExistsError:
+        sys.exit(f"--write: {path} was made while the script ran; nothing was written")
+    except OSError as e:
+        sys.exit(f"--write: cannot write {path}: {e}")
+    try:
+        with f:
+            f.write(data)
+    except OSError as e:
+        path.unlink(missing_ok=True)
+        sys.exit(f"--write: cannot write {path}: {e}")
+
+
+def finite(text):
+    x = float(text)
+    if not math.isfinite(x):
+        raise argparse.ArgumentTypeError("give a number")
+    return x
+
+
+finite.__name__ = "number"
+
+
+def positive(least):
+    def check(text):
+        n = int(text)
+        if n < least:
+            raise argparse.ArgumentTypeError(f"give {least} or more")
+        return n
+    check.__name__ = "whole number"  # argparse names the type in its error: "invalid whole number value"
+    return check
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("reference", type=Path)
+    p.add_argument("--config", type=Path, help="wingman config.json: gives tts.url, tts.rate and tts.request")
+    p.add_argument("--url", help="TTS server, for example http://127.0.0.1:18251")
+    p.add_argument("--rate", type=positive(1), help="sample rate of the PCM of the server (default 24000)")
+    p.add_argument("--target", type=finite, default=-22.0, help="output loudness in LUFS (default -22)")
+    p.add_argument("--text", action="append", help="a test text in the language of the replies; repeat it")
+    p.add_argument("--takes", type=positive(1), default=2, help="takes of each text (default 2)")
+    p.add_argument("--rounds", type=positive(0), default=5, help="steps of -3 dB on the reference, at most (default 5)")
+    p.add_argument("--write", type=Path, help="write the reference with its new gain here (a new file name)")
+    a = p.parse_args()
+
+    try:
+        tts = json.loads(a.config.read_text())["tts"] if a.config else {}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"--config: cannot read tts from {a.config} ({type(e).__name__}: {e})")
+    if not isinstance(tts, dict) or not isinstance(tts.get("request") or {}, dict):
+        sys.exit(f"--config: tts and tts.request in {a.config} must be JSON objects")
+    if tts.get("rate") is not None and (type(tts["rate"]) is not int or tts["rate"] < 1):
+        sys.exit(f"--config: tts.rate in {a.config} must be a whole number of Hz")
+    if not shutil.which("ffmpeg"):
+        sys.exit("ffmpeg is not on PATH: the script measures the loudness with it")
+    cfg = {"url": a.url or tts.get("url"), "rate": a.rate or tts.get("rate") or 24000, "request": tts.get("request") or {}}
+    if not cfg["url"]:
+        sys.exit(f"--config: {a.config} has no tts.url; give it, or give --url" if a.config else "give --url or --config")
+    if not isinstance(cfg["url"], str) or not cfg["url"].startswith(("http://", "https://")):
+        sys.exit(f"the TTS url (tts.url or --url) {cfg['url']!r} must be text that starts with http:// or https://")
+    try:
+        urllib.request.Request(cfg["url"])  # parses the host: "http://[::1" ends here, not inside a request
+    except ValueError as e:
+        sys.exit(f"the TTS url {cfg['url']!r} cannot be read: {e}")
+    # Check --write before the first request: a calibration takes minutes.
+    if a.write and a.write.resolve() == a.reference.resolve():
+        sys.exit("--write: give a new file name; wingman does not read a new recording at the same path again")
+    if a.write and a.write.exists():
+        sys.exit(f"--write: {a.write} exists; give a new file name")
+    if a.write and not a.write.parent.is_dir():
+        sys.exit(f"--write: the folder {a.write.parent} does not exist")
+    if a.write and not os.access(a.write.parent, os.W_OK):
+        sys.exit(f"--write: the folder {a.write.parent} cannot be written")
+    texts = a.text or TEXTS
+
+    for note in check_reference(a.reference):
+        print(f"warning: {a.reference.name}: {note}")
+    # The server, ffmpeg and --write report their own errors; an error left here is in the work folder.
+    try:
+        with tempfile.TemporaryDirectory(prefix="wingman-calibrate-") as tmp:
+            calibrate(a, cfg, texts, Path(tmp))
+    except OSError as e:
+        sys.exit(f"cannot use a work file in {tempfile.gettempdir()}: {e}")
+
+
+def calibrate(a, cfg, texts, work):
+    ref_gain, ref = 0.0, a.reference
+    for rnd in range(a.rounds + 1):
+        lufs, peak, clipped = measure(cfg, ref, texts, a.takes, work, f"r{rnd}")
+        print(f"reference gain {ref_gain:+.0f} dB: output {lufs:.1f} LUFS, true peak {peak:+.1f} dBTP, clipped samples (median) {clipped:g}")
+        if clipped == 0 or rnd == a.rounds:
+            break
+        ref_gain -= 3.0
+        ref = work / f"ref{ref_gain:+.0f}.wav"
+        ffmpeg("-y", "-i", str(a.reference), "-af", f"volume={ref_gain}dB", "-c:a", "pcm_s16le", str(ref))
+    if clipped:
+        print(f"warning: the output still clips at a reference gain of {ref_gain:+.0f} dB")
+    if ref_gain and not a.write:
+        why = "and the output still clips" if clipped else "so the output does not clip"
+        sys.exit(f"the reference needs a gain of {ref_gain:+.0f} dB, {why}: run again with --write <new reference.wav>")
+
+    gain_db, held = gain_for(lufs, peak, a.target)
+    if not GAIN_RANGE[0] <= gain_db <= GAIN_RANGE[1]:
+        sys.exit(f"gain_db would be {gain_db:+.1f} dB, and wingman takes only -60 to +40 dB: "
+                 f"the output ({lufs:.1f} LUFS) is too far from the target ({a.target:g} LUFS)")
+    if held:
+        print(f"note: gain_db is held at {gain_db:+.1f} dB, so that the true peak stays at {CEILING_DBTP:.0f} dBTP; the output is below {a.target:g} LUFS")
+    ref_wav = str(a.reference.resolve())
+    if ref_gain:
+        write_new(a.write, ref.read_bytes())
+        ref_wav = str(a.write.resolve())
+    print(json.dumps({"ref_wav": ref_wav, "gain_db": gain_db}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
