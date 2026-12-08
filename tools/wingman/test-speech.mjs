@@ -9,6 +9,8 @@
 // - a server that is not up yet is tried again until tts.wait has passed;
 // - an HTTP error, a stalled stream or a stream cut before its end is reported, and the next text is still said;
 // - the warm-up texts are said first, their audio goes to no listener, and a stop does not drop them;
+// - tts.gain_db scales each sample, rounds it, and clips it to the 16-bit range; a gain of 0 dB keeps the bytes;
+//   the client refuses a gain_db that is not a number;
 // - an idle stream gets silence, and only when it is idle; the listener gets the rate of the server in a header,
 //   and bytes at once;
 // - pauses() counts the times the page runs out of audio, as the page plays the stream: one clock across texts,
@@ -41,8 +43,12 @@ async function until(ok, what, ms = 3000) {
 // 'delayed' -> 150 ms of nothing, then a chunk. 'long' -> 0.3 s of audio (at 24000 Hz) at once.
 // 'leadzero' -> 0.1 s of exact zeros, 10 ms later a chunk.
 // 'zeros' -> a chunk, 10 ms later 0.2 s of exact zeros (a chunk of its own), 150 ms of nothing, a chunk.
+// 'tone' -> the samples of TONE, the first chunk ends inside a sample.
 // Any other text -> PCM of the text's bytes in three uneven chunks (the first one ends inside a sample).
 const requests = []
+const TONE = [1000, -1000, 30000, -30000, 32767, -32768, 1, 0]
+const int16 = xs => { const b = Buffer.alloc(2 * xs.length); xs.forEach((x, i) => b.writeInt16LE(x, 2 * i)); return b }
+const samples = b => Array.from({ length: b.length / 2 }, (_, i) => b.readInt16LE(2 * i))
 const pcmOf = text => Buffer.from(Array.from(Buffer.from(text), b => [b, 1]).flat())  // 2 bytes per character
 function handler(req, res) {
   let raw = ''
@@ -67,7 +73,7 @@ function handler(req, res) {
     if (t === 'zeros') { res.write(Buffer.alloc(200, 1)); await sleep(10); res.write(Buffer.alloc(2 * 4800)); await sleep(150); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
     if (t === 'long') { res.write(Buffer.alloc(2 * 7200, 1)); rec.done = true; res.end(); return }
     if (t === 'slow') { const i = setInterval(() => res.write(Buffer.alloc(200, 1)), 50); res.on('close', () => clearInterval(i)); return }
-    const pcm = pcmOf(t)
+    const pcm = t === 'tone' ? int16(TONE) : pcmOf(t)
     for (const part of [pcm.subarray(0, 3), pcm.subarray(3, 6), pcm.subarray(6)]) { res.write(part); await sleep(5) }
     rec.done = true
     res.end()
@@ -115,6 +121,29 @@ try {
     assert.equal(b.body.input, 'world')
     s.close()
   }
+
+  // --- tts.gain_db: each sample is scaled, rounded, and clipped to the 16-bit range
+  for (const [gainDb, want] of [
+    [-6, TONE.map(x => Math.round(x * 10 ** (-6 / 20)))],
+    [6, [1995, -1995, 32767, -32768, 32767, -32768, 2, 0]],
+    [0, TONE],
+  ]) {
+    const s = make({ gain_db: gainDb })
+    const l = new Listener()
+    s.listen(l)
+    s.say('tone')
+    await until(() => l.audio.length === 2 * TONE.length, `the tone arrives with a gain of ${gainDb} dB`)
+    assert.deepEqual(samples(l.audio), want, `gain ${gainDb} dB`)
+    assert.ok(l.chunks.every(c => c.length % 2 === 0), 'every write holds whole samples')
+    s.close()
+  }
+
+  // The client refuses a gain that is not a number: a daemon that starts again without a reload gives the session
+  // a config that no check has read, and a gain of NaN plays silence with no error.
+  for (const bad of ['loud', '-6 dB', '-6']) assert.throws(() => make({ gain_db: bad }), /tts\.gain_db is not a number/, `gain_db ${bad}`)
+  // A gain of 1e5 dB is Infinity, and one of -1000 dB is 0: both play silence.
+  for (const bad of [1e5, -1000, 40.1, -60.1]) assert.throws(() => make({ gain_db: bad }), /tts\.gain_db .* -60 to \+40 dB/, `gain_db ${bad}`)
+  for (const good of [-60, 40]) make({ gain_db: good }).close()
 
   // --- "stream": null in tts.request leaves the field out (speech.cpp refuses a field that it does not know)
   {

@@ -26,7 +26,7 @@ import readline from 'node:readline'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream'
-import { openaiSpeech, serverClients } from './speech.mjs'
+import { gainProblem, openaiSpeech, serverClients } from './speech.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.dirname(HERE)
@@ -559,7 +559,9 @@ async function start(on) {
   try { cfg = readConfig() } catch (e) { throw new Error(`wingman is not configured: cannot read ${CONFIG} (${e.message}). Run /wingman:init.`) }
   const missing = missingKeys(cfg)
   if (missing.length) throw new Error(`wingman is not configured: ${missing.join(', ')} missing in ${CONFIG}. Run /wingman:init.`)
-  if (cfg.tts.api != null && cfg.tts.api !== 'openai') throw new Error(`tts.api in ${CONFIG} is "${cfg.tts.api}": leave it out for the /say contract, or set "openai". See references/backends.md.`)
+  // The same checks as a reload: a config that a reload refuses must not start either (a gain_db of "loud": a silent page).
+  const problem = configProblem(cfg)
+  if (problem) throw new Error(`${CONFIG} is not valid: ${problem}. See references/backends.md.`)
   language = cfg.language || 'English'
   const also = on ? address(on) : null
 
@@ -636,7 +638,7 @@ function configProblem(cfg) {
     try { fs.accessSync(cfg.tts.ref_wav, fs.constants.R_OK) } catch (e) { return `tts.ref_wav cannot be read (${e.code})` }
     if (!fs.statSync(cfg.tts.ref_wav).isFile()) return 'tts.ref_wav is not a file'
   }
-  return null
+  return gainProblem(cfg.tts.gain_db)
 }
 
 // What the running TTS backend says it can do. The agent changes the voice or the language only within it.
