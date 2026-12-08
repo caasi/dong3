@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 7
+const DAEMON_VERSION = 8
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -179,10 +179,25 @@ async function answers(url) {
 const watched = {}
 const watch = (name, pgid) => { watched[name] = { pgid, restarts: watched[name]?.restarts ?? [] } }
 
+// A reload (rules 13 and 14, checked with the TLA+ model tools/wingman/tla/Reload.tla, #125): it waits until each ensure in
+// flight ends, and while it runs, a register and a restart timer start no ensure. Without either rule, an ensure
+// that read the old command before the switch starts the old backend again, and the new one cannot bind the port.
+let reloading = null  // a promise while a reload runs
+let inflight = 0, settledWaiters = []
+const settled = () => inflight ? new Promise(r => settledWaiters.push(r)) : Promise.resolve()
+async function counted(name) {
+  inflight++
+  try { return await ensureNow(name) } finally { if (!--inflight) for (const w of settledWaiters.splice(0)) w() }
+}
+async function ensure(name) {
+  while (reloading) await reloading  // rule 14
+  return counted(name)
+}
+
 // Everything after the await is synchronous, and spawn() returns only after the exec of the
 // child (measured: ps shows the new command line at once). So two sessions that register together
 // start a backend once, and the scan of the exit sees every backend that an ensure started.
-async function ensure(name) {
+async function ensureNow(name) {
   const args = cfg[name]?.command?.length ? cfg[name].command.map(expand) : null
   if (!args) return null
   const up = await answers(cfg[name].url)
@@ -211,8 +226,7 @@ const alive = pgid => { try { process.kill(-pgid, 0); return true } catch { retu
 
 // Rule 12: every process group whose command line matches, also one that a person started by hand.
 // The whole group: a launcher such as uv runs the backend as its child.
-async function stopBackends() {
-  const want = BACKENDS.map(commandLine).filter(Boolean)
+async function stopBackends(want = BACKENDS.map(commandLine).filter(Boolean)) {
   const all = procs(), own = all.find(p => p.pid === process.pid)?.pgid
   const groups = new Set(all.filter(p => want.includes(p.args)).map(p => p.pgid))
   await Promise.all([...groups].filter(g => g > 1 && g !== own).map(async g => {
@@ -246,6 +260,60 @@ setInterval(() => {
   if (exiting) return
   for (const [name, w] of Object.entries(watched)) if (!w.pending && !alive(w.pgid)) restart(name, w)
 }, 1000)
+
+// --- reload (#125): apply a changed config.json while the sessions run
+
+// What a reload changes: the keys that differ, the backends whose command changed, and whether the port, the
+// address or the certificate changed. Those need a full restart: this daemon exits, and the next one reads config.json.
+function plan(next) {
+  const changed = [], keys = new Set([...Object.keys(cfg), ...Object.keys(next)])
+  for (const k of [...keys].sort()) {
+    const a = cfg[k], b = next[k]
+    if (JSON.stringify(a) === JSON.stringify(b)) continue
+    const plain = o => o && typeof o === 'object' && !Array.isArray(o)
+    if (BACKENDS.includes(k) && plain(a) && plain(b)) {
+      for (const sub of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+        if (JSON.stringify(a[sub]) !== JSON.stringify(b[sub])) changed.push(`${k}.${sub}`)
+      }
+    } else changed.push(k)
+  }
+  const cmdOf = (c, name) => c[name]?.command?.length ? c[name].command.map(expand).join(' ') : null
+  const restart = BACKENDS.filter(n => cmdOf(cfg, n) !== cmdOf(next, n))
+  const full = ['host', 'port', 'tls'].some(k => JSON.stringify(cfg[k]) !== JSON.stringify(next[k]))
+  return { changed, restart, full }
+}
+
+async function reload(apply) {
+  const read = () => JSON.parse(fs.readFileSync(path.join(DATA, 'config.json'), 'utf8'))
+  if (!apply) return plan(read())
+  while (reloading) await reloading  // one reload at a time
+  let done
+  reloading = new Promise(r => { done = r })
+  try {
+    const next = read(), p = plan(next)
+    if (p.full) {
+      log('reload: full restart')
+      return { ...p, applied: true, notes: [] }  // the connection exits the daemon after it wrote this answer
+    }
+    await settled()  // rule 13
+    // An error ends one step, not the apply: the daemon and the sessions keep one config, and the answer names it.
+    const notes = [], attempt = async (what, f) => { try { return await f() } catch (e) { notes.push(`${what}: ${e.message}`) } }
+    for (const name of p.restart) {
+      delete watched[name]  // its end is not a crash
+      const old = commandLine(name)
+      if (old) await attempt(`${name}: stop`, () => stopBackends([old]))
+    }
+    cfg = next
+    for (const c of conns) if (c.registered) c.write(line({ cfg }))  // each session follows the new config
+    // Every backend, not only the restarted ones: a backend that did not start before starts now, also with no change.
+    for (const name of BACKENDS) { const n = await attempt(name, () => counted(name)); if (n) notes.push(n) }
+    if (p.changed.length) log(`reload: ${p.changed.join(', ')}${p.restart.length ? `; restarted ${p.restart.join(', ')}` : ''}`)
+    return { ...p, applied: true, notes }
+  } finally {
+    reloading = null
+    done()
+  }
+}
 
 // --- the control socket
 
@@ -298,6 +366,15 @@ function connection(c) {
       if (!c.destroyed) c.write(line({ served: served(id, m.serve), notes: err ? [err] : [] }))
       return
     }
+    if (m.reload && ids.length) {  // a running session asks: 'check' or 'apply'
+      let answer
+      try { answer = await reload(m.reload === 'apply') } catch (e) { answer = { error: e.message } }
+      // A full restart: exit only after the answer is out. exit() destroys the connections, also unsent data.
+      const full = answer.applied && answer.full
+      if (!c.destroyed) c.write(line({ reload: answer }), () => { if (full) exit() })
+      else if (full) exit()
+      return
+    }
     if (!m.register) return
     const { id, sock } = m.register
     if (!/^[0-9a-f]{12}$/.test(id) || sock !== path.join(SESSIONS, `${id}.sock`)) {
@@ -306,12 +383,14 @@ function connection(c) {
     }
     routes.set(id, sock)
     ids.push(id)
-    c.registered = true
     log(`session ${id}: registered (version ${m.register.version})`)
     const { also } = m.register, alsoErr = also ? await serveAlso(id, also) : null
     const notes = [...(alsoErr ? [alsoErr] : []), ...await ensureAll()]
     // cert: the certificate that this daemon serves; the file can be newer (init ran while the daemon runs)
     if (!c.destroyed) c.write(line({ ok: true, version: DAEMON_VERSION, cfg, cert: cert.toString(), notes, also: also ? served(id, also) : null }))
+    // Only after the reply: the session reads the first line after its register as the reply. A config of a reload
+    // or a note that came first would refuse the session. ensureAll waits while a reload runs (rule 14).
+    c.registered = true
   })
   c.on('close', () => {
     conns.delete(c)

@@ -59,6 +59,7 @@ The configuration value `tts.url` is the base URL. wingman adds the paths below.
 | `POST <tts_url>/say?s=<id>&speed=<number>` | The same | The same, at this speech rate (1.0 is normal) |
 | `GET <tts_url>/audio?s=<id>` | none | `200`, a stream that does not end: 16-bit little-endian PCM, 24 kHz, mono. Only the speech of this session. |
 | `POST <tts_url>/stop?s=<id>` | none | `204`. Stop the current speech of this session and clear its queue. |
+| `GET <tts_url>/voices` | none | Optional. `200` with JSON: `{"voices": [{"name": "...", "languages": ["English"]}]}`. The voices and the languages that this backend can speak. |
 
 - Send the audio of a session only to the `GET /audio` streams of that session. Each open stream of the session gets the same audio. wingman opens one stream for each open page.
 - `POST /stop` changes only its own session. The speech of other sessions continues.
@@ -66,6 +67,7 @@ The configuration value `tts.url` is the base URL. wingman adds the paths below.
 - When there is nothing to say, send silence (zero samples) at least every 15 seconds. Without data, a proxy or a browser can close the stream. The page ignores blocks of silence.
 - `POST /stop` is for barge-in: the user started to speak while the page played speech.
 - wingman sends `/say` without `speed`. The backend uses its own default rate.
+- `GET /voices` is for `/wingman:reload`: the agent changes the voice or the language only within this list. Without it, `/wingman:reload` uses `tts.languages` of `config.json`. The example `tts.py` answers it with `--voice-name` and `--languages`.
 
 Note: a backend that ignores `s` sends the speech of every session to every page. It works for one session at a time.
 
@@ -92,6 +94,8 @@ Set `tts.api` to `"openai"` in `config.json` to use a server with an OpenAI-comp
 | `tts.warm_up` | Texts that the session sends first, when it starts. Their audio is not played. Give one text for each language of the replies. |
 | `tts.command` | Optional, as for each backend: the command that starts the server. |
 
+`/wingman:reload` reads `GET /v1/audio/voices` when the server has it (vLLM-Omni has it). The list has no languages: give them in `tts.languages`. A new `tts.ref_wav` or a new voice in `tts.request` restarts nothing: each session makes a new speech client. A session makes a new speech client only when the `tts` object changed: a new recording at the same `tts.ref_wav` path is not read again. Give the new recording a new file name.
+
 Each request asks for a raw PCM stream: `"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`, and the text in `input`. These fields replace the same fields of `tts.request`, except `"stream": null`.
 
 - Each session sends its texts one at a time, in order.
@@ -99,7 +103,7 @@ Each request asks for a raw PCM stream: `"stream": true`, `"stream_format": "aud
 - A barge-in drops the texts of the replies in the queue of the session and closes the open request of a reply. The server sees the closed connection. The `tts.warm_up` texts stay in the queue.
 - When nothing is sent for 15 seconds, the session sends 10 ms of silence to the page. This keeps the stream of the page open.
 - These errors stop only the current text: an HTTP error, a refused connection after `tts.wait`, no data for `tts.timeout` seconds, and a stream that the server closes before its end. The page shows the error, and the session sends the next text.
-- The session reads `tts.ref_wav` when it starts. A change of the file applies at the next start.
+- The session reads `tts.ref_wav` when it starts. A change of the file applies at the next start, or after `/wingman:reload` with a new path.
 - When the wingman daemon starts again, the session uses the `tts` keys that the new daemon read from `config.json`. If they changed, the session reads `tts.ref_wav` again.
 
 Note: each session sends its requests on its own. When two sessions speak at the same time, the server gets two requests at the same time. The delay in this case is not measured.

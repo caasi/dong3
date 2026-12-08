@@ -55,6 +55,7 @@ const server = http.createServer((req, res) => {
   if (mode === 'asr') { let b = ''; req.on('data', c => b += c).on('end', () => b === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' ? 'hello' : '')); return }
   if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
   if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio })); return }
+  if (u.pathname === '/voices') { res.end(JSON.stringify({ voices: [{ name: 'fake', languages: ['English'] }] })); return }
   if (u.pathname === '/mode') { modes[u.searchParams.get('s')] = u.searchParams.get('audio'); res.writeHead(204).end(); return }
   if (u.pathname === '/audio') {
     const s = u.searchParams.get('s'), m = modes[s]; delete modes[s]
@@ -138,7 +139,7 @@ function sse(url) {
 // title: the session title in a fake transcript. The test's own Claude Code session and tmux pane must not leak in.
 function session(cwd, server = path.join(PLUGIN, 'server/voice.mjs'), title) {
   fs.mkdirSync(cwd, { recursive: true })
-  const env = { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude') }
+  const env = { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200', WINGMAN_RELINK_MS: '4000', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude') }
   delete env.CLAUDE_CODE_SESSION_ID; delete env.TMUX_PANE; delete env.TMUX
   if (title) {
     env.CLAUDE_CODE_SESSION_ID = `sid-${path.basename(cwd)}`
@@ -698,6 +699,7 @@ try {
   // the page gets its PCM with the rate in a header, and a barge-in closes the open request.
   const speechReqs = []
   const speechServer = http.createServer((req, res) => {
+    if (req.url === '/v1/audio/voices') { res.end(JSON.stringify({ voices: ['default'], uploaded_voices: [{ name: 'up1' }] })); return }
     let raw = ''
     req.on('data', c => raw += c).on('end', () => {
       const rec = { path: req.url, body: JSON.parse(raw), closed: false }
@@ -715,6 +717,9 @@ try {
   assert.match(nope.content[0].text, /tts\.api/, 'the error names tts.api')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { api: 'openai', url: speechUrl, rate: 22050, request: { voice: 'v' } } }))
   const [, idO, tokO] = URL_RE.exec((await d.call('start')).content[0].text)
+  const capsO = (await d.call('reload')).content[0].text
+  assert.match(capsO, /^TTS voices on the server: up1\. Built-in names: default\.$/m, capsO)
+  assert.match(capsO, /^TTS languages: not given/m, capsO)
   fs.writeFileSync(cfgPath, cfgText)
   const auO = { headers: null, bytes: [] }
   auO.req = https.get(`${base}/${idO}/audio?t=${tokO}`, { ca: CA }, res => { auO.headers = res.headers; res.on('data', c => auO.bytes.push(...c)) })
@@ -726,6 +731,12 @@ try {
   assert.deepEqual(speechReqs.map(r => [r.path, r.body.input, r.body.voice, r.body.response_format]), [['/v1/audio/speech', 'hello', 'v', 'pcm']])
   assert.ok(!(await d.call('reply', { text: 'x', speech: 'slow' })).isError)
   await until('the slow speech starts', () => speechReqs.length === 2)
+  // A reload that does not change tts keeps the speech client: the speech goes on.
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, language: 'Japanese', tts: { api: 'openai', url: speechUrl, rate: 22050, request: { voice: 'v' } } }))
+  assert.ok(!(await d.call('reload', { apply: true })).isError)
+  fs.writeFileSync(cfgPath, cfgText)
+  await sleep(500)
+  assert.equal(speechReqs[1].closed, false, 'a reload of the language does not end the speech')
   assert.equal((await request(`${base}/${idO}/stop?t=${tokO}`, { method: 'POST' })).status, 204)
   await until('the barge-in closes the open request', () => speechReqs[1].closed, 3000)
   auO.req.destroy()
@@ -745,6 +756,159 @@ try {
   speechServer.close()
   await daemonGone('after tts.api openai')
   console.log('ok: tts.api "openai": the speech goes to the server, the page gets the rate, a barge-in closes the request; a daemon restart with a changed config changes it')
+
+  // reload (#125): the daemon applies a changed config.json while the sessions run. Only a backend whose command
+  // changed starts again; the id and the token stay. A check changes nothing.
+  const asrsOf = cmd => procs().filter(p => p.args === cmd.join(' ')).map(p => p.pid)
+  const [, idL, tokL] = URL_RE.exec((await d.call('start')).content[0].text)
+  assert.ok(!(await b.call('start')).isError)
+  await until('the ASR backend runs', async () => asrs().length === 1 && await listening(asrPort))
+  const asr0 = asrs()[0]
+  assert.match((await d.call('reload')).content[0].text, /^No change in /, 'a reload with no change')
+  const asrCmd2 = backend('asr', asrPort, '200')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, language: 'Japanese', asr: { ...cfg.asr, command: asrCmd2 } }))
+  const check = (await d.call('reload')).content[0].text
+  assert.match(check, /^Changes in .*: asr\.command, language\.$/m, check)
+  assert.match(check, /^Restarts: asr\.$/m, check)
+  assert.match(check, /apply: true/, check)
+  assert.match(check, /^TTS voice: fake \(English\)\.$/m, 'the check gives what the TTS backend can do')
+  assert.match(check, /^Warning: the running TTS backend does not list Japanese\./m, 'a language that the backend does not list')
+  assert.match(check, /^TTS languages: English \(from the backend\)\.$/m, 'the check names where the languages come from')
+  await sleep(300)
+  assert.deepEqual(asrs(), [asr0], 'a check changes nothing')
+  const applied = await d.call('reload', { apply: true })
+  assert.ok(!applied.isError, applied.content[0].text)
+  assert.match(applied.content[0].text, /^Spoken language: Japanese\.$/m, applied.content[0].text)
+  await until('the new ASR backend runs and the old one is gone', async () => asrsOf(asrCmd2).length === 1 && !asrs().length && await listening(asrPort))
+  assert.equal(await status(`${base}/${idL}/?t=${tokL}`), 200, 'the URL of the session stays valid')
+  assert.equal((await request(`${base}/${idL}/utt?t=${tokL}`, { method: 'POST', body: 'RIFF' })).status, 204, '/utt works after the reload')
+  const watched2 = asrsOf(asrCmd2)[0]
+  process.kill(watched2, 'SIGKILL')
+  await until('the daemon watches the new backend: it starts it again with the new command', () => asrsOf(asrCmd2).length === 1 && asrsOf(asrCmd2)[0] !== watched2)
+  console.log('ok: reload restarts only the backend whose command changed; a check changes nothing; the URL stays')
+
+  // The race of the TLA+ model (tools/wingman/tla/Reload.tla, #125): during a reload, the watcher restarts the backend and a session
+  // registers. The backend of the new config must run at the end, and the daemon must watch it.
+  // Limit: a smoke test. It passed 3 times out of 3 with rules 13 and 14 of daemon.mjs removed: the window of the
+  // model (an ensure that reads the old command before the switch and resumes after it) is too short to hit here.
+  // test-reload-model.sh checks the two rules in the model.
+  fs.writeFileSync(cfgPath, cfgText)
+  process.kill(asrsOf(asrCmd2)[0], 'SIGKILL')  // the watcher schedules a restart with the command of asrCmd2
+  const [raced, joined] = await Promise.all([d.call('reload', { apply: true }), e.call('start')])
+  assert.ok(!raced.isError, raced.content[0].text)
+  assert.ok(!joined.isError, joined.content[0].text)
+  await until('the ASR backend of the config runs', async () => asrs().length === 1 && !asrsOf(asrCmd2).length && await listening(asrPort))
+  await sleep(1500)
+  assert.equal(asrs().length, 1, 'the backend of the config still runs')
+  assert.deepEqual(asrsOf(asrCmd2), [], 'the backend of the old config does not come back')
+  const asrR = asrs()[0]
+  process.kill(asrR, 'SIGKILL')
+  await until('the daemon watches the backend after the race', () => asrs().length === 1 && asrs()[0] !== asrR)
+  console.log('ok: a reload during a restart of the watcher and a register ends with the backend of the config')
+
+  // A session that registers while an apply runs (#125 review): the daemon answers its register before it sends
+  // the new config to it. The old backend takes 1.5 s to end on SIGTERM, so the start below arrives inside the apply.
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { ...cfg.asr, command: asrCmd2 } }))
+  const g = session(path.join(tmp, 'proj-gamma2'))
+  all.push(g)
+  const [held, inside] = await Promise.all([d.call('reload', { apply: true }), sleep(300).then(() => g.call('start'))])
+  assert.ok(!held.isError, held.content[0].text)
+  assert.ok(!inside.isError, `a start during an apply: ${inside.content[0].text}`)
+  const [, idI, tokI] = URL_RE.exec(inside.content[0].text)
+  assert.equal(await status(`${base}/${idI}/?t=${tokI}`), 200, 'the page of the session that started during the apply')
+  fs.writeFileSync(cfgPath, cfgText)
+  console.log('ok: a session that starts during an apply gets its register reply')
+
+  // A config that start refuses: a check names the problem, an apply refuses it and stops nothing.
+  const asrNow = asrsOf(asrCmd2)
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { command: cfg.asr.command } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: asr\.url missing\. A reload with apply refuses it\./)
+  const badApply = await d.call('reload', { apply: true })
+  assert.equal(badApply.isError, true, 'an apply of a config that start refuses')
+  assert.match(badApply.content[0].text, /asr\.url missing\. Nothing was applied\./)
+  await sleep(300)
+  assert.deepEqual(asrsOf(asrCmd2), asrNow, 'the refused apply stopped nothing')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, ref_wav: tmp } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.ref_wav is not a file\./, 'a directory as ref_wav')
+  console.log('ok: a reload refuses a config that start refuses')
+
+  // An error in one step of an apply: the apply goes on and names the error. A later reload starts the backend.
+  fs.writeFileSync(cfgPath, cfgText)
+  const asrLog = path.join(DATA, 'asr.log')
+  fs.renameSync(asrLog, `${asrLog}.keep`)
+  fs.mkdirSync(asrLog)  // the daemon cannot open the log of the new backend: EISDIR
+  const broken = await d.call('reload', { apply: true })
+  assert.ok(!broken.isError, broken.content[0].text)
+  assert.match(broken.content[0].text, /^Applied: asr\.command\.$/m, broken.content[0].text)
+  assert.match(broken.content[0].text, /^asr: EISDIR/m, broken.content[0].text)
+  assert.deepEqual([asrs(), asrsOf(asrCmd2)], [[], []], 'no ASR backend runs')
+  fs.rmdirSync(asrLog)
+  fs.renameSync(`${asrLog}.keep`, asrLog)
+  const healed = (await d.call('reload', { apply: true })).content[0].text
+  assert.match(healed, /^No change in .*\.$/m, healed)
+  assert.match(healed, /^asr: started/m, 'a reload with no change starts the backend that did not start')
+  assert.match(healed, /^Spoken language: English\.$/m, 'an apply with no change gives the spoken language too')
+  await until('the ASR backend runs again', async () => asrs().length === 1 && await listening(asrPort))
+  console.log('ok: an error in an apply is named; a later reload starts the backend')
+
+  // Two reload calls at the same time in one session (#125 review round 5): each gets its own answer.
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, language: 'German' }))
+  const tP = Date.now()
+  const [pCheck, pApply] = await Promise.all([d.call('reload'), d.call('reload', { apply: true })])
+  assert.ok(Date.now() - tP < 10000, `two reload calls took ${Date.now() - tP} ms`)
+  assert.match(pCheck.content[0].text, /^Changes in .*: language\.$/m, pCheck.content[0].text)
+  assert.match(pApply.content[0].text, /^Applied: language\.$/m, pApply.content[0].text)
+  fs.writeFileSync(cfgPath, cfgText)
+  assert.match((await d.call('reload', { apply: true })).content[0].text, /^Applied: language\.$/m)
+  console.log('ok: two reload calls at the same time each get their own answer')
+
+  // A reload while the daemon starts again: an answer at once, not after the timeout.
+  const [dK] = daemons()
+  process.kill(dK, 'SIGKILL')
+  const tK = Date.now(), during = await d.call('reload')
+  assert.ok(Date.now() - tK < 10000, `a reload during a daemon restart took ${Date.now() - tK} ms`)
+  if (during.isError) assert.match(during.content[0].text, /starting again\. Try the reload again/)
+  await until('the sessions register again', async () => daemons().length === 1 && (await hello())?.sessions === 4)
+  console.log('ok: a reload while the daemon starts again answers at once')
+
+  // A full restart whose next daemon does not come back: the result says so, not a URL that does not work.
+  const blocker = net.createServer().listen(0, '127.0.0.1')
+  await new Promise(resolve => blocker.on('listening', resolve))
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, port: blocker.address().port }))
+  // Session g runs it, and stops while a second reload waits in its queue: the queued call fails cleanly,
+  // and the server of g keeps running.
+  const stuckP = g.call('reload', { apply: true })
+  await sleep(300)
+  const queuedP = Promise.race([g.call('reload'), sleep(10000).then(() => null)])
+  await sleep(300)
+  assert.ok(!(await g.call('stop')).isError)
+  const [stuck, queued] = await Promise.all([stuckP, queuedP])
+  assert.ok(queued, 'the queued reload after a stop answers')
+  assert.equal(queued.isError, true)
+  assert.match(queued.content[0].text, /wingman is not running/, queued.content[0].text)
+  await sleep(500)
+  assert.equal(g.child.exitCode, null, 'the server of g still runs')
+  assert.ok(!stuck.isError, stuck.content[0].text)
+  assert.match(stuck.content[0].text, /^Full restart: the daemon did not come back within 4 seconds\./m, stuck.content[0].text)
+  assert.doesNotMatch(stuck.content[0].text, /The URL of this page is/)
+  fs.writeFileSync(cfgPath, cfgText)
+  blocker.close()
+  await until('the sessions register again on the port of the config', async () => daemons().length === 1 && (await hello())?.sessions === 3, 20000)
+  console.log('ok: a full restart that does not come back says so')
+
+  // host, port or tls: a full restart. The id and the token stay; the URL changes to the new port.
+  const port2 = await freePort()
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, port: port2 }))
+  const full = (await d.call('reload')).content[0].text
+  assert.match(full, /^Full restart:/m, full)
+  const moved = await d.call('reload', { apply: true })
+  assert.ok(!moved.isError, moved.content[0].text)
+  assert.ok(moved.content[0].text.includes(`https://127.0.0.1:${port2}/${idL}/?t=${tokL}`), moved.content[0].text)
+  assert.equal(await status(`https://127.0.0.1:${port2}/${idL}/?t=${tokL}`), 200, 'the page answers on the new port')
+  fs.writeFileSync(cfgPath, cfgText)
+  for (const s of [b, d, e]) assert.ok(!(await s.call('stop')).isError)
+  await daemonGone('after the reloads')
+  console.log('ok: a reload of the port restarts the daemon; the session keeps its id and token on the new URL')
 
   // A signal ends the server: a terminal hangup reaches it, because it shares the process group of claude.
   // With two signals and stdin end together, the cleanup runs once and completes.
