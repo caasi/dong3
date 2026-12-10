@@ -103,6 +103,15 @@ await test('idle until the first view call', async () => {
   assert.equal(await listening(), false, 'the port is free')
 })
 
+await test('two view calls at once share one start', async () => {
+  // The second call comes while the first one waits for the daemon. With on, it also asks the daemon for an address.
+  const [r1, r2] = await Promise.all([a.call('view', { graph: 'g0' }), a.call('view', { graph: 'g0', on: '127.0.0.1' })])
+  assert.ok(!r1.isError, r1.content[0].text)
+  assert.ok(!r2.isError, r2.content[0].text)
+  assert.equal(urlOf(r1), urlOf(r2))
+  assert.equal(await status(urlOf(r1)), 200)
+})
+
 await test('view gives a token-gated URL for the graph', async () => {
   const r = await a.call('view', { graph: 'g1' })
   assert.ok(!r.isError, r.content[0].text)

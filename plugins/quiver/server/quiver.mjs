@@ -227,9 +227,10 @@ function urlOf(r, graph) {
 
 async function view({ graph, on }) {
   if (typeof graph !== 'string' || !GRAPH_ID.test(graph)) throw new Error('graph must be 1 to 64 letters, digits, "_" or "-".')
+  // start() sets running before the daemon answers, so a call in that window must wait for the start too.
   let notes = []
-  if (!running) notes = await (starting ??= start(on).finally(() => { starting = null }))
-  else if (on) notes = await serveMore(running, on)
+  if (starting || !running) notes = await (starting ??= start(on).finally(() => { starting = null }))
+  if (on) notes = [...notes, ...await serveMore(running, on)]
   const r = running, addr = r.also || r.cfg.host
   if (addr !== r.cfg.host && !r.x509.checkIP(addr)) notes.push(`The server certificate does not cover ${addr}: the browser will warn.`)
   return [`The page of graph ${graph}: ${urlOf(r, graph)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
