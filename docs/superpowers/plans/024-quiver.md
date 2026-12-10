@@ -29,7 +29,7 @@ quiver is a Claude Code plugin in this repository. With it, a user and an agent 
 - Each graph has a web page with the graph id in its route, on the LAN or the tailnet.
 - CA: if the user has a local CA, quiver uses it. If not, quiver guides the user to make one.
 - The page draws with WebGL, in 2D first, with a minimap. When the view is zoomed out, the page draws a quotient graph, with more than one level (a kind of LOD). When the view is close, the page shows the names of nodes and edges.
-- The first version uses SQLite, in the plugin folder (see inferred fact 1). Later, quiver can save a graph to Neo4j and other databases.
+- The first version uses SQLite, in `${CLAUDE_PLUGIN_DATA}`. Later, quiver can save a graph to Neo4j and other databases.
 - A graph homomorphism is a first-class object (option b). An edge that points to an edge (option a) comes later.
 - The agent composes actions in an eDSL, not in a new language. Almost every action is `(...args) => Promise<T>` or a lazy form of it. Try generators first, as the do-notation. A group of composed actions is one undo unit (`task`).
 - The daemon has the same lifecycle as the wingman daemon. Copy the wingman daemon. Do not share code with wingman yet.
@@ -91,7 +91,7 @@ Other measured facts:
 
 | # | Fact | How to check | Step |
 |---|---|---|---|
-| 1 | A plugin update replaces `${CLAUDE_PLUGIN_ROOT}`. If this is true, a database in the plugin folder is lost at each update, and `${CLAUDE_PLUGIN_DATA}` is the safe place. The user said "the plugin folder". Ask the user which folder that means. | Plugin documentation, or an update test | 1 |
+| 1 | A plugin update keeps `${CLAUDE_PLUGIN_DATA}` | Plugin documentation, or an update test | 1 |
 | 2 | The Node version on the macOS machine has `node:sqlite` | `node --version` there | 1 |
 | 3 | A plugin can ship npm dependencies in the same way as wingman (`package.json` at the plugin root) | The wingman notes in `CLAUDE.md`, then an install test | 1 |
 | 4 | "GML" is Graph Modelling Language, not Geography Markup Language | The first GML file from the user | 4 |
@@ -148,4 +148,4 @@ Each step names the proposed items that it uses. Ask the user about them before 
 
 ## Spike code
 
-The code of the WebGL page and of the sandbox spike is not in this repository. Whether to keep it here is not decided.
+The code of the WebGL page and of the sandbox spike is not in this repository. A private copy is on the machine of the user. After the implementation, the agent decides whether a part of it comes into this repository (for example, the bench page as a tool in `tools/quiver/`).
