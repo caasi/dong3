@@ -40,16 +40,25 @@ function shader(type, src) {
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s))
   return s
 }
-const P = gl.createProgram()
-gl.attachShader(P, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(P, shader(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(P)
-const U = Object.fromEntries(['scale', 'off', 'size', 'round', 'alpha'].map(n => [n, gl.getUniformLocation(P, n)]))
-gl.useProgram(P); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
-const posBuf = gl.createBuffer(), colBuf = gl.createBuffer(), idxBuf = gl.createBuffer(), vao = gl.createVertexArray()
-gl.bindVertexArray(vao)
-gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
-gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0)
-gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
-gl.bindVertexArray(null)
+// The browser can drop the WebGL context (iOS Safari does it to a page in the background). Every GL
+// object dies with it, so setupGL makes them again when the context comes back, and load() fills the buffers.
+let U, posBuf, colBuf, idxBuf, vao
+function setupGL() {
+  const P = gl.createProgram()
+  gl.attachShader(P, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(P, shader(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(P)
+  U = Object.fromEntries(['scale', 'off', 'size', 'round', 'alpha'].map(n => [n, gl.getUniformLocation(P, n)]))
+  gl.useProgram(P); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+  posBuf = gl.createBuffer(); colBuf = gl.createBuffer(); idxBuf = gl.createBuffer(); vao = gl.createVertexArray()
+  gl.bindVertexArray(vao)
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+  gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
+  gl.bindVertexArray(null)
+}
+setupGL()
+// Without preventDefault the browser never gives the context back.
+cv.addEventListener('webglcontextlost', e => e.preventDefault())
+cv.addEventListener('webglcontextrestored', () => { setupGL(); load(false) })
 
 // --- the graph
 let G = { ids: [], labels: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, bounds: [-1, -1, 1, 1], placed: 0 }
