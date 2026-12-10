@@ -19,6 +19,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import { spawn } from 'node:child_process'
+import { openStore } from './store.mjs'
+import { runCode } from './runtime.mjs'
+import { makeOps, REFERENCE } from './ops.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DATA = process.env.QUIVER_DATA || ''
@@ -43,6 +46,48 @@ const CONFIG_HELP = `${CONFIG} must give host, port and tls.cert, tls.key and tl
   'If the user has no local CA, they can make one with the wingman plugin (bin/wingman-tls) or with openssl.'
 
 let running = null   // { id, token, app, sock, ctl, version, cfg, url, also }
+let runs = Promise.resolve()  // one run at a time in a session: the store has one connection
+const listeners = new Map()  // graph id -> the SSE responses of its open pages
+const viewports = new Map()  // graph id -> the last viewport that a page sent: { x, y, zoom, width, height }
+// What the agent reads when no page shows the graph: no page is open, or the open pages did not fit the view yet.
+const EMPTY_VIEWPORT = Object.freeze({ x: 0, y: 0, zoom: 1, width: 0, height: 0 })
+
+function send(graph, event) {
+  const set = listeners.get(graph)
+  for (const res of set ?? []) res.write(`data: ${JSON.stringify(event)}\n\n`)
+  return set?.size ?? 0
+}
+const sendAll = event => { for (const g of listeners.keys()) send(g, event) }
+
+// The writes of other sessions: a run of this session sends "changed" itself, the commits of the
+// other connections show only in PRAGMA data_version. Checked each second while a page is open.
+// The new rows of other owners in the op log name the graphs that changed (a run of this session sent its own event). An undo removes its row and names none,
+// so a log that lost a row reloads every page. A commit of writer rows only reloads none.
+let watcher = null
+function watchOthers() {
+  if (watcher) return
+  let seen = db().dataVersion(), log = db().logSince(Infinity)
+  watcher = setInterval(() => {
+    if (!listeners.size) return
+    const v = db().dataVersion()
+    if (v === seen) return
+    seen = v
+    const now = db().logSince(log.seq)
+    if (now.n < log.n + now.rows.length) sendAll({ kind: 'changed' })
+    else for (const g of new Set(now.rows.filter(r => r.owner !== SESSION).flatMap(r => r.scopes))) send(g, { kind: 'changed' })
+    log = now
+  }, 1000)
+  watcher.unref()
+}
+
+// The store of this session. Each session has its own connection to the one file of the plugin.
+let store = null
+const SESSION = crypto.randomBytes(6).toString('hex')
+const db = () => store ??= openStore(path.join(DATA, 'quiver.db'), { id: SESSION, pid: process.pid })
+// The pages read on a second connection: it sees only committed data (WAL), so a page never draws the
+// open task of a run, and it does not wait for the run. It never writes, so it holds no claim.
+let readStore = null
+const reader = () => readStore ??= openStore(path.join(DATA, 'quiver.db'), { id: `${SESSION}:read`, pid: process.pid })
 let starting = null  // the first view call in flight: a second call waits for it
 
 // --- the pages of this session. The app listens only on its Unix socket; the daemon strips the /<id> prefix.
@@ -53,16 +98,51 @@ function authorized(url) {
   return t.length === want.length && crypto.timingSafeEqual(t, want)
 }
 
-function handle(req, res) {
+// No X-Frame-Options: a later wingman page can show this page in an iframe.
+// no-referrer: the URL holds the token, and a later script or link must not send it to another site.
+const HEADERS = { 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' }
+
+async function body(req, max) {
+  let size = 0
+  const chunks = []
+  for await (const c of req) { size += c.length; if (size > max) throw new Error('too large'); chunks.push(c) }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function handle(req, res) {
   if (!running) { res.writeHead(404).end(); return }
   const url = new URL(req.url, 'http://x')
   if (!authorized(url)) { res.writeHead(403).end('forbidden'); return }
-  const m = /^\/g\/([^/]+)$/.exec(url.pathname)
-  if (req.method !== 'GET' || !m || !GRAPH_ID.test(m[1])) { res.writeHead(404).end(); return }
-  // No X-Frame-Options: a later wingman page can show this page in an iframe.
-  // no-referrer: the URL holds the token, and a later script or link must not send it to another site.
-  const page = fs.readFileSync(path.join(HERE, 'page.html'), 'utf8').replaceAll('{{GRAPH}}', () => escapeHtml(m[1]))
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' }).end(page)
+  const m = /^\/g\/([^/]+)(\/data|\/events|\/viewport)?$/.exec(url.pathname)
+  if (!m || !GRAPH_ID.test(m[1])) { res.writeHead(404).end(); return }
+  const [, graph, sub = ''] = m, route = `${req.method} ${sub}`
+  if (route === 'GET ') {
+    const page = fs.readFileSync(path.join(HERE, 'page.html'), 'utf8').replaceAll('{{GRAPH}}', () => escapeHtml(graph))
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...HEADERS }).end(page)
+  } else if (route === 'GET /data') {
+    res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(reader().drawData(graph)))
+  } else if (route === 'GET /events') {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', ...HEADERS })
+    res.write(': open\n\n')
+    if (!listeners.has(graph)) listeners.set(graph, new Set())
+    listeners.get(graph).add(res)
+    watchOthers()
+    const ping = setInterval(() => res.write(': ping\n\n'), 15000)
+    req.on('close', () => {
+      clearInterval(ping)
+      const set = listeners.get(graph)
+      set?.delete(res)
+      // No open page: cam.viewport gives the empty viewport again (REFERENCE).
+      if (!set?.size) { listeners.delete(graph); viewports.delete(graph) }
+    })
+  } else if (route === 'POST /viewport') {
+    const v = JSON.parse(await body(req, 1024))
+    // A viewport needs an open page: a late POST after the last page closed must not bring one back.
+    if (!listeners.get(graph)?.size) { res.writeHead(409, HEADERS).end('no open page of this graph'); return }
+    const num = k => typeof v[k] === 'number' && Number.isFinite(v[k]) ? v[k] : null
+    viewports.set(graph, { x: num('x'), y: num('y'), zoom: num('zoom'), width: num('width'), height: num('height') })
+    res.writeHead(204, HEADERS).end()
+  } else res.writeHead(404).end()
 }
 
 // One bad request must not end the server. A request target that is not a URL is 400.
@@ -216,6 +296,10 @@ async function start(on) {
 }
 
 async function stop() {
+  clearInterval(watcher)
+  watcher = null
+  for (const set of listeners.values()) for (const res of set) res.end()
+  listeners.clear()
   if (!running) return
   const r = running
   running = null
@@ -241,11 +325,54 @@ async function view({ graph, on }) {
   return [`The page of graph ${graph}: ${urlOf(r, graph)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
 }
 
+// --- the camera of the pages, for the cam.* ops
+
+function fly(graph, target = {}) {
+  let { x, y, zoom } = target
+  if (target.node != null) {
+    const p = db().positions(graph).find(([id]) => id === target.node)
+    if (!p) throw new Error(`no node ${JSON.stringify(target.node)} in graph ${graph}`)
+    if (p[1] == null) throw new Error(`node ${target.node} has no position: run g.layout first`)
+    ;[, x, y] = p
+  }
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('cam.fly needs {node} or {x, y}')
+  // The page interpolates the zoom on a log scale: 0 or less leaves it with no view.
+  if (zoom != null && !(Number.isFinite(zoom) && zoom > 0)) throw new Error('cam.fly: zoom must be a number above 0')
+  const pages = send(graph, { kind: 'fly', x, y, zoom: zoom ?? null })
+  return pages ? { pages } : { pages, note: `no page of graph ${graph} is open: call view` }
+}
+
+// --- the run tool
+
+const RESULT_MAX = 20000
+const RUN_MS = 120000  // the deadline of a run: the sandbox and the host ops that loop (g.layout)
+
+async function run(code) {
+  const s = db()
+  const ops = makeOps(s, { fly, viewport: graph => viewports.get(graph) ?? EMPTY_VIEWPORT }, { until: Date.now() + RUN_MS })
+  const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
+  const out = await runCode(code, ops, abort, { totalMs: RUN_MS })
+  sendAll({ kind: 'changed' })
+  let text = JSON.stringify(out, null, 1)
+  if (text.length > RESULT_MAX) text = `${text.slice(0, RESULT_MAX)}\n... (cut at ${RESULT_MAX} characters: read less, with limit and offset)`
+  return { text, error: !!out.error }
+}
+
 // --- MCP
 
-const mcp = new Server({ name: 'quiver', version: '0.1.0' }, { capabilities: { tools: {} } })
+// The version of the package, so that the MCP server and the plugin cannot disagree.
+const VERSION = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version
+const mcp = new Server({ name: 'quiver', version: VERSION }, { capabilities: { tools: {} } })
 
 const TOOLS = [{
+  name: 'run',
+  description: `Run eDSL code on the graphs of quiver (a property graph store with pages on the LAN). ${REFERENCE}`,
+  inputSchema: {
+    type: 'object',
+    properties: { code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield g.addGraph(\'G\') })' } },
+    required: ['code'],
+  },
+}, {
   name: 'view',
   description: 'Give the URL of the page that shows a graph. The first call starts the page server of this session.',
   inputSchema: {
@@ -263,6 +390,12 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   try {
     if (req.params.name === 'view') return text(await view(req.params.arguments ?? {}))
+    if (req.params.name === 'run') {
+      const code = req.params.arguments?.code
+      if (typeof code !== 'string') throw new Error('code must be a string')
+      const r = await (runs = runs.then(() => run(code), () => run(code)))
+      return r.error ? { ...text(r.text), isError: true } : text(r.text)
+    }
     throw new Error(`unknown tool: ${req.params.name}`)
   } catch (e) {
     return { ...text(e.message), isError: true }
@@ -273,7 +406,7 @@ await mcp.connect(new StdioServerTransport())
 // Claude Code can end this server without a tool call: MCP over stdio closes stdin first, then sends
 // SIGTERM. Stop, so that the socket and the token do not outlive the session. Once only.
 let ending
-const shutdown = () => ending ??= stop().catch(() => {}).finally(() => process.exit(0))
+const shutdown = () => ending ??= stop().catch(() => {}).finally(() => { try { store?.close() } catch {} try { readStore?.close() } catch {} process.exit(0) })
 process.stdin.on('end', shutdown)
 mcp.onclose = shutdown
 for (const sig of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(sig, shutdown)

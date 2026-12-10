@@ -56,7 +56,16 @@ See [plugins/wingman/skills/wingman/README.md](plugins/wingman/skills/wingman/RE
 
 ### quiver
 
-Explore property graphs together with a Claude Code session. The agent changes the graphs and the camera. You pan and zoom a WebGL page. quiver is in progress, and the plan is in [docs/superpowers/plans/024-quiver.md](docs/superpowers/plans/024-quiver.md). This version has one tool, `view`, which gives the URL of a token-gated page for a graph, on the LAN or the tailnet. Several sessions share one port. The page shows only the id of the graph.
+Explore property graphs together with a Claude Code session. The agent changes the graphs and the camera. You pan and zoom a WebGL page. quiver is a prototype, and the plan is in [docs/superpowers/plans/024-quiver.md](docs/superpowers/plans/024-quiver.md).
+
+It has two tools:
+
+- `run` runs code that the agent writes, in a QuickJS sandbox. The code builds graphs and maps between graphs (homomorphisms) in a SQLite file, imports CSV files, computes a layout, and moves the camera of the page. Each `task` is one unit of undo.
+- `view` gives the URL of a token-gated page for a graph, on the LAN or the tailnet. Several sessions share one port.
+
+The page draws the graph with WebGL2 and reloads after each change, also a change by another session. You can pan and zoom, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
+
+For example, ask the agent: "Import `nodes.csv` and `edges.csv` into a graph, lay it out, and show me the node with the most edges."
 
 quiver uses a local CA that you already have. Write `config.json` in the data folder of the plugin (`~/.claude/plugins/data/quiver-caasi-dong3/`):
 

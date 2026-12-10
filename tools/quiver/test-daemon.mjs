@@ -44,14 +44,22 @@ const listening = () => new Promise(resolve => {
   const c = net.connect(port, '127.0.0.1')
   c.on('connect', () => { c.destroy(); resolve(true) }).on('error', () => resolve(false))
 })
-function request(url) {
+function request(url, { method = 'GET', body: data } = {}) {
   return new Promise((resolve, reject) => {
-    https.get(url, { ca: CA }, res => {
+    https.request(url, { method, ca: CA }, res => {
       let body = ''
       res.on('data', c => body += c).on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
-    }).on('error', reject)
+    }).on('error', reject).end(data)
   })
 }
+// A page's event stream: the parsed events so far.
+function events(url) {
+  const ev = { text: '', all: () => ev.text.split('\n\n').slice(0, -1).filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6))) }
+  ev.req = https.get(url, { ca: CA }, res => res.on('data', c => ev.text += c))
+  ev.req.on('error', () => {})
+  return ev
+}
+const sub = (pageUrl, part) => { const u = new URL(pageUrl); return `${u.origin}${u.pathname}/${part}${u.search}` }
 const status = url => request(url).then(r => r.status, () => 0)
 const procs = () => execFileSync('ps', ['-ww', '-eo', 'pid=,args=']).toString().split('\n')
   .map(l => /^\s*(\d+)\s(.*)$/.exec(l)).filter(Boolean).map(m => ({ pid: Number(m[1]), args: m[2].trim() }))
@@ -141,6 +149,95 @@ await test('two sessions share one daemon and one port', async () => {
   assert.equal(await status(urlB), 200)
   const tokenB = new URL(urlB).searchParams.get('t'), u = new URL(urlA)
   assert.equal(await status(`${u.origin}${u.pathname}?t=${tokenB}`), 403, 'the token of one session does not open the other')
+})
+
+await test('run builds a graph from CSV, and the page gets its data, a change and a fly', async () => {
+  fs.writeFileSync(path.join(tmp, 'n.csv'), 'id,kind\na,Person\nb,Person\nc,City\n')
+  fs.writeFileSync(path.join(tmp, 'e.csv'), 'src,tgt\na,b\na,b\nb,c\n')
+  const ev = events(sub(urlA, 'events'))
+  await sleep(200)
+  const r = await a.call('run', { code: `
+    yield* task('import', function* () {
+      yield g.addGraph('g1')
+      yield g.addNodes('g1', [])
+      yield io.importCsv('g1', { nodes: { path: ${JSON.stringify(path.join(tmp, 'n.csv'))}, label: 'kind' }, edges: { path: ${JSON.stringify(path.join(tmp, 'e.csv'))} } })
+      yield g.layout('g1')
+    })
+    return yield g.count('g1')` })
+  assert.ok(!r.isError, r.content[0].text)
+  assert.deepEqual(JSON.parse(r.content[0].text).result, { nodes: 3, edges: 3 })
+  const data = JSON.parse((await request(sub(urlA, 'data'))).body)
+  assert.deepEqual(data.nodes.map(n => n.slice(0, 2)), [['a', 'Person'], ['b', 'Person'], ['c', 'City']])
+  assert.ok(data.nodes.every(n => typeof n[2] === 'number' && typeof n[3] === 'number'), 'each node has a position')
+  assert.deepEqual(data.edges, [[0, 1, null], [0, 1, null], [1, 2, null]])
+  const fly = await a.call('run', { code: `return yield cam.fly('g1', { node: 'c' })` })
+  assert.deepEqual(JSON.parse(fly.content[0].text).result, { pages: 1 })
+  await sleep(200)
+  const kinds = ev.all().map(e => e.kind)
+  assert.ok(kinds.includes('changed') && kinds.includes('fly'), JSON.stringify(kinds))
+  const c = data.nodes[2], f = ev.all().find(e => e.kind === 'fly')
+  assert.deepEqual([f.x, f.y], [c[2], c[3]])
+  ev.req.destroy()
+})
+
+await test('the agent reads the viewport that an open page sent, and no viewport of a graph with no page', async () => {
+  const vp = JSON.stringify({ x: 1, y: 2, zoom: 3, width: 4, height: 5, evil: '<x>' })
+  assert.equal((await request(sub(urlA, 'viewport'), { method: 'POST', body: vp })).status, 409, 'no page is open')
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result, { x: 0, y: 0, zoom: 1, width: 0, height: 0 }, 'no page: the empty viewport')
+  const ev = events(sub(urlA, 'events'))
+  await sleep(200)
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result, { x: 0, y: 0, zoom: 1, width: 0, height: 0 }, 'an open page that shows no graph yet')
+  assert.equal((await request(sub(urlA, 'viewport'), { method: 'POST', body: vp })).status, 204)
+  const ev2 = events(sub(urlA, 'events'))
+  await sleep(200)
+  assert.equal(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result.width, 4, 'a second page does not replace the viewport of the first')
+  ev2.req.destroy()
+  const r = await a.call('run', { code: `return yield cam.viewport('g1')` })
+  assert.deepEqual(JSON.parse(r.content[0].text).result, { x: 1, y: 2, zoom: 3, width: 4, height: 5 })
+  assert.equal((await request(`${sub(urlA, 'viewport').split('?')[0]}`, { method: 'POST', body: '{}' })).status, 403, 'no token')
+  ev.req.destroy()
+  await sleep(200)
+})
+
+await test('when the last page of a graph closes, the agent reads the empty viewport', async () => {
+  const ev = events(sub(urlA, 'events'))
+  await sleep(200)
+  await request(sub(urlA, 'viewport'), { method: 'POST', body: JSON.stringify({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) })
+  ev.req.destroy()
+  await sleep(200)
+  const r = await a.call('run', { code: `return yield cam.viewport('g1')` })
+  assert.deepEqual(JSON.parse(r.content[0].text).result, { x: 0, y: 0, zoom: 1, width: 0, height: 0 })
+})
+
+await test('a run error comes back as a tool error, and the graph does not change', async () => {
+  const r = await a.call('run', { code: `yield* task('bad', function* () { yield g.addNodes('g1', [{ id: 'z' }]); yield g.addEdges('g1', [{ id: 'x', src: 'z', tgt: 'nope' }]) })` })
+  assert.ok(r.isError)
+  assert.equal(JSON.parse((await request(sub(urlA, 'data'))).body).nodes.length, 3)
+})
+
+await test('cam.fly refuses a zoom that is not a positive number', async () => {
+  for (const z of [0, -1]) {
+    const r = await a.call('run', { code: `return yield cam.fly('g1', { x: 0, y: 0, zoom: ${z} })` })
+    assert.ok(r.isError, `zoom ${z}`)
+    assert.match(r.content[0].text, /zoom must be a number above 0/)
+  }
+})
+
+await test('another session cannot write the graph of this session', async () => {
+  const r = await b.call('run', { code: `yield* task('steal', function* () { yield g.addNodes('g1', [{ id: 'q' }]) })` })
+  assert.ok(r.isError)
+  assert.match(r.content[0].text, /another session/)
+})
+
+await test('a page follows the writes of another session to its graph, and only to its graph', async () => {
+  const ofGb = events(sub(urlA.replace('/g/g1?', '/g/gb?'), 'events')), ofG1 = events(sub(urlA, 'events'))
+  await sleep(300)
+  const r = await b.call('run', { code: `yield* task('other', function* () { yield g.addGraph('gb') })` })
+  assert.ok(!r.isError, r.content[0].text)
+  await sleep(1500)
+  assert.ok(ofGb.all().some(e => e.kind === 'changed'), 'no changed event on the page of gb after a write of session b')
+  assert.ok(!ofG1.all().some(e => e.kind === 'changed'), 'the page of g1 reloaded for a write to gb')
+  ofGb.req.destroy(); ofG1.req.destroy()
 })
 
 await test('the CA certificate is served', async () => {
