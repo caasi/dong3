@@ -155,19 +155,19 @@ export function makeOps(store, cam, { until = Infinity } = {}) {
     'g.removeEdges': (graph, ids) => s.removeEdges(graph, ids),
     'g.setNodeProps': (graph, patches) => s.setNodeProps(graph, patches),
     'g.setEdgeProps': (graph, patches) => s.setEdgeProps(graph, patches),
-    'g.addHom': (id, dom, cod) => s.addHom(id, dom, cod),
+    'g.addHom': (id, dom, cod, opts) => s.addHom(id, dom, cod, opts),
     'g.mapNodes': (hom, pairs) => s.mapNodes(hom, pairs),
     'g.mapEdges': (hom, pairs) => s.mapEdges(hom, pairs),
     'g.checkHom': hom => s.checkHom(hom),
     'g.graphs': () => s.graphs(),
     'g.homs': () => s.homs(),
     'g.mapOf': hom => s.mapOf(hom),
-    'g.count': graph => s.count(graph),
+    'g.count': (graph, opts) => s.count(graph, opts),
     'g.nodes': (graph, opts) => s.nodes(graph, opts),
     'g.edges': (graph, opts) => s.edges(graph, opts),
     'g.neighbors': (graph, id, opts) => s.neighbors(graph, id, opts),
-    'g.history': () => s.history(),
-    'g.undo': () => s.undo(),
+    'g.history': graph => s.history(graph),
+    'g.undo': graph => s.undo(graph),
     'g.layout': (graph, opts = {}) => {
       const ids = s.nodes(graph, ALL).map(n => n.id)
       const fixed = new Map(opts.keep ? s.positions(graph).filter(([, px, py]) => px != null && py != null).map(([id, px, py]) => [id, [px, py]]) : [])
@@ -213,16 +213,21 @@ export function makeOps(store, cam, { until = Infinity } = {}) {
 // The eDSL for the description of the run tool. Keep it short: it is in every session that has quiver.
 export const REFERENCE = `The code is the body of a generator function. Yield each op; yield* a task.
 Writes must run in a task: yield* task('name', function* () { ... }). A task is one undo unit; a nested task joins the outer one; a task that throws rolls back.
+The writes of a task run at its next read or at its end. So the error of a write (for example a missing node) comes from that read, or from the end of the task, and it drops every write since the last read. To catch the error of some writes and go on, put them in a nested task and catch that task. The start of a nested task also runs the writes kept before it, so a read just before the nested task keeps their errors out of that catch.
+Each task makes a version of the graphs that it wrote. The reads give the latest version; g.nodes, g.edges and g.count take {version} to read an older one.
 Graphs and homomorphisms:
-  g.addGraph(id) g.graphs() g.count(graph) -> {nodes, edges}
+  g.addGraph(id) g.graphs() g.count(graph, {version?}) -> {nodes, edges}
   g.addNodes(graph, [{id, labels?: [..], props?: {..}}]) g.addEdges(graph, [{id, src, tgt, label?, props?}])  (ids are strings; parallel edges and self-loops are fine)
-  g.removeNodes(graph, ids) (also their edges and map rows) g.removeEdges(graph, ids)  (a map row of a hom that another live session writes blocks the removal)
+  g.removeNodes(graph, ids) (also their edges; a repeated id is fine) g.removeEdges(graph, ids)
   g.setNodeProps(graph, [[id, {key: value | null}]]) g.setEdgeProps(graph, [[id, {...}]])
-  g.nodes(graph, {label?, where?: {key: value}, limit? = 1000, offset?}) g.edges(graph, {...same}) g.neighbors(graph, id, {limit?, offset?})
-  g.addHom(id, dom, cod) g.mapNodes(hom, [[from, to]]) g.mapEdges(hom, [[from, to]]) g.homs() g.mapOf(hom) g.checkHom(hom) -> {unmappedNodes, unmappedEdges, broken}
+  g.nodes(graph, {label?, where?: {key: value}, limit? = 1000, offset?, version?}) g.edges(graph, {...same}) g.neighbors(graph, id, {limit?, offset?})
+  g.addHom(id, dom, cod, {from?: an older hom whose map is copied}) g.mapNodes(hom, [[from, to]]) g.mapEdges(hom, [[from, to]]) g.homs() g.mapOf(hom)
+  g.checkHom(hom) -> {unmappedNodes, unmappedEdges, broken, dom: {graph, version, head}, cod: {...}} (in the task that makes the hom, the versions are final only at the end of the task)
     A map can be partial. A mapped edge must go to an edge whose ends are the images of its ends, or the task rolls back.
+    A hom stays on the versions of dom and cod at the end of its task: later writes to the graphs do not change it. For newer versions, make a new hom ({from} copies the map).
   g.layout(graph, {rounds? = 200, keep?: true to keep placed nodes}) (it stops at the deadline of the run: 120 s) g.setPositions(graph, [[id, x, y]])  (the page draws x and y)
-  g.undo() (the last task of this session, outside a task) g.history()
+  g.undo(graph? | {hom}) (outside a task) takes back the last task of this session, or with a graph or {hom: id} the last task that wrote it, also of an ended session.
+    An undo is a new version: g.history(graph? | {hom}) -> [{version, name, undo?, undone}]. It is refused when a later task wrote another graph or hom of that task. The copy of a store of 0.2 is not taken back.
 Files: io.readCsv(path, {limit?, offset?}) -> [{column: value}]  io.importCsv(graph, {nodes?: {path, id? = 'id', label?}, edges?: {path, src? = 'src', tgt? = 'tgt', id?, label?}})
   With no edge id column, the edge ids are e0, e1, ...: a second such import into the same graph fails. The paths are read with the file access of this session, and must be regular files. readCsv reads only the rows that offset and limit need. The CSV ops stop at the deadline of the run.
 Camera of the page: cam.fly(graph, {node} | {x, y, zoom?}) cam.viewport(graph) -> {x, y, zoom, width, height}: width and height are 0 when no page shows the graph (no page is open, or it did not draw the graph yet). The human can pan and zoom.

@@ -52,30 +52,33 @@ const viewports = new Map()  // graph id -> the last viewport that a page sent: 
 // What the agent reads when no page shows the graph: no page is open, or the open pages did not fit the view yet.
 const EMPTY_VIEWPORT = Object.freeze({ x: 0, y: 0, zoom: 1, width: 0, height: 0 })
 
-function send(graph, event) {
+// id: the version of a "changed" event. The browser sends the last id back when it connects again
+// (Last-Event-ID), so a page that was away gets the changes that it missed (Versions.tla, PageCaughtUp).
+function send(graph, event, id) {
   const set = listeners.get(graph)
-  for (const res of set ?? []) res.write(`data: ${JSON.stringify(event)}\n\n`)
+  for (const res of set ?? []) res.write(`${id == null ? '' : `id: ${id}\n`}data: ${JSON.stringify(event)}\n\n`)
   return set?.size ?? 0
 }
-const sendAll = event => { for (const g of listeners.keys()) send(g, event) }
 
-// The writes of other sessions: a run of this session sends "changed" itself, the commits of the
-// other connections show only in PRAGMA data_version. Checked each second while a page is open.
-// The new rows of other owners in the op log name the graphs that changed (a run of this session sent its own event). An undo removes its row and names none,
-// so a log that lost a row reloads every page. A commit of writer rows only reloads none.
-let watcher = null
-function watchOthers() {
+// Each commit after the last one sent, of this session or of another one, gives its graphs a "changed"
+// event with the latest version. The reader connection sees the commits of every other connection in
+// PRAGMA data_version, also those of this session: it is checked each second while a page is open, and
+// after each run.
+let watcher = null, sentSeq = null
+function notify() {
+  if (sentSeq == null || !listeners.size) return
+  const log = reader().logSince(sentSeq), head = new Map()
+  for (const row of log.rows) for (const g of row.scopes) if (!g.startsWith('hom:')) head.set(g, row.seq)
+  for (const [g, id] of head) send(g, { kind: 'changed' }, id)
+  sentSeq = log.seq
+}
+function watchCommits() {
   if (watcher) return
-  let seen = db().dataVersion(), log = db().logSince(Infinity)
+  let seen = reader().dataVersion()
+  sentSeq = reader().logSince(Infinity).seq
   watcher = setInterval(() => {
-    if (!listeners.size) return
-    const v = db().dataVersion()
-    if (v === seen) return
-    seen = v
-    const now = db().logSince(log.seq)
-    if (now.n < log.n + now.rows.length) sendAll({ kind: 'changed' })
-    else for (const g of new Set(now.rows.filter(r => r.owner !== SESSION).flatMap(r => r.scopes))) send(g, { kind: 'changed' })
-    log = now
+    const v = reader().dataVersion()
+    if (v !== seen) { seen = v; notify() }
   }, 1000)
   watcher.unref()
 }
@@ -83,11 +86,13 @@ function watchOthers() {
 // The store of this session. Each session has its own connection to the one file of the plugin.
 let store = null
 const SESSION = crypto.randomBytes(6).toString('hex')
-const db = () => store ??= openStore(path.join(DATA, 'quiver.db'), { id: SESSION, pid: process.pid })
+// quiver-2.db: the store with versions (0.3). The first open copies the store of 0.2 (quiver.db), which stays.
+const STORE = path.join(DATA, 'quiver-2.db'), OLD_STORE = path.join(DATA, 'quiver.db')
+const db = () => store ??= openStore(STORE, { id: SESSION, pid: process.pid }, { from: fs.existsSync(OLD_STORE) ? OLD_STORE : undefined })
 // The pages read on a second connection: it sees only committed data (WAL), so a page never draws the
 // open task of a run, and it does not wait for the run. It never writes, so it holds no claim.
 let readStore = null
-const reader = () => readStore ??= openStore(path.join(DATA, 'quiver.db'), { id: `${SESSION}:read`, pid: process.pid })
+const reader = () => readStore ??= (db(), openStore(STORE, { id: `${SESSION}:read`, pid: process.pid }))
 let starting = null  // the first view call in flight: a second call waits for it
 
 // --- the pages of this session. The app listens only on its Unix socket; the daemon strips the /<id> prefix.
@@ -126,7 +131,12 @@ async function handle(req, res) {
     res.write(': open\n\n')
     if (!listeners.has(graph)) listeners.set(graph, new Set())
     listeners.get(graph).add(res)
-    watchOthers()
+    watchCommits()
+    // The version that the page shows: the header when the browser connects again, else the version of its first read.
+    const given = req.headers['last-event-id'] ?? url.searchParams.get('since')
+    const shown = given == null || given === '' ? NaN : Number(given)
+    const head = reader().headOf(graph)
+    if (Number.isInteger(shown) && head > shown) res.write(`id: ${head}\ndata: ${JSON.stringify({ kind: 'changed' })}\n\n`)
     const ping = setInterval(() => res.write(': ping\n\n'), 15000)
     req.on('close', () => {
       clearInterval(ping)
@@ -352,7 +362,7 @@ async function run(code) {
   const ops = makeOps(s, { fly, viewport: graph => viewports.get(graph) ?? EMPTY_VIEWPORT }, { until: Date.now() + RUN_MS })
   const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
   const out = await runCode(code, ops, abort, { totalMs: RUN_MS })
-  sendAll({ kind: 'changed' })
+  notify()
   let text = JSON.stringify(out, null, 1)
   if (text.length > RESULT_MAX) text = `${text.slice(0, RESULT_MAX)}\n... (cut at ${RESULT_MAX} characters: read less, with limit and offset)`
   return { text, error: !!out.error }

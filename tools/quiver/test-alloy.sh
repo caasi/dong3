@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the Alloy model of the quiver store (tools/quiver/alloy/store.als).
+# Check the Alloy models of the quiver store (tools/quiver/alloy/*.als).
 # Each run and check in the model has an expect, so exit 0 means that each one gave the expected result.
 #
 # Usage: ALLOY_JAR=/path/to/org.alloytools.alloy.dist.jar bash tools/quiver/test-alloy.sh
@@ -14,4 +14,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp --directory)
 trap 'rm -rf -- "$out"' EXIT
 # Alloy writes one line for each command, and each error, to stderr.
-java --enable-native-access=ALL-UNNAMED -jar "$ALLOY_JAR" exec --force --type text --output "$out/result" "$here/alloy/store.als"
+for model in store versions; do
+  java --enable-native-access=ALL-UNNAMED -jar "$ALLOY_JAR" exec --force --type text --output "$out/$model" "$here/alloy/$model.als"
+done

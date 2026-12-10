@@ -59,6 +59,84 @@ An agent proposed these items. The user accepted them on 2026-12-10.
     - A load writes the rows of a source into a graph, in a task, and the engine keeps the frontier.
     - Open: how long a result id stays valid, and how the agent sees some rows before a load.
 
+## Decided on 2026-12-10, for the PR after 0.2.2
+
+The user tried quiver 0.2.0 to 0.2.2 on an iPhone over the tailnet. Two faults of the page were corrected (0.2.1: read the graph again after a reconnect, 0.2.2: draw again after the WebGL context comes back). The use also found three gaps:
+
+- `g.undo` takes back only a task of the same session (`oplog.owner`). A reload of the plugins or a restart of Claude Code starts a new session, and then no op can take back the tasks of the old one.
+- The page misses the events of the time when its stream is down. Since 0.2.1 it reads the whole graph again; it cannot read only what changed.
+- No op reads the position of a node, so the agent cannot find the nodes in the view of the user.
+
+The user decided:
+
+- This PR (branch `feat/quiver-versions`) does immutable versions, an undo that any session can use, and events that a page can read again after a reconnect.
+- The next PR does query and load, and an op that reads positions.
+- The graphs of the user have fewer than 100 000 nodes in daily use. The time measurements use 100 000 nodes first.
+- Proposed by the agent, accepted by the user, to check with the models below before the code:
+  - An undo is a new version whose content is the content of an older version. History only grows, so a session can take back a task of an ended session.
+  - The number of a version is the id of an event, so a page that reconnects can ask for the events after the last one that it saw.
+- Spikes before the code: an Alloy model of versions and of homs on versions, a TLA+ model of two sessions and a page (writes, undos, and a stream that drops), and a time measurement of a versioned table.
+
+- The user decided: a hom is never moved to a newer version of its graphs. To map a newer version, the agent makes a new hom. Its map can start as a copy of the map of an older hom, and the commit checks it as it checks any map.
+
+- The user decided: the eDSL does not change, and the host keeps the writes of a task before it runs them. A write op gives no value that the code uses, so the host can wait. A read op, or the end of the task, runs the kept writes: the host first merges them and drops writes that cancel each other, then runs them as set operations in SQL. This goes in this PR, after a time measurement.
+
+- Later, not in this PR: the user wants a tool that removes old history. Each write keeps its old rows, so the file only grows. The tool must keep each version that a hom is pinned to.
+
+### Spike results (2026-12-10)
+
+Alloy, `tools/quiver/alloy/versions.als` (run: `bash tools/quiver/test-alloy.sh`; each command gave its expected result):
+
+- A version is read from rows with a validity interval (`from`, up to but not including `upto`). Every version is a well-formed graph when two rules hold: the rows of one id never overlap in time, and each version of an edge row has its two ends. Neither rule alone is enough.
+- SQLite cannot enforce either rule. A partial UNIQUE index on the head rows (`WHERE upto IS NULL`) and a UNIQUE index on `(graph, id, from)` both allow an overlap. So the code keeps the two rules: a write only ends a head row at the new version, and new rows start at the new version.
+- With that write rule, a hom pinned to older versions reads the same rows after a write, so it stays valid. Moving a hom to a newer version can fail, so the move checks the hom again.
+- An undo that copies the content of version t into a new version n keeps each hom of version t valid on version n.
+- Each of the two main checks fails when the model is broken once (a write that can end a row at any version; a "same content" that does not compare edge ends).
+
+TLA+, `tools/quiver/tla/Versions.tla` (run: `bash tools/quiver/test-tla.sh`; tla-ts and TLC: 615 512 distinct states, no error):
+
+- The model has two sessions that start and end, two graphs, tasks that write one or two graphs, `undo(g)`, and one page whose stream drops and reconnects with its last event id.
+- `undo(g)` takes back the latest task that is not undone and that wrote g. Any session can call it, also after the session of the task ended. The undo always finds the content that its task made.
+- This holds only with a guard: the task must also be the latest live task on each other graph that it wrote. Without the guard (`NoGuard.cfg`), TLC finds a counterexample in 3 steps: a task writes G and H, a later task writes H, and `undo(G)` then takes back the later change of H.
+- The commit number works as the event id. When the page reconnects, the server sends every later commit that touches its graph. The page then shows the head content. A reconnect that sends nothing breaks this invariant (checked once).
+
+Time, 100 000 nodes and 300 000 edges, `node:sqlite`, raw SQL without the inverse log (a private copy of the script is on the machine of the user):
+
+| Operation | A: position in the node row | B: positions in their own table | C: the current store (0.2.2), through its API |
+|---|---|---|---|
+| Import | 2.0 s | 2.1 s | 7.7 s |
+| Layout of every node (1st, 2nd) | 1.2 s, 2.2 s | 0.5 s, 0.9 s | 2.5 s, 2.4 s |
+| Read the head | 0.8 s | 0.8 s | not measured |
+| Read an older version | 0.4 s | 0.4 s | not possible |
+| Undo of the 2nd layout | 0.6 s | 0.5 s | 1.1 s |
+| Remove 1 % of the nodes, with their edges | 0.3 s | 0.3 s | 430 s |
+| File size after these steps | 66 MB | 59 MB | 61 MB |
+
+- B is the better schema: a layout writes only positions, so it is faster and the file is smaller.
+- A and B needed partial indexes on the edge ends of the head rows (`(graph, src) WHERE upto IS NULL`, and the same for `tgt`). Without them, the removal took 42 s.
+- Keeping the writes of a task, on schema B (raw SQL, a private copy of the script is on the machine of the user). The task makes 100 000 nodes and 300 000 edges in batches of 1000, then gives each node a position in its own op, then removes 1000 nodes in one op each. Both ways give the same rows.
+
+  | Part of the task | Each op runs at once, as a set operation | The ops are kept, merged, then run |
+  |---|---|---|
+  | Nodes and edges in batches | 1.8 s | 1.7 s |
+  | 100 000 position ops | 3.3 s | 0.3 s |
+  | 1000 removal ops | 0.4 s | 0.2 s |
+
+  The time of the op round trip in the sandbox (about 17 µs each) is not in this table. Keeping the writes does not remove it.
+- The current store has a slow removal: `SELECT id FROM edge WHERE graph = ? AND (src = ? OR tgt = ?)` uses the index `edge_tgt` on `graph` only (from `EXPLAIN QUERY PLAN`), so it reads every edge of the graph for each removed node. The new store replaces this query.
+
+### Built in 0.3.0 (2026-12-10)
+
+- The store has versions as the Alloy model gives them. The removal of 1000 nodes from 100 000 is under 2 s in `tools/quiver/test-store.mjs` (it took 430 s in 0.2.2).
+- The host merges writes of one kind to one graph or hom that come one after the other. It does not drop writes that cancel each other: a node that one task adds and removes leaves no row because the removal deletes a row that the same version made.
+- Chosen by the agent while it wrote the code, not agreed yet:
+  - The new store is a new file, `quiver-2.db`. Its first open copies the head of `quiver.db` as one version, and leaves the old file. An undo does not take back this copy, so a series of undos cannot empty the graphs.
+  - A page that connects again gets one `changed` event with the latest version, not one event for each commit that it missed. The page reads the whole graph for each `changed` event, so more events give the same result.
+  - The page opens its event stream after its first read, from the version of that read (`?since=`). A commit between the read and the open of the stream then comes as an event.
+  - A run that writes nothing sends no `changed` event. The events of this session and of other sessions now come from one place: the commits after the last one sent.
+- Known limit, kept by the user's decision: a task that changes a row and then, after a read in the same task, sets it back to its first value still makes a version. The second write compares with the row that the task made. An undo of that version uses up one undo and changes nothing that the user sees.
+- Checked: the store, runtime, ops and daemon tests, the Alloy and TLA+ models, and a browser check of the reconnect (a TCP proxy drops the stream; the page draws the missed change, and reads nothing after a reconnect with no change).
+
 ## Facts
 
 ### Measured

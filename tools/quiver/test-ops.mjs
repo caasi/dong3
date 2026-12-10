@@ -129,3 +129,19 @@ test('the layout writes no positions after the deadline of the run, also with no
   assert.deepEqual(s.positions('G'), [['a', null, null]])
   done()
 })
+
+test('the ops pass a graph to undo and history, a version to the reads, and a source hom to addHom', async () => {
+  const { s, ops, done } = fresh()
+  await atask(s, 'one', async () => { ops['g.addGraph']('G'); ops['g.addGraph']('T'); ops['g.addNodes']('G', [{ id: 'a' }]); ops['g.addNodes']('T', [{ id: 'N' }]) })
+  await atask(s, 'hom', async () => { ops['g.addHom']('h', 'G', 'T'); ops['g.mapNodes']('h', [['a', 'N']]) })
+  const v = ops['g.history']('G').at(-1).version
+  await atask(s, 'two', async () => ops['g.addNodes']('G', [{ id: 'b' }]))
+  await atask(s, 'hom2', async () => ops['g.addHom']('h2', 'G', 'T', { from: 'h' }))
+  assert.deepEqual(ops['g.mapOf']('h2').nodes, [['a', 'N']])
+  assert.deepEqual(ops['g.count']('G', { version: v }), { nodes: 1, edges: 0 })
+  assert.deepEqual(ops['g.nodes']('G', { version: v }).map(n => n.id), ['a'])
+  assert.deepEqual(ops['g.history']('G').map(c => c.name), ['one', 'two'])
+  assert.equal(ops['g.undo']('G'), 'two')
+  assert.equal(ops['g.undo'](), 'hom2', 'with no graph: the last task of this session')
+  done()
+})
