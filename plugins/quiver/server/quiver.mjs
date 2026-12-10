@@ -47,29 +47,36 @@ const CONFIG_HELP = `${CONFIG} must give host, port and tls.cert, tls.key and tl
 
 let running = null   // { id, token, app, sock, ctl, version, cfg, url, also }
 let runs = Promise.resolve()  // one run at a time in a session: the store has one connection
-const listeners = new Map()  // graph id -> the SSE responses of its open pages
+// graph id -> the open pages of the graph: { res, name, sent }. name: the view name that the page follows,
+// or null for a page of one view. sent: the id of the last move of the name that the page has.
+const listeners = new Map()
 const viewports = new Map()  // graph id -> the last viewport that a page sent: { x, y, zoom, width, height }
 // What the agent reads when no page shows the graph: no page is open, or the open pages did not fit the view yet.
 const EMPTY_VIEWPORT = Object.freeze({ x: 0, y: 0, zoom: 1, width: 0, height: 0 })
 
-// id: the version of a "changed" event. The browser sends the last id back when it connects again
-// (Last-Event-ID), so a page that was away gets the changes that it missed (Versions.tla, PageCaughtUp).
-function send(graph, event, id) {
+const write = (res, event, id) => res.write(`${id == null ? '' : `id: ${id}\n`}data: ${JSON.stringify(event)}\n\n`)
+function send(graph, event) {
   const set = listeners.get(graph)
-  for (const res of set ?? []) res.write(`${id == null ? '' : `id: ${id}\n`}data: ${JSON.stringify(event)}\n\n`)
+  for (const p of set ?? []) write(p.res, event)
   return set?.size ?? 0
 }
+// A page that follows a name gets a "moved" event with the view, and the version of the move as its id
+// (ViewNames.tla). The browser sends the last id back when it connects again (Last-Event-ID), so a page
+// that was away gets only the newest move.
+function caughtUp(graph, p) {
+  const h = reader().nameHead(graph, p.name)
+  if (h && h.moved > p.sent) { write(p.res, { kind: 'moved', view: h.view }, h.moved); p.sent = h.moved }
+}
 
-// Each commit after the last one sent, of this session or of another one, gives its graphs a "changed"
-// event with the latest version. The reader connection sees the commits of every other connection in
-// PRAGMA data_version, also those of this session: it is checked each second while a page is open, and
-// after each run.
+// The commits after the last one sent, of this session or of another one, can move a name of their
+// graphs. The reader connection sees the commits of every other connection in PRAGMA data_version, also
+// those of this session: it is checked each second while a page is open, and after each run.
 let watcher = null, sentSeq = null
 function notify() {
   if (sentSeq == null || !listeners.size) return
-  const log = reader().logSince(sentSeq), head = new Map()
-  for (const row of log.rows) for (const g of row.scopes) if (!g.startsWith('hom:')) head.set(g, row.seq)
-  for (const [g, id] of head) send(g, { kind: 'changed' }, id)
+  const log = reader().logSince(sentSeq), graphs = new Set()
+  for (const row of log.rows) for (const g of row.scopes) if (!g.startsWith('hom:')) graphs.add(g)
+  for (const g of graphs) for (const p of listeners.get(g) ?? []) if (p.name != null) caughtUp(g, p)
   sentSeq = log.seq
 }
 function watchCommits() {
@@ -118,30 +125,47 @@ async function handle(req, res) {
   if (!running) { res.writeHead(404).end(); return }
   const url = new URL(req.url, 'http://x')
   if (!authorized(url)) { res.writeHead(403).end('forbidden'); return }
-  const m = /^\/g\/([^/]+)(\/data|\/events|\/viewport)?$/.exec(url.pathname)
-  if (!m || !GRAPH_ID.test(m[1])) { res.writeHead(404).end(); return }
-  const [, graph, sub = ''] = m, route = `${req.method} ${sub}`
+  // /g/<graph>/<name> follows a view name. /g/<graph>/v/<view id> shows one view.
+  const m = /^\/g\/([^/]+)\/(?:v\/([1-9][0-9]{0,15})|([^/]+))(\/data|\/events|\/viewport)?$/.exec(url.pathname)
+  if (!m || !GRAPH_ID.test(m[1]) || (m[3] != null && (!GRAPH_ID.test(m[3]) || m[3] === 'v'))) { res.writeHead(404).end(); return }
+  const [, graph, viewText, name = null, sub = ''] = m, route = `${req.method} ${sub}`
+  const view = viewText == null ? null : Number(viewText)
+  if (view != null) {
+    let v = null
+    try { v = reader().view(view) } catch {}
+    if (v?.graph !== graph) { res.writeHead(404, HEADERS).end(`no view ${view} of graph ${graph}`); return }
+  }
   if (route === 'GET ') {
     const page = fs.readFileSync(path.join(HERE, 'page.html'), 'utf8').replaceAll('{{GRAPH}}', () => escapeHtml(graph))
+      .replaceAll('{{NAME}}', () => name ?? '').replaceAll('{{VIEW}}', () => String(view ?? 0))
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...HEADERS }).end(page)
   } else if (route === 'GET /data') {
-    res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(reader().drawData(graph)))
+    // A page of a name reads the view of the name, and the version of its last move: its event stream
+    // starts from that version.
+    let d
+    if (view != null) d = { ...reader().drawView(view), moved: 0 }
+    else {
+      const h = reader().nameHead(graph, name)
+      d = h?.view != null ? { ...reader().drawView(h.view), moved: h.moved } : { view: null, graph, nodes: [], edges: [], moved: h?.moved ?? 0 }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(d))
   } else if (route === 'GET /events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', ...HEADERS })
     res.write(': open\n\n')
     if (!listeners.has(graph)) listeners.set(graph, new Set())
-    listeners.get(graph).add(res)
-    watchCommits()
-    // The version that the page shows: the header when the browser connects again, else the version of its first read.
+    // The move that the page shows: the header when the browser connects again, else the move of its first read.
     const given = req.headers['last-event-id'] ?? url.searchParams.get('since')
     const shown = given == null || given === '' ? NaN : Number(given)
-    const head = reader().headOf(graph)
-    if (Number.isInteger(shown) && head > shown) res.write(`id: ${head}\ndata: ${JSON.stringify({ kind: 'changed' })}\n\n`)
+    // With no id, the page is at the head of its name when it connects.
+    const p = { res, name, sent: Number.isInteger(shown) ? shown : name == null ? 0 : reader().nameHead(graph, name)?.moved ?? 0 }
+    listeners.get(graph).add(p)
+    watchCommits()
+    if (name != null) caughtUp(graph, p)
     const ping = setInterval(() => res.write(': ping\n\n'), 15000)
     req.on('close', () => {
       clearInterval(ping)
       const set = listeners.get(graph)
-      set?.delete(res)
+      set?.delete(p)
       // No open page: cam.viewport gives the empty viewport again (REFERENCE).
       if (!set?.size) { listeners.delete(graph); viewports.delete(graph) }
     })
@@ -308,7 +332,7 @@ async function start(on) {
 async function stop() {
   clearInterval(watcher)
   watcher = null
-  for (const set of listeners.values()) for (const res of set) res.end()
+  for (const set of listeners.values()) for (const p of set) p.res.end()
   listeners.clear()
   if (!running) return
   const r = running
@@ -319,43 +343,53 @@ async function stop() {
   fs.rmSync(r.sock, { force: true })
 }
 
-function urlOf(r, graph) {
+// where: the view name, or v/<view id>.
+function urlOf(r, graph, where) {
   const addr = r.also || r.cfg.host, host = addr.includes(':') ? `[${addr}]` : addr
-  return `https://${host}:${r.cfg.port}/${r.id}/g/${graph}?t=${r.token}`
+  return `https://${host}:${r.cfg.port}/${r.id}/g/${graph}/${where}?t=${r.token}`
 }
 
-async function view({ graph, on }) {
+// The view tool reads on the reader connection, as the pages do: it does not wait in the chain of runs, and
+// a read on the connection of a run would flush the kept writes of a task that the run has open.
+async function view({ graph, name, view: id, on }) {
   if (typeof graph !== 'string' || !GRAPH_ID.test(graph)) throw new Error('graph must be 1 to 64 letters, digits, "_" or "-".')
+  if (name != null && id != null) throw new Error('give name or view, not both')
+  let where, about
+  if (id != null) {
+    const v = reader().view(id)
+    if (v.graph !== graph) throw new Error(`view ${id} is a view of graph ${v.graph}, not of ${graph}`)
+    where = `v/${id}`; about = `view ${id} of graph ${graph}`
+  } else {
+    name ??= 'main'
+    const w = reader().viewOf(graph, name)
+    where = name; about = `graph ${graph}, view name ${name} (the page follows the name)`
+    if (w == null) about += `. No view has this name yet: the page shows nothing until the agent runs view.name`
+  }
   // start() sets running before the daemon answers, so a call in that window must wait for the start too.
   let notes = []
   if (starting || !running) notes = await (starting ??= start(on).finally(() => { starting = null }))
   if (on) notes = [...notes, ...await serveMore(running, on)]
   const r = running, addr = r.also || r.cfg.host
   if (addr !== r.cfg.host && !r.x509.checkIP(addr)) notes.push(`The server certificate does not cover ${addr}: the browser will warn.`)
-  return [`The page of graph ${graph}: ${urlOf(r, graph)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
+  return [`The page of ${about}: ${urlOf(r, graph, where)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
 }
 
 // --- the camera of the pages, for the cam.* ops
 
+// With {node}, each page looks up the node in its own view: the pages of a graph can show different views.
 function fly(graph, target = {}) {
-  let { x, y, zoom } = target
-  if (target.node != null) {
-    const p = db().positions(graph).find(([id]) => id === target.node)
-    if (!p) throw new Error(`no node ${JSON.stringify(target.node)} in graph ${graph}`)
-    if (p[1] == null) throw new Error(`node ${target.node} has no position: run g.layout first`)
-    ;[, x, y] = p
-  }
-  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('cam.fly needs {node} or {x, y}')
+  const { node, x, y, zoom } = target
+  if (node != null ? typeof node !== 'string' : !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('cam.fly needs {node} or {x, y}')
   // The page interpolates the zoom on a log scale: 0 or less leaves it with no view.
   if (zoom != null && !(Number.isFinite(zoom) && zoom > 0)) throw new Error('cam.fly: zoom must be a number above 0')
-  const pages = send(graph, { kind: 'fly', x, y, zoom: zoom ?? null })
+  const pages = send(graph, node != null ? { kind: 'fly', node, zoom: zoom ?? null } : { kind: 'fly', x, y, zoom: zoom ?? null })
   return pages ? { pages } : { pages, note: `no page of graph ${graph} is open: call view` }
 }
 
 // --- the run tool
 
 const RESULT_MAX = 20000
-const RUN_MS = 120000  // the deadline of a run: the sandbox and the host ops that loop (g.layout)
+const RUN_MS = 120000  // the deadline of a run: the sandbox and the host ops that loop (view.layout)
 
 async function run(code) {
   const s = db()
@@ -384,11 +418,13 @@ const TOOLS = [{
   },
 }, {
   name: 'view',
-  description: 'Give the URL of the page that shows a graph. The first call starts the page server of this session.',
+  description: 'Give the URL of a page that shows a view of a graph: the view that a name points to (the page follows the name), or one view by its id. The first call starts the page server of this session.',
   inputSchema: {
     type: 'object',
     properties: {
       graph: { type: 'string', description: 'The id of the graph: 1 to 64 letters, digits, "_" or "-".' },
+      name: { type: 'string', description: 'Optional. The view name that the page follows. The default is "main".' },
+      view: { type: 'integer', description: 'Optional. The id of one view to show, in place of a name.' },
       on: { type: 'string', description: 'Optional. Also serve the pages on another network of this machine: "tailnet" for its Tailscale address, an interface name, or an address. Give it only when the user names a network.' },
     },
     required: ['graph'],

@@ -19,11 +19,17 @@
 <div id="hud">quiver: {{GRAPH}}</div>
 <script>
 'use strict'
-// The human can only pan and zoom. The agent changes the graph and can move the camera (an SSE "fly").
-// A pan or a zoom by the human stops a fly. The page sends its viewport, so the agent can read it.
-const GRAPH = '{{GRAPH}}'
+// The page shows a view of a graph: the view that a name points to (NAME, and the page follows the name),
+// or one view (VIEW). The human can only pan and zoom. The agent makes views, moves names and can move the
+// camera (an SSE "fly"). A pan or a zoom by the human stops a fly. The page sends its viewport, so the agent
+// can read it.
+const GRAPH = '{{GRAPH}}', NAME = '{{NAME}}' || null, VIEW = {{VIEW}} || null
 const token = new URLSearchParams(location.search).get('t')
-const api = sub => `${location.pathname.replace(/\/$/, '')}/${sub}?t=${encodeURIComponent(token)}`
+const q = `?t=${encodeURIComponent(token)}`
+const api = sub => `${location.pathname.replace(/\/$/, '')}/${sub}${q}`
+// The daemon strips the session prefix, so the page finds the root of the graph in its own path.
+const viewData = id => `${location.pathname.slice(0, location.pathname.indexOf('/g/'))}/g/${GRAPH}/v/${id}/data${q}`
+const title = () => NAME ? `${GRAPH} / ${NAME}${shownView ? ` (view ${shownView})` : ''}` : `${GRAPH} / view ${VIEW}`
 const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hud')
 const gl = cv.getContext('webgl2', { antialias: true })
 const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
@@ -41,7 +47,7 @@ function shader(type, src) {
   return s
 }
 // The browser can drop the WebGL context (iOS Safari does it to a page in the background). Every GL
-// object dies with it, so setupGL makes them again when the context comes back, and load() fills the buffers.
+// object dies with it, so setupGL makes them again when the context comes back, and show() fills the buffers.
 let U, posBuf, colBuf, idxBuf, vao
 function setupGL() {
   const P = gl.createProgram()
@@ -58,7 +64,7 @@ function setupGL() {
 setupGL()
 // Without preventDefault the browser never gives the context back.
 cv.addEventListener('webglcontextlost', e => e.preventDefault())
-cv.addEventListener('webglcontextrestored', () => { setupGL(); load(false) })
+cv.addEventListener('webglcontextrestored', () => { setupGL(); shownId = -1; shownView = null; again() })
 
 // --- the graph
 let G = { ids: [], labels: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, bounds: [-1, -1, 1, 1], placed: 0 }
@@ -72,41 +78,52 @@ function colorOf(label) {
   }
   return palette.get(label)
 }
-// Two "changed" events start two loads, and their answers can come back in either order.
-// Only the answer of the last load is drawn, so an older graph never replaces a newer one.
-let loads = 0
 // Until the first fit, the human sees no graph: the page sends no viewport, and the agent reads the empty
 // one from the server (or the view of another page).
 let hasFit = false
-// The version of the graph that the page shows: the event stream starts from it.
-let version = null
+// shownId: the id of the move of the name that the page shows (0 for a page of one view). Two moves start
+// two loads, and their answers can come back in either order: an answer is drawn only when its id is newer
+// than shownId, so an older view never replaces a newer one (tools/quiver/tla/ViewNames.tla).
+let shownId = -1, shownView = null
 // The browser counts an event as seen when it arrives, not when its read succeeds. A read that failed
-// leaves the page behind the id that the browser sends back: the page reads again when the stream opens, and
-// after a pause while the stream stays open.
-let stale = false, es = null
+// leaves the page behind the id that the browser sends back: the page is stale, and reads the head of its
+// name (or its view) again when the stream opens, and after a pause while the stream stays open. Only a read
+// of the head that started after the last failure ends it: the head is at least as new as the failed read.
+let stale = false, failures = 0, es = null
 const RETRY_MS = 3000
-async function load(fit) {
-  const mine = ++loads
+const again = () => show(api('data'))
+// url: the data of a view, or of the name (it gives the id of the move). id: the id of the move event.
+// view null: the name has no view (an undo removed it).
+async function show(url, id) {
+  const seen = failures
   let d
   try {
-    const r = await fetch(api('data'))
-    if (!r.ok) { hudEl.textContent = `quiver: ${GRAPH}: HTTP ${r.status}`; throw new Error(`HTTP ${r.status}`) }
-    d = await r.json()
+    if (url == null) d = { view: null, nodes: [], edges: [] }
+    else {
+      const r = await fetch(url)
+      if (!r.ok) { hudEl.textContent = `quiver: ${title()}: HTTP ${r.status}`; throw new Error(`HTTP ${r.status}`) }
+      d = await r.json()
+    }
   } catch {
-    if (mine !== loads) return
-    stale = true
-    if (es?.readyState === EventSource.OPEN) setTimeout(() => { if (stale) load(!hasFit) }, RETRY_MS)
+    stale = true; failures++
+    if (es?.readyState === EventSource.OPEN) setTimeout(() => { if (stale) again() }, RETRY_MS)
     return
   }
-  if (mine !== loads) return
-  stale = false
+  if (id == null && failures === seen) stale = false
+  const at = id ?? d.moved
+  if (at <= shownId) return
+  shownId = at
+  if (d.view === shownView && G.ids.length) return
+  shownView = d.view
+  draw(d, !hasFit || !G.ids.length)
+}
+function draw(d, fit) {
   const n = d.nodes.length
-  version = d.version
   const x = new Float32Array(n), y = new Float32Array(n), col = new Uint8Array(n * 4), pos = new Float32Array(n * 2)
   let placed = 0
   for (let i = 0; i < n; i++) {
     let [, label, px, py] = d.nodes[i]
-    // A node with no layout yet goes on a spiral, so that it shows before g.layout runs.
+    // A node with no position goes on a spiral, so that it shows before view.layout runs.
     if (px == null || py == null) { const a = i * 2.39996, rr = 10 * Math.sqrt(i); px = rr * Math.cos(a); py = rr * Math.sin(a) } else placed++
     x[i] = px; y[i] = py; pos[2 * i] = px; pos[2 * i + 1] = py
     const c = colorOf(label); col.set([c[0], c[1], c[2], 230], 4 * i)
@@ -127,11 +144,14 @@ async function load(fit) {
 
 // --- camera: cam.k is CSS px per world unit
 const cam = { x: 0, y: 0, k: 1 }
+// A fit shows at least this many world units, so a view of one node, or of nodes at one point,
+// gets the zoom of a small layout, not a zoom that takes many wheel steps to undo.
+const MIN_SPAN = 20
 let flying = null
 function fitView() {
   const [x0, y0, x1, y1] = G.bounds
   cam.x = (x0 + x1) / 2; cam.y = (y0 + y1) / 2
-  cam.k = 0.9 * Math.min(innerWidth / Math.max(x1 - x0, 1e-6), innerHeight / Math.max(y1 - y0, 1e-6))
+  cam.k = 0.9 * Math.min(innerWidth / Math.max(x1 - x0, MIN_SPAN), innerHeight / Math.max(y1 - y0, MIN_SPAN))
 }
 const toWorld = (sx, sy) => [cam.x + (sx - innerWidth / 2) / cam.k, cam.y - (sy - innerHeight / 2) / cam.k]
 const toScreen = (wx, wy) => [innerWidth / 2 + (wx - cam.x) * cam.k, innerHeight / 2 - (wy - cam.y) * cam.k]
@@ -165,7 +185,7 @@ function frame(t) {
   drawViewRect()
   frames++
   if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
-  hudEl.textContent = `quiver: ${GRAPH}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+  hudEl.textContent = `quiver: ${title()}${NAME && shownView == null ? '  (the name has no view)' : ''}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
 }
 
 // Names when the view is close: all of them, when the view holds at most LABELS nodes.
@@ -193,7 +213,7 @@ function drawMini() {
   const dpr = devicePixelRatio
   mc.width = MS * dpr; mc.height = MS * dpr
   const [x0, y0, x1, y1] = G.bounds
-  miniK = 0.9 * MS / Math.max(x1 - x0, y1 - y0, 1e-6)
+  miniK = 0.9 * MS / Math.max(x1 - x0, y1 - y0, MIN_SPAN)
   mctx.setTransform(dpr, 0, 0, dpr, 0, 0); mctx.clearRect(0, 0, MS, MS)
   const step = Math.max(1, Math.floor(G.ids.length / 50000))
   for (let i = 0; i < G.ids.length; i += step) {
@@ -259,24 +279,35 @@ function moved() {
 }
 
 // --- events from the session
-// The stream starts after the first read, from its version: a commit between the read and the open of the
-// stream comes as an event. Each "changed" event has its version as its id, and when the stream drops
-// (a phone locks) the browser sends the last id back, so the server sends a "changed" event for what the
-// page missed. A page that is visible again also reads the graph, because a stream can stop without a drop.
+// The stream starts after the first read, from the move that it read: a move between the read and the open
+// of the stream comes as an event. Each "moved" event has the id of the move, and when the stream drops
+// (a phone locks) the browser sends the last id back, so the server sends the newest move that the page
+// missed. A page of a name that is visible again also reads the name, because a stream can stop without a
+// drop. A view never changes, so a page of one view reads it once.
 function listen() {
-  es = new EventSource(`${api('events')}&since=${version ?? 0}`)
+  es = new EventSource(`${api('events')}&since=${Math.max(shownId, 0)}`)
   // The server takes a viewport only from a page that has an open event stream (409 before it): so send
   // the viewport when the stream opens, also after a reconnect, when the server forgot the viewport.
-  es.addEventListener('open', () => { if (stale) load(!hasFit); moved() })
+  es.addEventListener('open', () => { if (stale) again(); moved() })
   es.onmessage = m => {
     const ev = JSON.parse(m.data)
-    if (ev.kind === 'changed') load(G.ids.length === 0)
-    else if (ev.kind === 'fly') { flying = { t0: performance.now(), from: { ...cam }, to: { x: ev.x, y: ev.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty() }
+    if (ev.kind === 'moved') {
+      const id = Number(m.lastEventId)
+      if (id > shownId) show(ev.view == null ? null : viewData(ev.view), id)
+    } else if (ev.kind === 'fly') {
+      let to = ev
+      if (ev.node != null) {
+        const i = G.ids.indexOf(ev.node)
+        if (i < 0) return
+        to = { x: G.x[i], y: G.y[i] }
+      }
+      flying = { t0: performance.now(), from: { ...cam }, to: { x: to.x, y: to.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty()
+    }
   }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(false) })
-load(true).finally(listen)
-window.__quiver = { cam, get G() { return G }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (NAME || stale)) again() })
+again().finally(listen)
+window.__quiver = { cam, get G() { return G }, get stale() { return stale }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
 </html>

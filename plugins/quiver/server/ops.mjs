@@ -2,6 +2,7 @@
 // The names here are the eDSL: g.* for graphs and homs, io.* for files, cam.* for the page camera.
 // A change of a name changes the language that the agent writes, so change REFERENCE with it.
 import fs from 'node:fs'
+import { count, positionRows } from './store.mjs'
 
 const lateError = what => new Error(`${what} passed the deadline of the run`)
 const late = (until, what) => { if (Date.now() > until) throw lateError(what) }
@@ -57,8 +58,9 @@ async function* csvRows(path, until) {
 // The rows of a CSV file with a header line, as objects.
 async function readCsv(path, { limit = Infinity, offset = 0 } = {}, until = Infinity) {
   const out = []
-  let head = null, skip = offset
-  if (limit <= 0) return out
+  if (limit !== Infinity) count('limit', limit)
+  let head = null, skip = count('offset', offset)
+  if (limit === 0) return out
   for await (const r of csvRows(path, until)) {
     if (!head) { head = r; continue }
     if (skip > 0) { skip--; continue }
@@ -146,6 +148,16 @@ const ALL = { limit: 1e9 }
 // until: the deadline of the run, for the ops that loop on the host.
 export function makeOps(store, cam, { until = Infinity } = {}) {
   const s = store
+  // A new view with the graph, the version and the nodes of an old view; rows: [[id, x, y]] change positions.
+  // The rows go to makeView as they are, so it checks each of them; only the old nodes with no position are left out.
+  const remake = (view, rows) => {
+    const v = s.view(view)
+    const old = s.viewNodes(view, ALL)
+    const ids = old.map(r => r[0]), inView = new Set(ids), placed = new Set()
+    for (const r of positionRows(rows)) { if (!inView.has(r[0])) throw new Error(`position of node ${JSON.stringify(r[0])}, which is not in the view`); placed.add(r[0]) }
+    const kept = old.filter(r => r[1] != null && !placed.has(r[0]))
+    return s.makeView(v.graph, { ids, version: v.version, positions: [...kept, ...rows] })
+  }
   return {
     begin: name => s.begin(name), commit: () => s.commit(), rollback: () => s.rollback(),
     'g.addGraph': id => s.addGraph(id),
@@ -168,15 +180,40 @@ export function makeOps(store, cam, { until = Infinity } = {}) {
     'g.neighbors': (graph, id, opts) => s.neighbors(graph, id, opts),
     'g.history': graph => s.history(graph),
     'g.undo': graph => s.undo(graph),
-    'g.layout': (graph, opts = {}) => {
-      const ids = s.nodes(graph, ALL).map(n => n.id)
-      const fixed = new Map(opts.keep ? s.positions(graph).filter(([, px, py]) => px != null && py != null).map(([id, px, py]) => [id, [px, py]]) : [])
-      const pos = forceLayout(ids, s.edges(graph, ALL).map(e => [e.src, e.tgt]), { rounds: opts.rounds, seed: opts.seed, fixed, until })
-      late(until, 'the layout (use fewer rounds)')
-      s.setPositions(graph, pos)
-      return { nodes: pos.length }
+    // The view ops. A view never changes: view.place, view.layout and view.refresh make a new view.
+    'view.make': (graph, { ids, from, version, positions = [] } = {}) => {
+      if (from == null) return s.makeView(graph, { ids, version, positions })
+      const source = s.view(from).graph
+      if (source !== graph) throw new Error(`view ${from} is a view of graph ${source}, not of ${graph}`)
+      ids ??= s.nodes(graph, { ...ALL, version }).map(n => n.id)
+      const inView = new Set(ids)
+      const copied = s.viewNodes(from, ALL).filter(r => r[1] != null && inView.has(r[0]))
+      return s.makeView(graph, { ids, version, positions: [...copied, ...positionRows(positions)] })
     },
-    'g.setPositions': (graph, rows) => s.setPositions(graph, rows),
+    'view.place': (view, rows) => remake(view, rows),
+    'view.layout': (view, opts = {}) => {
+      const d = s.drawView(view)
+      const ids = d.nodes.map(n => n[0])
+      const fixed = new Map(opts.keep ? d.nodes.filter(n => n[2] != null).map(n => [n[0], [n[2], n[3]]]) : [])
+      const pos = forceLayout(ids, d.edges.map(([a, b]) => [ids[a], ids[b]]), { rounds: opts.rounds, seed: opts.seed, fixed, until })
+      late(until, 'the layout (use fewer rounds)')
+      return remake(view, pos)
+    },
+    'view.name': (graph, name, view) => s.nameView(graph, name, view),
+    // The nodes of the view that the newest version still has, with their positions, under the same name.
+    'view.refresh': (graph, name) => {
+      const old = s.viewOf(graph, name)
+      if (old == null) throw new Error(`no view named ${name} in graph ${graph}`)
+      const alive = new Set(s.nodes(graph, ALL).map(n => n.id))
+      const rows = s.viewNodes(old, ALL).filter(r => alive.has(r[0]))
+      const w = s.makeView(graph, { ids: rows.map(r => r[0]), positions: rows.filter(r => r[1] != null) })
+      s.nameView(graph, name, w)
+      return w
+    },
+    'view.get': view => s.view(view),
+    'view.nodes': (view, opts) => s.viewNodes(view, opts),
+    'view.names': graph => s.names(graph),
+    'view.of': (graph, name, opts) => s.viewOf(graph, name, opts),
     'io.readCsv': (path, opts) => readCsv(path, opts, until),
     // Many rows in one op: a row through the sandbox costs about 17 us (plan 024), and its memory is limited.
     'io.importCsv': async (graph, { nodes, edges } = {}) => {
@@ -221,14 +258,20 @@ Graphs and homomorphisms:
   g.removeNodes(graph, ids) (also their edges; a repeated id is fine) g.removeEdges(graph, ids)
   g.setNodeProps(graph, [[id, {key: value | null}]]) g.setEdgeProps(graph, [[id, {...}]])
   g.nodes(graph, {label?, where?: {key: value}, limit? = 1000, offset?, version?}) g.edges(graph, {...same}) g.neighbors(graph, id, {limit?, offset?})
+  A limit or an offset (here, in view.nodes and in io.readCsv) is an integer of 0 or more. With no limit, g.nodes, g.edges, g.neighbors and view.nodes give at most 1000 rows; io.readCsv gives every row.
   g.addHom(id, dom, cod, {from?: an older hom whose map is copied}) g.mapNodes(hom, [[from, to]]) g.mapEdges(hom, [[from, to]]) g.homs() g.mapOf(hom)
   g.checkHom(hom) -> {unmappedNodes, unmappedEdges, broken, dom: {graph, version, head}, cod: {...}} (in the task that makes the hom, the versions are final only at the end of the task)
     A map can be partial. A mapped edge must go to an edge whose ends are the images of its ends, or the task rolls back.
     A hom stays on the versions of dom and cod at the end of its task: later writes to the graphs do not change it. For newer versions, make a new hom ({from} copies the map).
-  g.layout(graph, {rounds? = 200, keep?: true to keep placed nodes}) (it stops at the deadline of the run: 120 s) g.setPositions(graph, [[id, x, y]])  (the page draws x and y)
   g.undo(graph? | {hom}) (outside a task) takes back the last task of this session, or with a graph or {hom: id} the last task that wrote it, also of an ended session.
-    An undo is a new version: g.history(graph? | {hom}) -> [{version, name, undo?, undone}]. It is refused when a later task wrote another graph or hom of that task. The copy of a store of 0.2 is not taken back.
-Files: io.readCsv(path, {limit?, offset?}) -> [{column: value}]  io.importCsv(graph, {nodes?: {path, id? = 'id', label?}, edges?: {path, src? = 'src', tgt? = 'tgt', id?, label?}})
+    An undo is a new version: g.history(graph? | {hom}) -> [{version, name, undo?, undone}]. It is refused when a later task wrote another graph or hom of that task. A task that only makes views changes no graph: g.history() does not list it, g.undo() does not take it back, and its views stay. The copy of a store of 0.2 is not taken back. Nor is the first open of 0.4, which made a view named main of each graph that had positions: an undo of such a graph stops there, also for the tasks before it.
+Views: a page shows a view, never the whole graph. A view is a subgraph with positions, pinned to a version of its graph, and it never changes. All views of a graph use one coordinate system, the coordinates of the graph: view.layout starts each layout around the origin, and its size grows with the number of nodes (a side of about 10 × √n), so two layouts overlap but do not cover the same area. Nodes that keep holds stay where they are. It shows the edges of that version whose two ends are in it. View ids are numbers. The writes need a task; views are never removed.
+  view.make(graph, {ids? (all nodes when left out), from?: a view whose positions are copied, version?, positions?: [[id, x, y]]}) -> view id (pinned to version, else to the newest version of the graph: the version of this task when it wrote the graph before)
+  view.place(view, [[id, x, y]]) view.layout(view, {rounds? = 200, keep?: true to keep placed nodes, seed?}) -> a new view id (the same nodes and version; the layout stops at the deadline of the run: 120 s)
+  view.name(graph, name, view) moves a name to a view, like a git branch: a page of the name follows it. A name is 1 to 64 letters, digits, "_" or "-", and not "v". A move is a write of the graph, so g.undo(graph) moves it back.
+  view.refresh(graph, name) -> a new view of the newest version with the nodes of the old one that are still there, and moves the name to it.
+  view.of(graph, name, {version?}) -> view id or null  view.names(graph) -> [{name, view}]  view.get(view) -> {id, graph, version, made, nodes} (version: the version of the graph that the view shows; made: the commit that made the view, which g.history() does not list when its task only made views)  view.nodes(view, {limit? = 1000, offset?}) -> [[id, x, y]]
+Files: io.readCsv(path, {limit?, offset?}) -> [{column: value}] (no limit reads every row)  io.importCsv(graph, {nodes?: {path, id? = 'id', label?}, edges?: {path, src? = 'src', tgt? = 'tgt', id?, label?}})
   With no edge id column, the edge ids are e0, e1, ...: a second such import into the same graph fails. The paths are read with the file access of this session, and must be regular files. readCsv reads only the rows that offset and limit need. The CSV ops stop at the deadline of the run.
-Camera of the page: cam.fly(graph, {node} | {x, y, zoom?}) cam.viewport(graph) -> {x, y, zoom, width, height}: width and height are 0 when no page shows the graph (no page is open, or it did not draw the graph yet). The human can pan and zoom.
+Camera of the pages: the camera looks at the coordinates of the graph, so it is one for each graph, not for each view. cam.fly(graph, {node} | {x, y, zoom?}) moves each page of the graph; with {node}, each page goes to the position of the node in its own view, and a page whose view does not have the node does not move ({pages} counts all open pages of the graph). cam.viewport(graph) -> {x, y, zoom, width, height}: the viewport that a page of the graph sent last; width and height are 0 when no page shows the graph (no page is open, or it did not draw a view yet). The human can pan and zoom.
 log(...values) adds a line to the result. return gives the result.`

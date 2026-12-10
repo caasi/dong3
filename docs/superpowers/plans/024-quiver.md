@@ -137,6 +137,50 @@ Time, 100 000 nodes and 300 000 edges, `node:sqlite`, raw SQL without the invers
 - Known limit, kept by the user's decision: a task that changes a row and then, after a read in the same task, sets it back to its first value still makes a version. The second write compares with the row that the task made. An undo of that version uses up one undo and changes nothing that the user sees.
 - Checked: the store, runtime, ops and daemon tests, the Alloy and TLA+ models, and a browser check of the reconnect (a TCP proxy drops the stream; the page draws the missed change, and reads nothing after a reconnect with no change).
 
+## Decided on 2026-12-10, for 0.4.0: views (issue #155)
+
+The core idea: the graph and the view are immutable. The user made these decisions:
+
+- A page shows only a view. No page shows the whole graph.
+- A view is a graph, a version of that graph, a list of node ids and the positions of these nodes. A view never changes. To show other nodes, or other positions, the agent makes a new view.
+- A view shows the edges of its version whose two ends are in its list.
+- Positions belong to the view, not to the graph. `g.setPositions` and `g.layout` go away.
+- A view name points to a view, as a git branch points to a commit. A move of a name is a commit, so `g.undo` and `g.history` cover it.
+- The routes are `/<session>/g/<graph>/<name>`, which follows the name, and `/<session>/g/<graph>/v/<view id>`, which shows one view.
+- The positions of 0.3 become one view of each graph that has positions, with the name `main`.
+- Not in 0.4.0: a view that keeps a query, the split of query and load, and layers (#157).
+- A view is a subgraph with positions in the global coordinates of its graph. The viewport is the camera, so a graph has one camera, not one for each view. A later version can store a viewport with a view, but that viewport is not immutable: the agent or the user can change it. Not in 0.4.0: the viewport is kept only in memory, for each graph, while a page of the graph is open.
+
+### Model results (2026-12-10)
+
+`tools/quiver/alloy/views.als` (Alloy 6.2.0) and `tools/quiver/tla/ViewNames.tla` (tla-ts, then the full TLC once):
+
+- The edges of a view need no stored list. The rule "both ends are in the list" gives a well-formed picture in every case (`viewWellFormed`). A later write does not change what a view shows (`writeKeepsView`).
+- The code must keep three rules that SQLite cannot keep. Without each one, a check finds a counterexample: `idsRuleNeeded`, `sameGraphNeeded` and `viewExistsNeeded`.
+  - the ids of a view are nodes of its version;
+  - a name points only to a view of its own graph;
+  - the view exists when the name moves to it.
+- With these rules, an undo of a move is legal: the copy of the old row points to a view of its graph that exists (`undoCopyIsLegal`). The check assumes the rules for every row but the copy. A review found that its first form assumed them for the copy too, so it could not fail; with the link between the copy and the old row removed, the check now finds a counterexample.
+- A page that follows a name must load the view that each event names, and apply an answer only when its event id is newer than the one that it shows. Without this check, TLC finds this trace: the name moves v1 to v2 to v1, the two loads answer in the other order, and the page stays on v2 (`NoGuardViews.cfg`). With the check, the invariant and the liveness property hold (2162 states).
+- On a reconnect, the server sends only the newest move after the last id of the page. The model shows that this is enough.
+
+### Chosen by the agent for 0.4.0, not yet agreed
+
+- A view that a task makes with no `version` is pinned as a hom is: to the version of the task when the task wrote the graph before, else to the head of the graph. So `view.get(w).version` is a version that `g.history(graph)` lists (a review found that a task that only made views pinned its views to a version that no history listed). The version of the open task, given as `version`, is read as no `version`. Any other `version` is kept as given, also the version of a commit that wrote only another graph: the view shows the same rows, because the graph did not change at that version. For a view pinned to the version of its task, the commit checks that its ids are still nodes of that version, because a later write of the same task can remove one. If one is gone, the task rolls back (as for a hom).
+- A task that only makes views is a commit with no graph in its scopes. `g.undo()` with no target skips such a commit, and `g.history()` does not list it, so a view-only task is never the last entry of the history (the author chose this after a review showed an agent undoing the task before a view-only task).
+- The name `v` is not allowed, because it is a part of the route of a view id.
+- The ops: `view.make`, `view.place`, `view.layout`, `view.name`, `view.refresh`, `view.get`, `view.nodes`, `view.names`, `view.of`. `view.place` and `view.layout` make a new view.
+- `cam.fly(graph, {node})` sends the node id to the pages, and each page looks up the position of the node in its own view.
+- The migration of 0.3 positions is a base commit, so an undo does not take it back.
+- A page of a name that an undo removed shows no view. A write that does not move a name sends no event to the pages, because a view never changes.
+- `view.refresh` keeps the positions of the nodes that are still there. Nodes that the old view did not have stay out.
+
+### Built in 0.4.0 (2026-12-10)
+
+- The store, the ops, the page server and the page, as decided above. `tools/quiver/test-views.mjs` checks the store rules of the Alloy model.
+- Checked: the store, views, runtime, ops and daemon tests, the Alloy and TLA+ models, and a browser check in headless Chromium. In the browser check, a page of a name drew each move; after a TCP proxy dropped its stream for two moves, it drew the newest one. A delayed load of an older view did not replace a newer one. With the check of the event id removed from the page, the same run left the page on the older view, as in the TLC trace.
+- Limit (ponytail): `drawView` reads every edge of the graph at the pinned version (`EXPLAIN QUERY PLAN`: `SEARCH e USING INDEX edge_v (graph=? AND v0<?)`), and then keeps the edges whose two ends are in the view. So the time of a page load grows with the graph, not with the view. On a graph of 100 000 nodes and 300 000 edges, a review measured 96 ms for a view of 50 nodes, 172 ms for 5 000 nodes, and 1.2 s for all 100 000. The store is synchronous, so the MCP server and the page server answer nothing else during that time. The 0.3 page read the whole graph on each load, so this is not slower than 0.3. The way out: start the query from `view_node`, with `edge_src_head` for a view pinned to the head and a new index on `(graph, src)` for a view pinned to an older version.
+
 ## Facts
 
 ### Measured
@@ -187,7 +231,7 @@ The agent chose these items while it built the prototype. The user did not decid
 - A node has a list of labels. An edge has one label.
 - Node and edge ids have at most 1024 characters. Graph and hom ids match `[A-Za-z0-9_-]{1,64}`, because they go in the URL.
 - A second map of the same node or edge replaces the first. Undo exists, redo does not.
-- The layout runs in the host when the agent calls `g.layout`. The page does not compute a layout.
+- The layout runs in the host when the agent calls `view.layout` (`g.layout` until 0.3). The page does not compute a layout.
 - The tool `inspect` is not a separate tool: `run` reads the store too.
 - A long task holds the write lock of SQLite, and the lock is for the whole file: while a task is open, no other session can write any graph. Another session waits at most 10 s (`busy_timeout`).
 - The code of `run` can read each file that the session can read (`io.readCsv`, `io.importCsv`). The user accepted this on 2026-12-10, because the agent can already read these files with its other tools.

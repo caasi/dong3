@@ -18,6 +18,12 @@
 //
 // Undo (the TLA+ model tools/quiver/tla/Versions.tla) is a new version with the content from before the
 // task, so the history only grows, and any session can take back a task of a session that ended.
+//
+// Views (plan 024, 0.4.0, the Alloy model tools/quiver/alloy/views.als): a view is a list of node ids with
+// positions, pinned to a version of its graph. A view never changes and is never removed. A view name of a
+// graph is a row like a node row, so a move of a name is a write of the graph, and undo moves it back.
+// The code keeps the three rules of the model: the ids of a view are nodes of its version, a name points
+// only to a view of its own graph, and the view exists when the name moves to it.
 import { DatabaseSync } from 'node:sqlite'
 
 // A graph id and a hom id are path parts of a URL: no slash, no dot.
@@ -40,7 +46,8 @@ CREATE TABLE IF NOT EXISTS node (
 CREATE UNIQUE INDEX IF NOT EXISTS node_head ON node(graph, id) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS node_v ON node(graph, v0, v1);
 CREATE INDEX IF NOT EXISTS node_v1 ON node(graph, v1);
--- Positions have their own rows: a layout writes only positions, not a copy of each node.
+-- The positions of 0.3. Nothing writes them since 0.4, which keeps positions in views; the rows stay for the
+-- history, and the first open of 0.4 copies the head into views (viewsFromPositions).
 CREATE TABLE IF NOT EXISTS pos (
   graph TEXT NOT NULL, id TEXT NOT NULL, v0 INTEGER NOT NULL, v1 INTEGER, x REAL NOT NULL, y REAL NOT NULL,
   CHECK (v1 IS NULL OR v0 < v1));
@@ -68,6 +75,14 @@ CREATE TABLE IF NOT EXISTS hom_edge (
   hom TEXT NOT NULL, from_id TEXT NOT NULL, to_id TEXT NOT NULL, v0 INTEGER NOT NULL, v1 INTEGER, CHECK (v1 IS NULL OR v0 < v1));
 CREATE UNIQUE INDEX IF NOT EXISTS hom_edge_head ON hom_edge(hom, from_id) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS hom_edge_v1 ON hom_edge(hom, v1);
+-- A view: made by the commit "made", pinned to version "at" of its graph. Its rows never change.
+CREATE TABLE IF NOT EXISTS view (id INTEGER PRIMARY KEY AUTOINCREMENT, graph TEXT NOT NULL, at INTEGER NOT NULL, made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS view_node (view INTEGER NOT NULL REFERENCES view(id), id TEXT NOT NULL, x REAL, y REAL, PRIMARY KEY (view, id)) WITHOUT ROWID;
+-- A view name of a graph, with a validity interval as a node row.
+CREATE TABLE IF NOT EXISTS vname (
+  graph TEXT NOT NULL, name TEXT NOT NULL, view INTEGER NOT NULL REFERENCES view(id), v0 INTEGER NOT NULL, v1 INTEGER,
+  CHECK (v1 IS NULL OR v0 < v1));
+CREATE UNIQUE INDEX IF NOT EXISTS vname_head ON vname(graph, name) WHERE v1 IS NULL;
 -- One writer for each graph and each hom: the session that wrote it last while its process lives.
 CREATE TABLE IF NOT EXISTS writer (scope TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL);
 CREATE TEMP TABLE IF NOT EXISTS ids (id TEXT PRIMARY KEY);
@@ -76,17 +91,24 @@ CREATE TEMP TABLE IF NOT EXISTS ids (id TEXT PRIMARY KEY);
 // The rows of a scope: a graph is its row in "graph" and its nodes, positions and edges; a hom
 // (scope "hom:<id>") is its row in "hom" and its map rows. COLS: the columns that an undo copies.
 const SCOPE_TABLES = {
-  graph: [['graph', 'id'], ['node', 'graph'], ['pos', 'graph'], ['edge', 'graph']],
+  graph: [['graph', 'id'], ['node', 'graph'], ['pos', 'graph'], ['edge', 'graph'], ['vname', 'graph']],
   hom: [['hom', 'id'], ['hom_node', 'hom'], ['hom_edge', 'hom']],
 }
 const COLS = {
   graph: ['id'], node: ['graph', 'id', 'labels', 'props'], pos: ['graph', 'id', 'x', 'y'],
   edge: ['graph', 'id', 'src', 'tgt', 'label', 'props'], hom: ['id', 'dom', 'dv', 'cod', 'cv'],
-  hom_node: ['hom', 'from_id', 'to_id'], hom_edge: ['hom', 'from_id', 'to_id'],
+  hom_node: ['hom', 'from_id', 'to_id'], hom_edge: ['hom', 'from_id', 'to_id'], vname: ['graph', 'name', 'view'],
 }
 const tablesOf = scope => scope.startsWith('hom:') ? [SCOPE_TABLES.hom, scope.slice(4)] : [SCOPE_TABLES.graph, scope]
 
 const name = (what, v) => { if (typeof v !== 'string' || !NAME.test(v)) throw new Error(`${what} must be 1 to 64 letters, digits, "_" or "-": ${JSON.stringify(v)}`); return v }
+// A view name is a part of the route of its page, and "v" is the part of the route of a view id.
+const viewName = v => { if (typeof v !== 'string' || !NAME.test(v) || v === 'v') throw new Error(`a view name must be 1 to 64 letters, digits, "_" or "-", and not "v": ${JSON.stringify(v)}`); return v }
+// A limit or an offset of a paged read. SQLite reads a negative LIMIT as no limit, so a negative value is refused, not passed on.
+export const count = (what, v) => { if (!Number.isInteger(v) || v < 0) throw new Error(`${what} must be an integer of 0 or more: ${JSON.stringify(v)}`); return v }
+// The eDSL gives these lists from the code of the sandbox, so their shape is checked here.
+export const positionRows = rows => { if (!Array.isArray(rows) || !rows.every(Array.isArray)) throw new Error('positions must be a list of [id, x, y]'); return rows }
+const viewId = v => { if (!Number.isInteger(v) || v < 1) throw new Error(`a view id must be a positive integer: ${JSON.stringify(v)}`); return v }
 const key = (what, v) => { if (typeof v !== 'string' || !v || v.length > KEY_MAX) throw new Error(`${what} must be a string of 1 to ${KEY_MAX} characters: ${JSON.stringify(v)}`); return v }
 
 const alive = pid => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
@@ -121,6 +143,27 @@ function copyOld(db, from, owner) {
   } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e } finally { try { db.exec('DETACH DATABASE old') } catch {} }
 }
 
+// The positions of 0.3 are rows of the table pos. Each graph that has positions at the head gets a view of
+// all its nodes, named main, in one base commit: an undo does not take it back. Once only, under the lock.
+// The check runs first without the lock: an open must not wait for the open task of another connection.
+const MIGRATE = 'SELECT 1 FROM pos WHERE v1 IS NULL AND NOT EXISTS (SELECT 1 FROM view) LIMIT 1'
+function viewsFromPositions(db, owner) {
+  if (!db.prepare(MIGRATE).get()) return
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const graphs = db.prepare('SELECT DISTINCT p.graph FROM pos p JOIN graph g ON g.id = p.graph AND g.v1 IS NULL WHERE p.v1 IS NULL ORDER BY 1').all().map(r => r.graph)
+    if (db.prepare('SELECT 1 FROM view').get() || !graphs.length) { db.exec('ROLLBACK'); return }
+    const v = Number(db.prepare('INSERT INTO commits (name, owner, scopes, base) VALUES (?, ?, ?, 1)').run('views from the positions of 0.3', owner.id, JSON.stringify(graphs)).lastInsertRowid)
+    for (const g of graphs) {
+      const w = Number(db.prepare('INSERT INTO view (graph, at, made) VALUES (?, ?, ?)').run(g, v, v).lastInsertRowid)
+      db.prepare(`INSERT INTO view_node (view, id, x, y) SELECT ?, n.id, p.x, p.y FROM node n
+        LEFT JOIN pos p ON p.graph = n.graph AND p.id = n.id AND p.v1 IS NULL WHERE n.graph = ? AND n.v1 IS NULL`).run(w, g)
+      db.prepare("INSERT INTO vname (graph, name, view, v0) VALUES (?, 'main', ?, ?)").run(g, w, v)
+    }
+    db.exec('COMMIT')
+  } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e }
+}
+
 // owner: the session that opens the store. Each session has its own connection to the same file.
 // from: the file of a store of 0.2, copied once into a new file.
 export function openStore(file, owner = { id: 'local', pid: process.pid }, { from } = {}) {
@@ -129,6 +172,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;')
   db.exec(SCHEMA)
   if (from) copyOld(db, from, owner)
+  viewsFromPositions(db, owner)
   const cache = new Map()
   const q = sql => { let s = cache.get(sql); if (!s) cache.set(sql, s = db.prepare(sql)); return s }
 
@@ -142,6 +186,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   let scopes = new Set()    // the graphs and homs (hom:<id>) that the outermost task claimed
   let written = new Set()   // the scopes whose rows a write of the outermost task changed: the scopes of its commit
   let pending = []          // the kept writes: [kind, target, items]
+  let views = new Set()     // the views that the outermost task made: they make it commit, and it checks those pinned to its version
 
   // --- claims
 
@@ -231,19 +276,6 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     },
     setNodeProps: (graph, patches) => setProps('node', graph, patches),
     setEdgeProps: (graph, patches) => setProps('edge', graph, patches),
-    // The last position of a node wins.
-    setPositions(graph, rows) {
-      const last = new Map(rows.map(r => [r[0], r]))
-      mustExist('node', graph, [...last.keys()])
-      for (const p of q(`SELECT id, x, y FROM pos WHERE graph = ? AND v1 IS NULL AND ${IN_IDS}`).all(graph)) {
-        const r = last.get(p.id)
-        if (r[1] === p.x && r[2] === p.y) last.delete(p.id)
-      }
-      loadIds([...last.keys()])
-      end('pos', `graph = ? AND ${IN_IDS}`, [graph])
-      const ins = q('INSERT INTO pos (graph, id, v0, x, y) VALUES (?, ?, ?, ?, ?)')
-      for (const [id, x, y] of last.values()) ins.run(graph, id, v, x, y)
-    },
     addHom(_, homs) {
       for (const { id, dom, cod, from } of homs) {
         graphExists(dom); graphExists(cod)
@@ -258,9 +290,25 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     },
     mapNodes: (hom, pairs) => map('hom_node', hom, pairs),
     mapEdges: (hom, pairs) => map('hom_edge', hom, pairs),
+    // The last move of a name wins. A move to the view that the name has already writes no row.
+    nameView(graph, moves) {
+      graphExists(graph)
+      for (const [nm, w] of new Map(moves)) {
+        const row = viewRow(w)
+        if (row.graph !== graph) throw new Error(`view ${w} is a view of graph ${row.graph}, not of ${graph}`)
+        if (q('SELECT view FROM vname WHERE graph = ? AND name = ? AND v1 IS NULL').get(graph, nm)?.view === w) continue
+        end('vname', 'graph = ? AND name = ?', [graph, nm])
+        q('INSERT INTO vname (graph, name, view, v0) VALUES (?, ?, ?, ?)').run(graph, nm, w, v)
+      }
+    },
+  }
+  function viewRow(w) {
+    const row = q('SELECT id, graph, at, made FROM view WHERE id = ?').get(w)
+    if (!row) throw new Error(`no view ${w}`)
+    return row
   }
   // A key with the value null is removed. The patches of one id apply in order.
-  // Here, in setPositions and in map, a row that keeps its value is not written again: a task that changes
+  // Here, in map and in nameView, a row that keeps its value is not written again: a task that changes
   // no row makes no version (Versions.tla, Do).
   function setProps(table, graph, patches) {
     const byId = new Map()
@@ -327,20 +375,20 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       db.exec('BEGIN IMMEDIATE')
       // The write lock is held from here to the commit, so the versions are in the order of the commits.
       v = Number(q('INSERT INTO commits (name, owner) VALUES (?, ?)').run(taskName, owner.id).lastInsertRowid)
-      undoOf = null; touched = new Set(); made = new Set(); scopes = new Set(); written = new Set(); pending = []
+      undoOf = null; touched = new Set(); made = new Set(); scopes = new Set(); written = new Set(); pending = []; views = new Set()
     } else {
       flush()
       db.exec(`SAVEPOINT t${open.length}`)
     }
-    open.push({ name: taskName, written: new Set(written), scopes: new Set(scopes), touched: new Set(touched), made: new Set(made) })
+    open.push({ name: taskName, written: new Set(written), scopes: new Set(scopes), touched: new Set(touched), made: new Set(made), views: new Set(views) })
   }
 
   function rollback() {
     const t = open.pop()
     if (!t) throw new Error('no open task')
     pending = []
-    if (!open.length) { db.exec('ROLLBACK'); v = null; scopes = new Set(); touched = new Set(); made = new Set(); written = new Set() }
-    else { db.exec(`ROLLBACK TO t${open.length}`); db.exec(`RELEASE t${open.length}`); ({ scopes, touched, made, written } = t) }
+    if (!open.length) { db.exec('ROLLBACK'); v = null; scopes = new Set(); touched = new Set(); made = new Set(); written = new Set(); views = new Set() }
+    else { db.exec(`ROLLBACK TO t${open.length}`); db.exec(`RELEASE t${open.length}`); ({ scopes, touched, made, written, views } = t) }
   }
 
   function commit() {
@@ -354,13 +402,19 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       q('UPDATE hom SET dv = ?, cv = ? WHERE id = ? AND v1 IS NULL').run(written.has(h.dom) ? v : headOf(h.dom), written.has(h.cod) ? v : headOf(h.cod), id)
     }
     const errors = [...touched].filter(id => q('SELECT 1 FROM hom WHERE id = ? AND v1 IS NULL').get(id)).flatMap(problems)
+    // A later write of this task can remove a node of a view that the task pinned to its version.
+    for (const w of views) {
+      const gone = q(`SELECT vn.id FROM view_node vn JOIN view w ON w.id = vn.view WHERE vn.view = ? AND w.at = ?
+        AND NOT EXISTS (SELECT 1 FROM node n WHERE n.graph = w.graph AND n.id = vn.id AND n.v1 IS NULL) ORDER BY 1 LIMIT 5`).all(w, v).map(r => JSON.stringify(r.id))
+      if (gone.length) errors.push(`view ${w} has nodes that its version does not have: ${gone.join(', ')}`)
+    }
     if (errors.length) {
       rollback()
       throw new Error(`task "${t.name}" rolled back: ${errors.join('; ')}`)
     }
     open.pop()
     try {
-      if (!written.size) { db.exec('ROLLBACK'); return }
+      if (!written.size && !views.size) { db.exec('ROLLBACK'); return }
       q('UPDATE commits SET scopes = ?, undo = ? WHERE seq = ?').run(JSON.stringify([...written].sort()), undoOf, v)
       db.exec('COMMIT')
     } catch (e) {
@@ -401,7 +455,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     let c
     try {
       c = scope == null
-        ? q(`SELECT c.seq, c.name, c.scopes, c.base FROM commits c WHERE c.owner = ? AND c.seq <> ? AND ${LIVE} ORDER BY c.seq DESC LIMIT 1`).get(owner.id, v)
+        ? q(`SELECT c.seq, c.name, c.scopes, c.base FROM commits c WHERE c.owner = ? AND c.seq <> ? AND c.scopes <> '[]' AND ${LIVE} ORDER BY c.seq DESC LIMIT 1`).get(owner.id, v)
         : latestLive(scope)
       if (!c || c.base) { rollback(); return null }
       const cs = JSON.parse(c.scopes)
@@ -468,8 +522,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     }
   }
 
-  const whole = (what, v) => { if (!Number.isInteger(v)) throw new Error(`${what} must be an integer: ${JSON.stringify(v)}`); return v }
-  const page = ({ limit = 1000, offset = 0 } = {}) => [whole('limit', limit), whole('offset', offset)]
+  const page = ({ limit = 1000, offset = 0 } = {}) => [count('limit', limit), count('offset', offset)]
   // The values that SQLite can compare with a JSON value. An object or an array would give a raw SQLite error.
   const scalar = v => v === null || ['string', 'number', 'boolean', 'bigint'].includes(typeof v)
   // A filter of nodes or edges: { label, where: { key: value } }. A key goes in as a JSON path parameter, not as SQL.
@@ -515,12 +568,6 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     removeEdges(graph, ids) { writing(name('a graph id', graph)); keep('removeEdges', graph, ids.map(id => key('an edge id', id))) },
     setNodeProps(graph, patches) { writing(name('a graph id', graph)); keep('setNodeProps', graph, patches.map(([id, p]) => [key('a node id', id), p])) },
     setEdgeProps(graph, patches) { writing(name('a graph id', graph)); keep('setEdgeProps', graph, patches.map(([id, p]) => [key('an edge id', id), p])) },
-    // The layout of a graph: x and y of each node, written by the agent (the page only draws).
-    setPositions(graph, rows) {
-      writing(name('a graph id', graph))
-      for (const [id, x, y] of rows) if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`position of node ${JSON.stringify(id)} must be two finite numbers`)
-      keep('setPositions', graph, rows.map(([id, x, y]) => [key('a node id', id), x, y]))
-    },
     // from: an older hom whose map is copied. The commit checks the copy as it checks any map.
     addHom(id, dom, cod, { from } = {}) {
       writing(`hom:${name('a hom id', id)}`)
@@ -528,6 +575,42 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     },
     mapNodes(homId, pairs) { writing(`hom:${name('a hom id', homId)}`); keep('mapNodes', homId, pairs.map(([a, b]) => [key('a node id', a), key('a node id', b)])) },
     mapEdges(homId, pairs) { writing(`hom:${name('a hom id', homId)}`); keep('mapEdges', homId, pairs.map(([a, b]) => [key('an edge id', a), key('an edge id', b)])) },
+    nameView(graph, nm, w) { writing(name('a graph id', graph)); keep('nameView', graph, [[viewName(nm), viewId(w)]]) },
+    // ids: the nodes of the view (all nodes of the version when left out). version: the version to pin to;
+    // with none, the view is pinned to the newest version of the graph. positions: [[id, x, y]].
+    // A view claims nothing: no other session can change it.
+    makeView(graph, { ids, version, positions = [] } = {}) {
+      name('a graph id', graph)
+      if (!open.length) throw new Error('a write must run in a task')
+      if (version != null && (!Number.isInteger(version) || version < 1 || version > v)) throw new Error(`version must be an earlier version: ${JSON.stringify(version)}`)
+      if (version === v) version = null
+      flush()
+      graphExists(graph)
+      const [w0, a0] = at(version ?? null)
+      if (ids != null && !Array.isArray(ids)) throw new Error('ids must be a list of node ids')
+      positionRows(positions)
+      if (ids == null) ids = q(`SELECT id FROM node WHERE graph = ? AND ${w0} ORDER BY id`).all(graph, ...a0).map(r => r.id)
+      ids = ids.map(id => key('a node id', id))
+      loadIds(ids)
+      const [w, a] = at(version ?? null, 'n.')
+      const m = q(`SELECT i.id FROM temp.ids i WHERE NOT EXISTS (SELECT 1 FROM node n WHERE n.graph = ? AND n.id = i.id AND ${w}) LIMIT 1`).get(graph, ...a)
+      if (m) throw new Error(`no node ${JSON.stringify(m.id)} in graph ${graph}${version == null ? '' : ` at version ${version}`}`)
+      const pos = new Map()
+      const inView = new Set(ids)
+      for (const [id, x, y] of positions) {
+        if (!inView.has(id)) throw new Error(`position of node ${JSON.stringify(id)}, which is not in the view`)
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`position of node ${JSON.stringify(id)} must be two finite numbers`)
+        pos.set(id, [x, y])
+      }
+      // As a hom: a task that did not write the graph yet pins the view to the head of the graph, a version
+      // that g.history(graph) lists. The content is the same as at the version of this task.
+      const pin = version ?? (written.has(graph) ? v : headOf(graph))
+      const id = Number(q('INSERT INTO view (graph, at, made) VALUES (?, ?, ?)').run(graph, pin, v).lastInsertRowid)
+      const ins = q('INSERT OR IGNORE INTO view_node (view, id, x, y) VALUES (?, ?, ?, ?)')
+      for (const n of ids) { const p = pos.get(n); ins.run(id, n, p?.[0] ?? null, p?.[1] ?? null) }
+      views.add(id)
+      return id
+    },
   }
 
   return {
@@ -550,28 +633,51 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         edges: q(`SELECT count(*) AS n FROM edge WHERE graph = ? AND ${v}`).get(graph, ...va).n,
       }
     }),
-    // For the page: every node with its position and first label, every edge as two node indexes.
-    // One read transaction: a commit of another session between the two reads can add an edge to a node
-    // that the first read did not see.
-    drawData(graph) {
-      name('a graph id', graph)
-      flush()
+    // A view: { id, graph, version (the version that it is pinned to), made, nodes (the count) }.
+    view(w) {
+      viewId(w); flush()
+      const row = viewRow(w)
+      return { id: row.id, graph: row.graph, version: row.at, made: row.made, nodes: q('SELECT count(*) AS n FROM view_node WHERE view = ?').get(w).n }
+    },
+    // The nodes of a view with their positions: [[id, x, y]], x and y null for a node with no position.
+    viewNodes(w, opts) {
+      viewId(w); flush(); viewRow(w)
+      return q('SELECT id, x, y FROM view_node WHERE view = ? ORDER BY id LIMIT ? OFFSET ?').all(w, ...page(opts)).map(r => [r.id, r.x, r.y])
+    },
+    // The view that a name points to, or null. version: an older version of the graph.
+    viewOf(graph, nm, opts = {}) {
+      name('a graph id', graph); viewName(nm); flush()
+      const [w, a] = at(opts.version)
+      return q(`SELECT view FROM vname WHERE graph = ? AND name = ? AND ${w}`).get(graph, nm, ...a)?.view ?? null
+    },
+    names: ofGraph(graph => q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
+    // For the pages: the view of a name, and the version of its last change. A name that an undo removed
+    // gives view null. A name that never had a view gives null.
+    nameHead(graph, nm) {
+      const r = q('SELECT view, v0, v1 FROM vname WHERE graph = ? AND name = ? ORDER BY v0 DESC LIMIT 1').get(name('a graph id', graph), viewName(nm))
+      return !r ? null : r.v1 == null ? { view: r.view, moved: r.v0 } : { view: null, moved: r.v1 }
+    },
+    // For the page: the nodes of a view with their first label and position, and the edges of its version
+    // whose two ends are in the view, as two node indexes. One read transaction for the three reads.
+    drawView(w) {
+      viewId(w); flush()
       const own = !db.isTransaction
       if (own) db.exec('BEGIN')
-      let nodes, edges, version
+      let row, nodes, edges
       try {
-        version = headOf(graph)
-        nodes = q('SELECT n.id, n.labels, p.x, p.y FROM node n LEFT JOIN pos p ON p.graph = n.graph AND p.id = n.id AND p.v1 IS NULL WHERE n.graph = ? AND n.v1 IS NULL ORDER BY n.rowid').all(graph)
-        edges = q('SELECT src, tgt, label FROM edge WHERE graph = ? AND v1 IS NULL ORDER BY rowid').all(graph)
+        row = viewRow(w)
+        const [wn, an] = at(row.at, 'n.'), [we, ae] = at(row.at, 'e.')
+        nodes = q(`SELECT vn.id, n.labels, vn.x, vn.y FROM view_node vn JOIN node n ON n.graph = ? AND n.id = vn.id AND ${wn} WHERE vn.view = ? ORDER BY vn.id`).all(row.graph, ...an, w)
+        edges = q(`SELECT e.src, e.tgt, e.label FROM edge e WHERE e.graph = ? AND ${we}
+          AND e.src IN (SELECT id FROM view_node WHERE view = ?) AND e.tgt IN (SELECT id FROM view_node WHERE view = ?) ORDER BY e.id`).all(row.graph, ...ae, w, w)
       } finally { if (own) db.exec('COMMIT') }
       const index = new Map(nodes.map((n, i) => [n.id, i]))
       return {
-        version,
+        view: row.id, graph: row.graph, version: row.at,
         nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y]),
         edges: edges.map(e => [index.get(e.src), index.get(e.tgt), e.label]),
       }
     },
-    positions: ofGraph(graph => q('SELECT n.id, p.x, p.y FROM node n LEFT JOIN pos p ON p.graph = n.graph AND p.id = n.id AND p.v1 IS NULL WHERE n.graph = ? AND n.v1 IS NULL ORDER BY n.id').all(graph).map(r => [r.id, r.x ?? null, r.y ?? null])),
     homs: read(() => q('SELECT id, dom, cod FROM hom WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id, dom: r.dom, cod: r.cod }))),
     mapOf(homId) {
       name('a hom id', homId)
@@ -594,7 +700,8 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     history: read(target => {
       const scope = scopeOfTarget(target), sel = 'SELECT c.seq, c.name, c.undo, EXISTS (SELECT 1 FROM commits u WHERE u.undo = c.seq) AS undone'
       const rows = scope == null
-        ? q(`${sel} FROM commits c WHERE c.seq <> ? ORDER BY c.seq`).all(notOpen())
+        // A task that only made views changed no graph: undo skips it, so the history does not list it.
+        ? q(`${sel} FROM commits c WHERE c.seq <> ? AND c.scopes <> '[]' ORDER BY c.seq`).all(notOpen())
         : q(`${sel} FROM commits c, json_each(c.scopes) j WHERE j.value = ? AND c.seq <> ? ORDER BY c.seq`).all(scope, notOpen())
       return rows.map(r => ({ version: r.seq, name: r.name, ...(r.undo == null ? {} : { undo: r.undo }), undone: !!r.undone }))
     }),

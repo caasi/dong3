@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Checks the ops of the eDSL (plugins/quiver/server/ops.mjs): CSV, import, filters and layout.
+// Checks the ops of the eDSL (plugins/quiver/server/ops.mjs): CSV, import, filters, views and layout.
 // Usage: node --test tools/quiver/test-ops.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -64,22 +64,83 @@ test('layout: two clusters joined by one edge end up apart, and each node gets a
   assert.ok(gap > spread(0) && gap > spread(1), `the clusters overlap: gap ${gap}, spreads ${spread(0)} ${spread(1)}`)
 })
 
-test('the layout op writes positions in a task, and keep holds placed nodes', () => {
+// G: a -> b, and c alone.
+function abc(s) { s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }]); s.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b' }]) }) }
+
+test('view.layout makes a new view with positions, and keep holds placed nodes', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }, { id: 'b' }]); s.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b' }]); s.setPositions('G', [['a', 5, 5]]) })
-  s.task('layout', () => ops['g.layout']('G', { keep: true }))
-  const pos = s.positions('G')
+  abc(s)
+  const v1 = s.task('v', () => ops['view.make']('G', { ids: ['a', 'b'], positions: [['a', 5, 5]] }))
+  const v2 = s.task('layout', () => ops['view.layout'](v1, { keep: true }))
+  assert.notEqual(v2, v1)
+  const pos = s.viewNodes(v2)
   assert.deepEqual(pos[0], ['a', 5, 5])
   assert.ok(pos[1][1] != null && pos[1][2] != null)
+  assert.deepEqual(s.viewNodes(v1), [['a', 5, 5], ['b', null, null]], 'the old view stays')
+  assert.equal(s.view(v2).version, s.view(v1).version, 'the same version of the graph')
+  done()
+})
+
+test('view.place makes a new view with some positions changed', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const v1 = s.task('v', () => ops['view.make']('G', { positions: [['a', 1, 1], ['b', 2, 2]] }))
+  const v2 = s.task('place', () => ops['view.place'](v1, [['b', 9, 9], ['c', 3, 3]]))
+  assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', 9, 9], ['c', 3, 3]])
+  assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['zz', 1, 1]])), /position of node "zz", which is not in the view/)
+  for (const bad of [[null, 5], [1, NaN], ['1', 2]]) {
+    assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['a', ...bad]])), /position of node "a" must be two finite numbers/)
+  }
+  assert.deepEqual(s.viewNodes(v1)[0], ['a', 1, 1], 'a bad position does not remove the old one')
+  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place'](v1, bad)), /positions must be a list of \[id, x, y\]/)
+  done()
+})
+
+test('view.make copies the positions of another view with from', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const v1 = s.task('v', () => ops['view.make']('G', { positions: [['a', 1, 1], ['c', 3, 3]] }))
+  const v2 = s.task('v2', () => ops['view.make']('G', { ids: ['a', 'b'], from: v1 }))
+  assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', null, null]])
+  s.task('h', () => { s.addGraph('H'); s.addNodes('H', [{ id: 'a' }]) })
+  assert.throws(() => s.task('bad', () => ops['view.make']('H', { from: v1 })), /view \d+ is a view of graph G, not of H/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('G', { from: v1, positions: 'x' })), /positions must be a list of \[id, x, y\]/)
+  done()
+})
+
+test('view.refresh makes a view of the newest version with the nodes and positions that are still there, and moves the name', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const v1 = s.task('v', () => { const w = ops['view.make']('G', { positions: [['a', 1, 1], ['b', 2, 2]] }); ops['view.name']('G', 'main', w); return w })
+  s.task('change', () => { s.removeNodes('G', ['b']); s.addNodes('G', [{ id: 'd' }]) })
+  const v2 = s.task('refresh', () => ops['view.refresh']('G', 'main'))
+  assert.equal(s.viewOf('G', 'main'), v2)
+  assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['c', null, null]], 'b is gone, d was not in the view')
+  assert.ok(s.view(v2).version > s.view(v1).version)
+  assert.throws(() => s.task('none', () => ops['view.refresh']('G', 'other')), /no view named other in graph G/)
+  done()
+})
+
+test('the read ops of views', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const v = s.task('v', () => { const w = ops['view.make']('G'); ops['view.name']('G', 'main', w); return w })
+  assert.equal(ops['view.of']('G', 'main'), v)
+  assert.deepEqual(ops['view.names']('G'), [{ name: 'main', view: v }])
+  assert.equal(ops['view.get'](v).nodes, 3)
+  assert.deepEqual(ops['view.nodes'](v, { limit: 1, offset: 1 }), [['b', null, null]])
   done()
 })
 
 test('the layout stops at the deadline of the run, and its task rolls back', () => {
   const { s, done } = fresh()
   const ops = makeOps(s, { fly: () => null, viewport: () => null }, { until: Date.now() - 1 })
-  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }, { id: 'b' }]) })
-  assert.throws(() => s.task('layout', () => ops['g.layout']('G', { rounds: 1e9 })), /the layout passed the deadline of the run/)
-  assert.deepEqual(s.positions('G'), [['a', null, null], ['b', null, null]])
+  abc(s)
+  const v = s.task('v', () => s.makeView('G'))
+  // The task writes before the layout throws, so the checks below fail if it does not roll back.
+  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); ops['view.layout'](v, { rounds: 1e9 }) }), /the layout passed the deadline of the run/)
+  assert.throws(() => s.view(v + 1), /no view/, 'the task rolled back: no new view')
+  assert.ok(!s.nodes('G').some(n => n.id === 'z'), 'the task rolled back: no new node')
   done()
 })
 
@@ -93,6 +154,18 @@ test('a CSV import stops at the deadline of the run, and a path that is not a fi
   assert.deepEqual(s.count('G'), { nodes: 0, edges: 0 })
   const ops = makeOps(s, { fly: () => null, viewport: () => null })
   await assert.rejects(ops['io.readCsv'](dir), /not a regular file/)
+  done()
+})
+
+test('readCsv takes limit and offset as the paged ops of the store do', async () => {
+  const { dir, ops, done } = fresh()
+  const f = path.join(dir, 't.csv')
+  fs.writeFileSync(f, 'k\na\nb\nc\n')
+  for (const [opts, re] of [[{ offset: -1 }, /offset must be an integer of 0 or more: -1/], [{ limit: -1 }, /limit must be an integer of 0 or more: -1/],
+    [{ offset: 1.5 }, /offset must be an integer of 0 or more: 1.5/], [{ limit: '2' }, /limit must be an integer of 0 or more: "2"/]])
+    await assert.rejects(ops['io.readCsv'](f, opts), re, JSON.stringify(opts))
+  assert.deepEqual(await ops['io.readCsv'](f, { limit: 0 }), [])
+  assert.equal((await ops['io.readCsv'](f)).length, 3, 'no limit reads every row')
   done()
 })
 
@@ -121,12 +194,14 @@ test('a CSV field can cross the boundary of two chunks of the read', async () =>
   done()
 })
 
-test('the layout writes no positions after the deadline of the run, also with no rounds', () => {
+test('the layout makes no view after the deadline of the run, also with no rounds', () => {
   const { s, done } = fresh()
   const late = makeOps(s, { fly: () => null, viewport: () => null }, { until: Date.now() - 1 })
-  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }]) })
-  assert.throws(() => s.task('layout', () => late['g.layout']('G', { rounds: 0 })), /passed the deadline of the run/)
-  assert.deepEqual(s.positions('G'), [['a', null, null]])
+  abc(s)
+  const v = s.task('v', () => s.makeView('G'))
+  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); late['view.layout'](v, { rounds: 0 }) }), /passed the deadline of the run/)
+  assert.throws(() => s.view(v + 1), /no view/)
+  assert.ok(!s.nodes('G').some(n => n.id === 'z'))
   done()
 })
 

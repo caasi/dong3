@@ -60,8 +60,8 @@
     {
       "name": "quiver",
       "source": "./plugins/quiver",
-      "description": "Explore property graphs together with a Claude Code session. Prototype: the agent runs code in a sandbox to build graphs in SQLite, and a token-gated WebGL page on the LAN follows each change",
-      "version": "0.3.1"
+      "description": "Explore property graphs together with a Claude Code session. Prototype: the agent runs code in a sandbox to build graphs in SQLite, and a token-gated WebGL page on the LAN shows views of the graphs and follows each move of a view name",
+      "version": "0.4.0"
     }
   ]
 }

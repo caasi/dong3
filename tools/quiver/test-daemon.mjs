@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Checks the page server of quiver and the daemon that holds the port (a copy of the wingman daemon, rules 1 to 9):
 // - idle until the first view call: no daemon, no socket;
-// - one URL per session and graph, /<session id>/g/<graph id>?t=<token>, gated by the token of its session;
+// - one URL per session, graph and view name, /<session id>/g/<graph id>/<name>?t=<token>, or view id,
+//   /<session id>/g/<graph id>/v/<view id>?t=<token>, gated by the token of its session;
+// - a page of a name gets each move of the name, with the version of the move as the event id;
 // - two sessions share one daemon and one port;
 // - a session that ends removes its route at once; the other session keeps its page;
 // - the daemon exits after the grace when the last session left, and releases the port;
@@ -125,11 +127,12 @@ await test('two view calls at once share one start', async () => {
   assert.equal(await status(urlOf(r1)), 200)
 })
 
-await test('view gives a token-gated URL for the graph', async () => {
+await test('view gives a token-gated URL for a view name of the graph, main by default', async () => {
   const r = await a.call('view', { graph: 'g1' })
   assert.ok(!r.isError, r.content[0].text)
   urlA = urlOf(r)
-  assert.match(urlA, new RegExp(`^https://127\\.0\\.0\\.1:${port}/[0-9a-f]{12}/g/g1\\?t=[0-9a-f]{32}$`))
+  assert.match(urlA, new RegExp(`^https://127\\.0\\.0\\.1:${port}/[0-9a-f]{12}/g/g1/main\\?t=[0-9a-f]{32}$`))
+  assert.match(r.content[0].text, /No view has this name yet/)
   const page = await request(urlA)
   assert.equal(page.status, 200)
   assert.match(page.body, /g1/)
@@ -140,9 +143,14 @@ await test('view gives a token-gated URL for the graph', async () => {
   assert.equal(await status(`${u.origin}${u.pathname}?t=${'0'.repeat(32)}`), 403, 'wrong token')
 })
 
-await test('a graph id that is not legal is refused', async () => {
-  const r = await a.call('view', { graph: '../x' })
-  assert.ok(r.isError)
+await test('a graph id or a view name that is not legal is refused', async () => {
+  for (const args of [{ graph: '../x' }, { graph: 'g1', name: 'v' }, { graph: 'g1', name: 'a/b' }, { graph: 'g1', view: 999 }, { graph: 'g1', name: 'main', view: 1 }]) {
+    assert.ok((await a.call('view', args)).isError, JSON.stringify(args))
+  }
+  const u = new URL(urlA)
+  for (const p of ['/g/g1/v', '/g/g1/v/0', '/g/g1/v/999', '/g/g1/main/x']) {
+    assert.equal(await status(`${u.origin}${u.pathname.replace('/g/g1/main', p)}${u.search}`), 404, p)
+  }
 })
 
 await test('two sessions share one daemon and one port', async () => {
@@ -156,7 +164,7 @@ await test('two sessions share one daemon and one port', async () => {
   assert.equal(await status(`${u.origin}${u.pathname}?t=${tokenB}`), 403, 'the token of one session does not open the other')
 })
 
-await test('run builds a graph from CSV, and the page gets its data, a change and a fly', async () => {
+await test('run builds a graph from CSV and a view named main, and the page gets the move, the view and a fly', async () => {
   fs.writeFileSync(path.join(tmp, 'n.csv'), 'id,kind\na,Person\nb,Person\nc,City\n')
   fs.writeFileSync(path.join(tmp, 'e.csv'), 'src,tgt\na,b\na,b\nb,c\n')
   const ev = events(sub(urlA, 'events'))
@@ -166,23 +174,29 @@ await test('run builds a graph from CSV, and the page gets its data, a change an
       yield g.addGraph('g1')
       yield g.addNodes('g1', [])
       yield io.importCsv('g1', { nodes: { path: ${JSON.stringify(path.join(tmp, 'n.csv'))}, label: 'kind' }, edges: { path: ${JSON.stringify(path.join(tmp, 'e.csv'))} } })
-      yield g.layout('g1')
+      const v = yield view.layout(yield view.make('g1'))
+      yield view.name('g1', 'main', v)
     })
-    return yield g.count('g1')` })
+    return [yield g.count('g1'), yield view.of('g1', 'main')]` })
   assert.ok(!r.isError, r.content[0].text)
-  assert.deepEqual(JSON.parse(r.content[0].text).result, { nodes: 3, edges: 3 })
+  const [count, main] = JSON.parse(r.content[0].text).result
+  assert.deepEqual(count, { nodes: 3, edges: 3 })
   const data = JSON.parse((await request(sub(urlA, 'data'))).body)
+  assert.equal(data.view, main)
+  assert.ok(data.moved > 0, 'the data gives the version of the move')
   assert.deepEqual(data.nodes.map(n => n.slice(0, 2)), [['a', 'Person'], ['b', 'Person'], ['c', 'City']])
   assert.ok(data.nodes.every(n => typeof n[2] === 'number' && typeof n[3] === 'number'), 'each node has a position')
   assert.deepEqual(data.edges, [[0, 1, null], [0, 1, null], [1, 2, null]])
   const fly = await a.call('run', { code: `return yield cam.fly('g1', { node: 'c' })` })
   assert.deepEqual(JSON.parse(fly.content[0].text).result, { pages: 1 })
   await sleep(200)
-  const kinds = ev.all().map(e => e.kind)
-  assert.ok(kinds.includes('changed') && kinds.includes('fly'), JSON.stringify(kinds))
-  const c = data.nodes[2], f = ev.all().find(e => e.kind === 'fly')
-  assert.deepEqual([f.x, f.y], [c[2], c[3]])
+  assert.deepEqual(ev.all(), [{ kind: 'moved', view: main, id: data.moved }, { kind: 'fly', node: 'c', zoom: null }])
   ev.req.destroy()
+  const one = await a.call('view', { graph: 'g1', view: main })
+  assert.ok(!one.isError, one.content[0].text)
+  assert.match(urlOf(one), new RegExp(`/g/g1/v/${main}\\?t=`))
+  assert.equal(await status(urlOf(one)), 200)
+  assert.deepEqual(JSON.parse((await request(sub(urlOf(one), 'data'))).body).nodes, data.nodes, 'the page of one view reads the same view')
 })
 
 await test('the agent reads the viewport that an open page sent, and no viewport of a graph with no page', async () => {
@@ -234,39 +248,45 @@ await test('another session cannot write the graph of this session', async () =>
   assert.match(r.content[0].text, /another session/)
 })
 
-await test('a page follows the writes of another session to its graph, and only to its graph', async () => {
-  const ofGb = events(sub(urlA.replace('/g/g1?', '/g/gb?'), 'events')), ofG1 = events(sub(urlA, 'events'))
+await test('a page follows the moves of another session to its name, and only to its name', async () => {
+  const ofGb = events(sub(urlA.replace('/g/g1/main?', '/g/gb/main?'), 'events')), ofG1 = events(sub(urlA, 'events'))
+  const ofOther = events(sub(urlA.replace('/g/g1/main?', '/g/gb/other?'), 'events'))
   await sleep(300)
-  const r = await b.call('run', { code: `yield* task('other', function* () { yield g.addGraph('gb') })` })
+  const r = await b.call('run', { code: `yield* task('other', function* () { yield g.addGraph('gb'); yield view.name('gb', 'main', yield view.make('gb')) })` })
   assert.ok(!r.isError, r.content[0].text)
   await sleep(1500)
-  assert.ok(ofGb.all().some(e => e.kind === 'changed'), 'no changed event on the page of gb after a write of session b')
-  assert.ok(!ofG1.all().some(e => e.kind === 'changed'), 'the page of g1 reloaded for a write to gb')
-  ofGb.req.destroy(); ofG1.req.destroy()
+  assert.ok(ofGb.all().some(e => e.kind === 'moved'), 'no moved event on the page of gb after a move of session b')
+  assert.deepEqual(ofG1.all(), [], 'the page of g1 got an event for a write to gb')
+  assert.deepEqual(ofOther.all(), [], 'the page of another name got an event')
+  ofGb.req.destroy(); ofG1.req.destroy(); ofOther.req.destroy()
 })
 
-await test('each changed event has the version as its id; a page that comes back gets the changes that it missed', async () => {
+await test('each move has its version as its id; a page that comes back gets the newest move that it missed', async () => {
   const d = JSON.parse((await request(sub(urlA, 'data'))).body)
-  assert.ok(Number.isInteger(d.version) && d.version > 0, `the data gives its version: ${d.version}`)
-  const ev = events(`${sub(urlA, 'events')}&since=${d.version}`)
+  const ev = events(`${sub(urlA, 'events')}&since=${d.moved}`)
   await sleep(300)
   assert.deepEqual(ev.all(), [], 'a page at the head gets no event when it connects')
   const fly = await a.call('run', { code: `return yield cam.fly('g1', { x: 0, y: 0 })` })
   assert.ok(!fly.isError, fly.content[0].text)
+  const add = await a.call('run', { code: `yield* task('more', function* () { yield g.addNodes('g1', [{ id: 'm' }]) })` })
+  assert.ok(!add.isError, add.content[0].text)
   await sleep(300)
-  assert.deepEqual(ev.all().map(e => e.kind), ['fly'], 'a run that writes nothing sends no changed event')
-  const r = await a.call('run', { code: `yield* task('more', function* () { yield g.addNodes('g1', [{ id: 'm' }]) })` })
+  assert.deepEqual(ev.all().map(e => e.kind), ['fly'], 'a write that does not move the name sends no event: a view never changes')
+  const r = await a.call('run', { code: `return yield* task('refresh', function* () { return yield view.refresh('g1', 'main') })` })
   assert.ok(!r.isError, r.content[0].text)
+  const fresh = JSON.parse(r.content[0].text).result
+  const undo = await a.call('run', { code: `return yield g.undo('g1')` })
+  assert.ok(!undo.isError, undo.content[0].text)
   await sleep(300)
-  const changed = ev.all().filter(e => e.kind === 'changed')
-  assert.equal(changed.length, 1)
-  assert.ok(changed[0].id > d.version)
+  const moves = ev.all().filter(e => e.kind === 'moved')
+  assert.deepEqual(moves.map(e => e.view), [fresh, d.view], 'the refresh, then the undo of it')
+  assert.ok(d.moved < moves[0].id && moves[0].id < moves[1].id)
   ev.req.destroy()
-  const back = events(sub(urlA, 'events'), { lastId: d.version })
+  const back = events(sub(urlA, 'events'), { lastId: d.moved })
   await sleep(300)
-  assert.deepEqual(back.all().map(e => [e.kind, e.id]), [['changed', changed[0].id]], 'a page that comes back with an older version reads again')
+  assert.deepEqual(back.all(), [{ kind: 'moved', view: d.view, id: moves[1].id }], 'only the newest move')
   back.req.destroy()
-  const now = events(sub(urlA, 'events'), { lastId: changed[0].id })
+  const now = events(sub(urlA, 'events'), { lastId: moves[1].id })
   await sleep(300)
   assert.deepEqual(now.all(), [], 'a page that comes back at the head does not read again')
   now.req.destroy()

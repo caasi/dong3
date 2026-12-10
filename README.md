@@ -60,12 +60,12 @@ Explore property graphs together with a Claude Code session. The agent changes t
 
 It has two tools:
 
-- `run` runs code that the agent writes, in a QuickJS sandbox. The code builds graphs and maps between graphs (homomorphisms) in a SQLite file, imports CSV files, computes a layout, and moves the camera of the page. Each `task` is one unit of undo, and makes a new version of the graphs that it wrote. The agent can read an older version, and can undo a task of a session that ended.
-- `view` gives the URL of a token-gated page for a graph, on the LAN or the tailnet. Several sessions share one port.
+- `run` runs code that the agent writes, in a QuickJS sandbox. The code builds graphs and maps between graphs (homomorphisms) in a SQLite file, imports CSV files, makes views and lays them out, and moves the camera of the pages. Each `task` is one unit of undo, and makes a new version of the graphs that it wrote. The agent can read an older version, and can undo a task of a session that ended.
+- `view` gives the URL of a token-gated page for a view name of a graph (`main` by default), or for one view, on the LAN or the tailnet. Several sessions share one port.
 
-The page draws the graph with WebGL2 and reloads after each change, also a change by another session. You can pan and zoom, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
+A page shows a view, not the whole graph. A view is a subgraph with positions in the coordinates of the graph, pinned to a version of the graph, and it never changes. The camera of a page looks at these coordinates. A view name points to a view, as a git branch points to a commit. A page of a name follows the name: when the agent moves the name, also from another session, the page draws the new view with WebGL2. An undo of the move moves the name back. You can pan and zoom, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
 
-For example, ask the agent: "Import `nodes.csv` and `edges.csv` into a graph, lay it out, and show me the node with the most edges."
+For example, ask the agent: "Import `nodes.csv` and `edges.csv` into a graph, make a view of the 50 nodes with the most edges, lay it out, and show it to me."
 
 quiver uses a local CA that you already have. Write `config.json` in the data folder of the plugin (`~/.claude/plugins/data/quiver-caasi-dong3/`):
 
@@ -78,6 +78,8 @@ quiver uses a local CA that you already have. Write `config.json` in the data fo
 ```
 
 The graphs are in `quiver-2.db` in the same folder. Version 0.3 copies the graphs of an older `quiver.db` once, as the first version, and does not change or remove the old file. A session that still runs 0.2 keeps writing `quiver.db`, and those writes do not reach `quiver-2.db`. After you update the plugin, reload the plugins in each open session before you write graphs. Each change keeps the old rows, so the file only grows.
+
+Version 0.4 keeps the positions in views, not in the graph. Its first open makes a view named `main` of each graph that has positions. An undo cannot take back this step, nor any task before it on such a graph. The page URL of 0.3 (`/g/<graph>`) no longer works: ask the agent for the URL again.
 
 The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
 
