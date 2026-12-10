@@ -244,7 +244,11 @@ function moved() {
 const es = new EventSource(api('events'))
 // The server takes a viewport only from a page that has an open event stream (409 before it): so send
 // the viewport when the stream opens, also after a reconnect, when the server forgot the viewport.
-es.addEventListener('open', moved)
+// The server keeps no events for a page that is away, so a page that was away reads the graph again:
+// after a reconnect (the stream drops when a phone locks), and when the page is visible again.
+let opened = false
+es.addEventListener('open', () => { if (opened) load(false); opened = true; moved() })
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(false) })
 es.onmessage = m => {
   const ev = JSON.parse(m.data)
   if (ev.kind === 'changed') load(G.ids.length === 0)
