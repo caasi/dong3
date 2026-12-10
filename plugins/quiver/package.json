@@ -1,0 +1,11 @@
+{
+  "name": "quiver",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Explore property graphs together with a Claude Code session: a token-gated WebGL page on the LAN",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  }
+}

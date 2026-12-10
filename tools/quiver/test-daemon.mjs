@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+// Checks the page server of quiver and the daemon that holds the port (a copy of the wingman daemon, rules 1 to 9):
+// - idle until the first view call: no daemon, no socket;
+// - one URL per session and graph, /<session id>/g/<graph id>?t=<token>, gated by the token of its session;
+// - two sessions share one daemon and one port;
+// - a session that ends removes its route at once; the other session keeps its page;
+// - the daemon exits after the grace when the last session left, and releases the port;
+// - the page does not refuse all framing (a later wingman iframe needs it).
+// Usage: node tools/quiver/test-daemon.mjs   (needs npm ci in plugins/quiver, bash and openssl)
+import { spawn, execFileSync } from 'node:child_process'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import https from 'node:https'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const PLUGIN = path.join(REPO, 'plugins/quiver')
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-test-'))
+const DATA = path.join(tmp, 'data'), TLS = path.join(tmp, 'tls')
+// The CA script of wingman: the test needs a CA, and quiver uses a CA that the user already has.
+execFileSync('bash', [path.join(REPO, 'plugins/wingman/bin/wingman-tls'), TLS, '127.0.0.1'], { stdio: 'ignore' })
+const CA = fs.readFileSync(path.join(TLS, 'ca.pem'))
+
+const GRACE = 1500
+const freePort = () => new Promise(resolve => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
+})
+const port = await freePort()
+fs.mkdirSync(DATA, { recursive: true })
+fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({
+  host: '127.0.0.1', port,
+  tls: { cert: path.join(TLS, 'server.pem'), key: path.join(TLS, 'server-key.pem'), ca: path.join(TLS, 'ca.pem') },
+}))
+
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+async function until(what, check, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await check()) return
+  assert.fail(`timed out: ${what}`)
+}
+const listening = () => new Promise(resolve => {
+  const c = net.connect(port, '127.0.0.1')
+  c.on('connect', () => { c.destroy(); resolve(true) }).on('error', () => resolve(false))
+})
+function request(url) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { ca: CA }, res => {
+      let body = ''
+      res.on('data', c => body += c).on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
+    }).on('error', reject)
+  })
+}
+const status = url => request(url).then(r => r.status, () => 0)
+const procs = () => execFileSync('ps', ['-ww', '-eo', 'pid=,args=']).toString().split('\n')
+  .map(l => /^\s*(\d+)\s(.*)$/.exec(l)).filter(Boolean).map(m => ({ pid: Number(m[1]), args: m[2].trim() }))
+const daemons = () => procs().filter(p => p.args.startsWith(`${process.execPath} ${path.join(DATA, 'daemon')}/daemon-v`))
+const sockets = () => { try { return fs.readdirSync(path.join(DATA, 'sessions')).filter(f => f.endsWith('.sock')) } catch { return [] } }
+
+// A minimal MCP client over stdio.
+function session() {
+  const env = { ...process.env, QUIVER_DATA: DATA, QUIVER_GRACE_MS: String(GRACE) }
+  const child = spawn(process.execPath, [path.join(PLUGIN, 'server/quiver.mjs')], { stdio: ['pipe', 'pipe', 'inherit'], env })
+  let buf = '', id = 0
+  const waiting = new Map()
+  child.stdout.on('data', d => {
+    buf += d
+    for (let i; (i = buf.indexOf('\n')) >= 0;) {
+      const msg = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1)
+      waiting.get(msg.id)?.(msg); waiting.delete(msg.id)
+    }
+  })
+  const rpc = (method, params = {}) => new Promise(resolve => {
+    waiting.set(++id, resolve)
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+  })
+  return {
+    child,
+    async init() {
+      await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+    },
+    call: async (name, args = {}) => (await rpc('tools/call', { name, arguments: args })).result,
+    end: () => child.stdin.end(),
+  }
+}
+const urlOf = result => /https:\/\/\S+/.exec(result.content[0].text)?.[0]
+
+let failed = false
+async function test(name, fn) {
+  try { await fn(); console.log(`ok   ${name}`) } catch (e) { failed = true; console.log(`FAIL ${name}\n     ${e.message}`) }
+}
+
+const a = session(), b = session()
+await a.init(); await b.init()
+let urlA, urlB
+
+await test('idle until the first view call', async () => {
+  await sleep(300)
+  assert.deepEqual(daemons(), [], 'no daemon')
+  assert.deepEqual(sockets(), [], 'no session socket')
+  assert.equal(await listening(), false, 'the port is free')
+})
+
+await test('two view calls at once share one start', async () => {
+  // The second call comes while the first one waits for the daemon. With on, it also asks the daemon for an address.
+  const [r1, r2] = await Promise.all([a.call('view', { graph: 'g0' }), a.call('view', { graph: 'g0', on: '127.0.0.1' })])
+  assert.ok(!r1.isError, r1.content[0].text)
+  assert.ok(!r2.isError, r2.content[0].text)
+  assert.equal(urlOf(r1), urlOf(r2))
+  assert.equal(await status(urlOf(r1)), 200)
+})
+
+await test('view gives a token-gated URL for the graph', async () => {
+  const r = await a.call('view', { graph: 'g1' })
+  assert.ok(!r.isError, r.content[0].text)
+  urlA = urlOf(r)
+  assert.match(urlA, new RegExp(`^https://127\\.0\\.0\\.1:${port}/[0-9a-f]{12}/g/g1\\?t=[0-9a-f]{32}$`))
+  const page = await request(urlA)
+  assert.equal(page.status, 200)
+  assert.match(page.body, /g1/)
+  assert.notEqual(page.headers['x-frame-options']?.toUpperCase(), 'DENY', 'framing is not refused for all origins')
+  assert.equal(page.headers['referrer-policy'], 'no-referrer', 'the token in the URL does not leave in a Referer header')
+  const u = new URL(urlA)
+  assert.equal(await status(`${u.origin}${u.pathname}`), 403, 'no token')
+  assert.equal(await status(`${u.origin}${u.pathname}?t=${'0'.repeat(32)}`), 403, 'wrong token')
+})
+
+await test('a graph id that is not legal is refused', async () => {
+  const r = await a.call('view', { graph: '../x' })
+  assert.ok(r.isError)
+})
+
+await test('two sessions share one daemon and one port', async () => {
+  urlB = urlOf(await b.call('view', { graph: 'g1' }))
+  assert.equal(new URL(urlB).port, String(port))
+  assert.notEqual(new URL(urlB).pathname.split('/')[1], new URL(urlA).pathname.split('/')[1], 'one session id each')
+  assert.equal(daemons().length, 1)
+  assert.equal(await status(urlA), 200)
+  assert.equal(await status(urlB), 200)
+  const tokenB = new URL(urlB).searchParams.get('t'), u = new URL(urlA)
+  assert.equal(await status(`${u.origin}${u.pathname}?t=${tokenB}`), 403, 'the token of one session does not open the other')
+})
+
+await test('the CA certificate is served', async () => {
+  const r = await request(`https://127.0.0.1:${port}/ca.pem`)
+  assert.equal(r.status, 200)
+  assert.equal(r.body, CA.toString())
+})
+
+await test('a session that ends removes its route; the other page stays', async () => {
+  a.end()
+  await until('session a exits', () => a.child.exitCode !== null)
+  assert.equal(a.child.exitCode, 0)
+  await until('the page of a is gone', async () => await status(urlA) === 404)
+  assert.equal(await status(urlB), 200)
+  assert.equal(sockets().length, 1)
+})
+
+await test('the daemon exits after the grace when the last session left', async () => {
+  b.end()
+  await until('session b exits', () => b.child.exitCode !== null)
+  assert.deepEqual(sockets(), [])
+  await until('the daemon exits', () => !daemons().length, GRACE + 5000)
+  assert.equal(await listening(), false, 'the port is released')
+})
+
+for (const s of [a, b]) if (s.child.exitCode === null) s.child.kill()
+for (const d of daemons()) process.kill(d.pid)
+fs.rmSync(tmp, { recursive: true, force: true })
+process.exit(failed ? 1 : 0)

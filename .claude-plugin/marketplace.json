@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "caasi's plugin collection for Claude Code",
-    "version": "1.7.0",
+    "version": "1.8.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [
@@ -56,6 +56,12 @@
       "source": "./plugins/wingman",
       "description": "Talk with a Claude Code session from another device: a token-gated HTTPS page on the LAN, a local ASR backend for your speech, and a short spoken reply through a local TTS backend. Starts nothing until /wingman:start",
       "version": "0.8.5"
+    },
+    {
+      "name": "quiver",
+      "source": "./plugins/quiver",
+      "description": "Explore property graphs together with a Claude Code session. In progress: this version serves only a token-gated page for each graph on the LAN or the tailnet",
+      "version": "0.1.0"
     }
   ]
 }

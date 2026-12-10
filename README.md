@@ -54,6 +54,22 @@ Talk with a Claude Code session by voice, from a different device. Claude Code a
 
 See [plugins/wingman/skills/wingman/README.md](plugins/wingman/skills/wingman/README.md) for full documentation.
 
+### quiver
+
+Explore property graphs together with a Claude Code session. The agent changes the graphs and the camera. You pan and zoom a WebGL page. quiver is in progress, and the plan is in [docs/superpowers/plans/024-quiver.md](docs/superpowers/plans/024-quiver.md). This version has one tool, `view`, which gives the URL of a token-gated page for a graph, on the LAN or the tailnet. Several sessions share one port. The page shows only the id of the graph.
+
+quiver uses a local CA that you already have. Write `config.json` in the data folder of the plugin (`~/.claude/plugins/data/quiver-caasi-dong3/`):
+
+```json
+{
+  "host": "192.168.1.10",
+  "port": 41700,
+  "tls": { "cert": "/path/to/server.pem", "key": "/path/to/server-key.pem", "ca": "/path/to/ca.pem" }
+}
+```
+
+The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
+
 ## Install
 
 ```bash
