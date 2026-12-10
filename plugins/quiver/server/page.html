@@ -168,29 +168,21 @@ function frame(t) {
   hudEl.textContent = `quiver: ${GRAPH}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
 }
 
-// Names when the view is close: at most LABELS, no two in one cell of the screen.
+// Names when the view is close: all of them, when the view holds at most LABELS nodes.
+// No cell rule: a rule that picks some names makes them blink while the view moves.
 const LABELS = 300
 function drawLabels(dpr) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, innerWidth, innerHeight)
   if (G.ids.length > 300000) return
   // Names only when the view holds few nodes: a crowded view of names is noise.
-  let visible = 0
-  for (let i = 0; i < G.ids.length && visible <= LABELS; i++) {
+  const visible = []
+  for (let i = 0; i < G.ids.length && visible.length <= 3 * LABELS; i++) {
     const [px, py] = toScreen(G.x[i], G.y[i])
-    if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) visible++
+    if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) visible.push(i, px, py)
   }
-  if (visible > LABELS) return
+  if (visible.length > 3 * LABELS) return
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
-  const used = new Set(), CW = 90, CH = 16
-  let shown = 0
-  for (let i = 0; i < G.ids.length && shown < LABELS; i++) {
-    const [px, py] = toScreen(G.x[i], G.y[i])
-    if (px < 0 || py < 0 || px > innerWidth || py > innerHeight) continue
-    const key = Math.floor(px / CW) * 100003 + Math.floor(py / CH)
-    if (used.has(key)) continue
-    used.add(key); shown++
-    ctx.fillText(G.ids[i], px + 6, py)
-  }
+  for (let k = 0; k < visible.length; k += 3) ctx.fillText(G.ids[visible[k]], visible[k + 1] + 6, visible[k + 2])
 }
 
 // --- minimap: the whole graph once per load, and the viewport rectangle each frame

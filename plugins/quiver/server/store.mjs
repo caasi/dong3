@@ -454,6 +454,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     ORDER BY he.from_id`).all(h.dom, ...ae, h.cod, ...af, h.id).map(r => r.id)
 
   function checkHom(homId) {
+    name('a hom id', homId)
     flush()
     const h = homOf(homId)
     const [w, a] = at(h.dv)
@@ -467,21 +468,31 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     }
   }
 
-  const page = ({ limit = 1000, offset = 0 } = {}) => [limit, offset]
+  const whole = (what, v) => { if (!Number.isInteger(v)) throw new Error(`${what} must be an integer: ${JSON.stringify(v)}`); return v }
+  const page = ({ limit = 1000, offset = 0 } = {}) => [whole('limit', limit), whole('offset', offset)]
+  // The values that SQLite can compare with a JSON value. An object or an array would give a raw SQLite error.
+  const scalar = v => v === null || ['string', 'number', 'boolean', 'bigint'].includes(typeof v)
   // A filter of nodes or edges: { label, where: { key: value } }. A key goes in as a JSON path parameter, not as SQL.
   function filter(t, { label, where = {} } = {}) {
     const sql = [], args = []
     if (label != null) {
       sql.push(t === 'node' ? 'EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)' : 'label = ?')
+      if (typeof label !== 'string') throw new Error(`label must be a string: ${JSON.stringify(label)}`)
       args.push(label)
     }
-    for (const [k, val] of Object.entries(where)) { sql.push('json_extract(props, ?) = ?'); args.push(`$.${JSON.stringify(k)}`, val) }
+    for (const [k, val] of Object.entries(where)) {
+      if (!scalar(val)) throw new Error(`a where value must be a string, a number, a boolean or null: ${JSON.stringify(k)}`)
+      sql.push('json_extract(props, ?) = ?'); args.push(`$.${JSON.stringify(k)}`, val)
+    }
     return [sql.map(x => ` AND ${x}`).join(''), args]
   }
   const nodeRow = r => ({ id: r.id, labels: JSON.parse(r.labels), props: JSON.parse(r.props) })
   const edgeRow = r => ({ id: r.id, src: r.src, tgt: r.tgt, label: r.label, props: JSON.parse(r.props) })
   // Each read first runs the kept writes of the open task, so that it sees them.
   const read = fn => (...args) => { flush(); return fn(...args) }
+  // The id comes from the code of the agent: without this check, an object gives a raw SQLite error.
+  // The check comes before the kept writes run, so that a bad id gives its own error.
+  const ofGraph = fn => (graph, ...rest) => read(fn)(name('a graph id', graph), ...rest)
   const notOpen = () => v ?? -1
 
   // --- writes: checked here, kept, and run later (see flush)
@@ -489,7 +500,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   const W = {
     addGraph(id) { writing(name('a graph id', id)); keep('addGraph', null, [id]) },
     addNodes(graph, nodes) {
-      writing(graph)
+      writing(name('a graph id', graph))
       keep('addNodes', graph, nodes.map(n => {
         const labels = n.labels ?? []
         if (!Array.isArray(labels) || !labels.every(l => typeof l === 'string')) throw new Error(`labels of node ${JSON.stringify(n.id)} must be a list of strings`)
@@ -497,16 +508,16 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       }))
     },
     addEdges(graph, edges) {
-      writing(graph)
+      writing(name('a graph id', graph))
       keep('addEdges', graph, edges.map(e => ({ id: key('an edge id', e.id), src: key('a source', e.src), tgt: key('a target', e.tgt), label: e.label ?? null, props: JSON.stringify(e.props ?? {}) })))
     },
-    removeNodes(graph, ids) { writing(graph); keep('removeNodes', graph, ids.map(id => key('a node id', id))) },
-    removeEdges(graph, ids) { writing(graph); keep('removeEdges', graph, ids.map(id => key('an edge id', id))) },
-    setNodeProps(graph, patches) { writing(graph); keep('setNodeProps', graph, patches.map(([id, p]) => [key('a node id', id), p])) },
-    setEdgeProps(graph, patches) { writing(graph); keep('setEdgeProps', graph, patches.map(([id, p]) => [key('an edge id', id), p])) },
+    removeNodes(graph, ids) { writing(name('a graph id', graph)); keep('removeNodes', graph, ids.map(id => key('a node id', id))) },
+    removeEdges(graph, ids) { writing(name('a graph id', graph)); keep('removeEdges', graph, ids.map(id => key('an edge id', id))) },
+    setNodeProps(graph, patches) { writing(name('a graph id', graph)); keep('setNodeProps', graph, patches.map(([id, p]) => [key('a node id', id), p])) },
+    setEdgeProps(graph, patches) { writing(name('a graph id', graph)); keep('setEdgeProps', graph, patches.map(([id, p]) => [key('an edge id', id), p])) },
     // The layout of a graph: x and y of each node, written by the agent (the page only draws).
     setPositions(graph, rows) {
-      writing(graph)
+      writing(name('a graph id', graph))
       for (const [id, x, y] of rows) if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`position of node ${JSON.stringify(id)} must be two finite numbers`)
       keep('setPositions', graph, rows.map(([id, x, y]) => [key('a node id', id), x, y]))
     },
@@ -523,12 +534,16 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     task, begin, commit, rollback, undo, ...W,
     checkHom,
     graphs: read(() => q('SELECT id FROM graph WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id }))),
-    nodes: read((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('node', opts); return q(`SELECT id, labels, props FROM node WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(nodeRow) }),
-    edges: read((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
+    nodes: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('node', opts); return q(`SELECT id, labels, props FROM node WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(nodeRow) }),
+    edges: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
     // Two indexed reads, not one with OR: an OR of src and tgt does not use the indexes (plan 024).
-    neighbors: read((graph, id, opts) => q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND v1 IS NULL AND src = ?
-      UNION SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND v1 IS NULL AND tgt = ? ORDER BY id LIMIT ? OFFSET ?`).all(graph, id, graph, id, ...page(opts)).map(edgeRow)),
-    count: read((graph, opts = {}) => {
+    neighbors(graph, id, opts) {
+      name('a graph id', graph); key('a node id', id)
+      flush()
+      return q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND v1 IS NULL AND src = ?
+        UNION SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND v1 IS NULL AND tgt = ? ORDER BY id LIMIT ? OFFSET ?`).all(graph, id, graph, id, ...page(opts)).map(edgeRow)
+    },
+    count: ofGraph((graph, opts = {}) => {
       const [v, va] = at(opts.version)
       return {
         nodes: q(`SELECT count(*) AS n FROM node WHERE graph = ? AND ${v}`).get(graph, ...va).n,
@@ -539,6 +554,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     // One read transaction: a commit of another session between the two reads can add an edge to a node
     // that the first read did not see.
     drawData(graph) {
+      name('a graph id', graph)
       flush()
       const own = !db.isTransaction
       if (own) db.exec('BEGIN')
@@ -555,12 +571,16 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         edges: edges.map(e => [index.get(e.src), index.get(e.tgt), e.label]),
       }
     },
-    positions: read(graph => q('SELECT n.id, p.x, p.y FROM node n LEFT JOIN pos p ON p.graph = n.graph AND p.id = n.id AND p.v1 IS NULL WHERE n.graph = ? AND n.v1 IS NULL ORDER BY n.id').all(graph).map(r => [r.id, r.x ?? null, r.y ?? null])),
+    positions: ofGraph(graph => q('SELECT n.id, p.x, p.y FROM node n LEFT JOIN pos p ON p.graph = n.graph AND p.id = n.id AND p.v1 IS NULL WHERE n.graph = ? AND n.v1 IS NULL ORDER BY n.id').all(graph).map(r => [r.id, r.x ?? null, r.y ?? null])),
     homs: read(() => q('SELECT id, dom, cod FROM hom WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id, dom: r.dom, cod: r.cod }))),
-    mapOf: read(homId => ({
-      nodes: q('SELECT from_id, to_id FROM hom_node WHERE hom = ? AND v1 IS NULL ORDER BY from_id').all(homId).map(r => [r.from_id, r.to_id]),
-      edges: q('SELECT from_id, to_id FROM hom_edge WHERE hom = ? AND v1 IS NULL ORDER BY from_id').all(homId).map(r => [r.from_id, r.to_id]),
-    })),
+    mapOf(homId) {
+      name('a hom id', homId)
+      flush()
+      return {
+        nodes: q('SELECT from_id, to_id FROM hom_node WHERE hom = ? AND v1 IS NULL ORDER BY from_id').all(homId).map(r => [r.from_id, r.to_id]),
+        edges: q('SELECT from_id, to_id FROM hom_edge WHERE hom = ? AND v1 IS NULL ORDER BY from_id').all(homId).map(r => [r.from_id, r.to_id]),
+      }
+    },
     // Changes when another connection commits, not for the commits of this one (SQLite: PRAGMA data_version).
     dataVersion: () => q('PRAGMA data_version').get().data_version,
     // The commits after version "since", for the events of the pages. seq: the latest version.
