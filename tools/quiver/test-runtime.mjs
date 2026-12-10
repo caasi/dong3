@@ -40,14 +40,14 @@ test('a task builds a graph, waits for an async op, and returns a value', async 
     log('nodes', n)
     return n`)
   assert.deepEqual(r, { result: 2, logs: ['nodes 2'] })
-  assert.deepEqual(s.history(), ['build'])
+  assert.deepEqual(s.history().map(c => c.name), ['build'])
   done()
 })
 
 test('a failed op rolls the task back, and the error comes back', async () => {
   const { s, run, done } = fresh()
   const r = await run(`yield* task('bad', function* () { yield g.addGraph('G'); yield g.addEdges('G', [{ id: 'e', src: 'a', tgt: 'zz' }]) })`)
-  assert.match(r.error, /FOREIGN KEY/)
+  assert.match(r.error, /no node "a" in graph G/)
   assert.deepEqual(s.graphs(), [])
   assert.equal(s.openTasks(), 0)
   done()

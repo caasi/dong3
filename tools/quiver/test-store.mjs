@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Checks the SQLite store of quiver (plugins/quiver/server/store.mjs). The rules come from the Alloy
-// model tools/quiver/alloy/store.als: the schema keeps each map inside its two graphs, and the code
-// checks preservation on the mapped part when the outermost task commits. A map can be partial.
+// models tools/quiver/alloy/store.als and versions.als, and the undo rule from tools/quiver/tla/Versions.tla:
+// each commit makes a version, a hom is pinned to versions of its graphs, and the commit of the outermost
+// task checks each map that it wrote. A map can be partial.
 // Usage: node tools/quiver/test-store.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
+const { DatabaseSync } = await import('node:sqlite')
 
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-'))
@@ -29,6 +32,8 @@ function sample(s) {
   })
 }
 const ids = rows => rows.map(r => r.id)
+const counts = ({ unmappedNodes, unmappedEdges, broken }) => ({ unmappedNodes, unmappedEdges, broken })
+const names = h => h.map(c => c.name)
 
 test('parallel edges and a self-loop are legal', () => {
   const { s, done } = fresh()
@@ -55,7 +60,7 @@ test('a homomorphism G -> T: parallel edges share a type, and a check reports no
     s.mapNodes('typing', [['a', 'N'], ['b', 'N']])
     s.mapEdges('typing', [['e1', 'r'], ['e2', 'r'], ['e3', 'r']])
   })
-  assert.deepEqual(s.checkHom('typing'), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
+  assert.deepEqual(counts(s.checkHom('typing')), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
   done()
 })
 
@@ -72,7 +77,7 @@ test('a partial map is legal, and the check counts what is not mapped', () => {
   const { s, done } = fresh()
   sample(s)
   s.task('partial', () => { s.addHom('h', 'G', 'T'); s.mapNodes('h', [['b', 'N']]); s.mapEdges('h', [['e3', 'r']]) })
-  assert.deepEqual(s.checkHom('h'), { unmappedNodes: 1, unmappedEdges: 2, broken: [] })
+  assert.deepEqual(counts(s.checkHom('h')), { unmappedNodes: 1, unmappedEdges: 2, broken: [] })
   done()
 })
 
@@ -85,6 +90,8 @@ test('a task that breaks preservation rolls back, also when an end of the edge i
   assert.equal(s.homs().length, 0, 'the hom of the failed task is gone')
   // The end a of e1 has no map: a missing row must not pass the check.
   assert.throws(() => s.task('bad2', () => { s.addHom('h', 'G', 'T'); s.mapNodes('h', [['b', 'N']]); s.mapEdges('h', [['e1', 'r']]) }), /e1/)
+  // The same for the target end b of e1.
+  assert.throws(() => s.task('bad3', () => { s.addHom('h', 'G', 'T'); s.mapNodes('h', [['a', 'N']]); s.mapEdges('h', [['e1', 'r']]) }), /e1/)
   done()
 })
 
@@ -106,7 +113,7 @@ test('a nested task joins the outer one, and undo takes back the outer task', ()
     s.addNodes('G', [{ id: 'c' }])
     s.task('inner', () => s.addEdges('G', [{ id: 'e4', src: 'c', tgt: 'a' }]))
   })
-  assert.deepEqual(s.history().slice(-1), ['outer'])
+  assert.deepEqual(names(s.history()).slice(-1), ['outer'])
   assert.equal(s.undo(), 'outer')
   assert.deepEqual(ids(s.nodes('G')), ['a', 'b'])
   assert.deepEqual(ids(s.edges('G')), ['e1', 'e2', 'e3'])
@@ -127,7 +134,7 @@ test('an inner task that fails and is caught rolls back only itself', () => {
   done()
 })
 
-test('remove nodes takes their edges and their map rows, and undo brings all back', () => {
+test('remove nodes takes their edges; a hom stays on its versions; undo brings all back', () => {
   const { s, done } = fresh()
   sample(s)
   s.task('type G', () => {
@@ -136,23 +143,52 @@ test('remove nodes takes their edges and their map rows, and undo brings all bac
   s.task('remove a', () => s.removeNodes('G', ['a']))
   assert.deepEqual(ids(s.nodes('G')), ['b'])
   assert.deepEqual(ids(s.edges('G')), ['e3'])
-  assert.deepEqual(s.checkHom('typing'), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
+  const c = s.checkHom('typing')
+  assert.deepEqual(counts(c), { unmappedNodes: 0, unmappedEdges: 0, broken: [] }, 'the hom reads the version that it is pinned to')
+  assert.ok(c.dom.version < c.dom.head, 'the domain has a newer version than the hom')
+  assert.equal(s.mapOf('typing').nodes.length, 2, 'the map keeps its rows')
   s.undo()
   assert.deepEqual(s.nodes('G')[0], { id: 'a', labels: ['Person'], props: { name: 'Ann' } })
   assert.deepEqual(ids(s.edges('G')), ['e1', 'e2', 'e3'])
-  assert.deepEqual(s.mapOf('typing').nodes.length, 2)
-  assert.deepEqual(s.mapOf('typing').edges.length, 3)
   done()
 })
 
-test('a node of a codomain that a map uses can be removed, and the check stays clean', () => {
+test('a node of a codomain that a map uses can be removed, and the hom stays clean', () => {
   const { s, done } = fresh()
   sample(s)
   s.task('type G', () => {
     s.addHom('typing', 'G', 'T'); s.mapNodes('typing', [['a', 'N'], ['b', 'N']]); s.mapEdges('typing', [['e1', 'r'], ['e2', 'r'], ['e3', 'r']])
   })
   s.task('remove N', () => s.removeNodes('T', ['N']))
-  assert.deepEqual(s.checkHom('typing'), { unmappedNodes: 2, unmappedEdges: 3, broken: [] })
+  assert.deepEqual(counts(s.checkHom('typing')), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
+  done()
+})
+
+test('an old version of a graph can be read', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const v = s.history().at(-1).version
+  s.task('remove a', () => s.removeNodes('G', ['a']))
+  assert.deepEqual(ids(s.nodes('G', { version: v })), ['a', 'b'])
+  assert.deepEqual(ids(s.edges('G', { version: v })), ['e1', 'e2', 'e3'])
+  assert.deepEqual(s.count('G', { version: v }), { nodes: 2, edges: 3 })
+  assert.deepEqual(s.count('G'), { nodes: 1, edges: 1 })
+  done()
+})
+
+test('a new hom on newer versions can start from the map of an older hom', () => {
+  const { s, done } = fresh()
+  sample(s)
+  s.task('type G', () => {
+    s.addHom('typing', 'G', 'T'); s.mapNodes('typing', [['a', 'N'], ['b', 'N']]); s.mapEdges('typing', [['e1', 'r'], ['e2', 'r'], ['e3', 'r']])
+  })
+  s.task('more G', () => s.addNodes('G', [{ id: 'c' }]))
+  s.task('typing2', () => s.addHom('typing2', 'G', 'T', { from: 'typing' }))
+  assert.deepEqual(counts(s.checkHom('typing2')), { unmappedNodes: 1, unmappedEdges: 0, broken: [] })
+  const c = s.checkHom('typing2')
+  assert.equal(c.dom.version, c.dom.head)
+  s.task('remove a', () => s.removeNodes('G', ['a']))
+  assert.throws(() => s.task('typing3', () => s.addHom('typing3', 'G', 'T', { from: 'typing' })), /typing3.*"a"/s, 'a copy that maps a node that is gone rolls back')
   done()
 })
 
@@ -181,7 +217,7 @@ test('the store survives a reopen, with its history', () => {
   s.close()
   const s2 = openStore(file)
   assert.deepEqual(ids(s2.edges('G')), ['e1', 'e2', 'e3'])
-  assert.equal(s2.undo(), 'sample')
+  assert.equal(s2.undo(), 'sample', 'the same owner id is the same session')
   s2.close()
   fs.rmSync(dir, { recursive: true, force: true })
 })
@@ -217,20 +253,44 @@ test('a claim of a process that ended does not block', () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('undo takes back the last task of this session only, and not over a later task of another session', () => {
+test('undo() takes back the last task of this session; undo(graph) also takes back a task of an ended session', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-')), file = path.join(dir, 'quiver.db')
   const a = openStore(file, { id: 'A', pid: process.pid })
-  a.task('a1', () => { a.addGraph('G'); a.addGraph('K') })
+  a.task('a1', () => a.addGraph('G'))
+  a.task('a2', () => a.addNodes('G', [{ id: 'n' }]))
   a.close()
   const b = openStore(file, { id: 'B', pid: process.pid })
-  b.task('b1', () => b.addNodes('G', [{ id: 'n' }]))
-  assert.equal(b.undo(), 'b1')
-  b.task('b2', () => b.addNodes('G', [{ id: 'n' }]))
+  assert.equal(b.undo(), null, 'B has no task of its own')
+  assert.equal(b.undo('G'), 'a2')
+  assert.deepEqual(ids(b.nodes('G')), [])
+  assert.equal(b.undo('G'), 'a1')
+  assert.deepEqual(b.graphs(), [])
+  assert.equal(b.undo('G'), null)
   b.close()
-  const a2 = openStore(file, { id: 'A', pid: process.pid })
-  assert.throws(() => a2.undo(), /b2/)
-  a2.close()
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('an undo of a task is refused when a later live task wrote another graph of that task (Versions.tla)', () => {
+  const { s, done } = fresh()
+  s.task('both', () => { s.addGraph('G'); s.addGraph('H'); s.addNodes('G', [{ id: 'g' }]); s.addNodes('H', [{ id: 'h' }]) })
+  s.task('H only', () => s.addNodes('H', [{ id: 'h2' }]))
+  assert.throws(() => s.undo('G'), /cannot undo "both": the later task "H only" changed H/)
+  assert.equal(s.undo('H'), 'H only')
+  assert.equal(s.undo('G'), 'both')
+  assert.deepEqual(s.graphs(), [])
+  done()
+})
+
+test('undo is a new version: the history grows, and an undone task is marked', () => {
+  const { s, done } = fresh()
+  sample(s)
+  s.task('c', () => s.addNodes('G', [{ id: 'c' }]))
+  s.undo()
+  const h = s.history()
+  assert.deepEqual(h.map(c => [c.name, c.undo ?? null, c.undone]), [['sample', null, false], ['c', null, true], ['undo c', h[1].version, false]])
+  assert.ok(h[0].version < h[1].version && h[1].version < h[2].version)
+  assert.deepEqual(names(s.history('T')), ['sample'], 'the history of one graph')
+  done()
 })
 
 test('positions are rows of the layout, and undo restores them', () => {
@@ -238,7 +298,9 @@ test('positions are rows of the layout, and undo restores them', () => {
   sample(s)
   s.task('layout', () => s.setPositions('G', [['a', 1, 2], ['b', 3, 4]]))
   assert.deepEqual(s.positions('G'), [['a', 1, 2], ['b', 3, 4]])
-  s.undo()
+  s.task('layout 2', () => s.setPositions('G', [['a', 5, 6]]))
+  assert.deepEqual(s.positions('G'), [['a', 5, 6], ['b', 3, 4]])
+  s.undo(); s.undo()
   assert.deepEqual(s.positions('G'), [['a', null, null], ['b', null, null]])
   done()
 })
@@ -265,13 +327,52 @@ test('a position for a node that does not exist is refused, so undo stays possib
   done()
 })
 
-test('a removal that deletes map rows claims their hom: the hom of another live session blocks it', () => {
+test('a removal does not touch a hom of another session: the hom stays on its versions', () => {
   const { a, b, done } = two()
   b.task('Y', () => { b.addGraph('Y'); b.addNodes('Y', [{ id: 'y' }, { id: 'z' }]) })
   a.task('X', () => { a.addGraph('X'); a.addNodes('X', [{ id: 'x' }]); a.addHom('h', 'X', 'Y'); a.mapNodes('h', [['x', 'y']]) })
-  assert.throws(() => b.task('rm', () => b.removeNodes('Y', ['y'])), /hom:h is written by another session/)
+  b.task('rm', () => b.removeNodes('Y', ['y']))
   assert.deepEqual(a.mapOf('h').nodes, [['x', 'y']])
-  b.task('rm z', () => b.removeNodes('Y', ['z']))
+  assert.deepEqual(counts(a.checkHom('h')), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
+  done()
+})
+
+test('writes in one task are kept and merged: the last position of a node wins, and an add then a remove leaves nothing', () => {
+  const { s, done } = fresh()
+  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
+  s.task('many', () => {
+    for (let i = 0; i < 5; i++) s.setPositions('G', [['n', i, i]])
+    s.addNodes('G', [{ id: 'tmp' }])
+    s.removeNodes('G', ['tmp'])
+  })
+  assert.deepEqual(s.positions('G'), [['n', 4, 4]])
+  done()
+})
+
+test('a write that names a row that does not exist fails at the next read, inside its task', () => {
+  const { s, done } = fresh()
+  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
+  s.begin('t')
+  s.setNodeProps('G', [['zz', { a: 1 }]])
+  assert.throws(() => s.nodes('G'), /no node "zz" in graph G/)
+  s.rollback()
+  assert.deepEqual(ids(s.nodes('G')), ['n'])
+  done()
+})
+
+test('a removal of 1000 nodes from 100 000 is fast', () => {
+  const { s, done } = fresh()
+  const N = 100000
+  s.task('big', () => {
+    s.addGraph('G')
+    s.addNodes('G', Array.from({ length: N }, (_, i) => ({ id: `n${i}` })))
+    s.addEdges('G', Array.from({ length: 3 * N }, (_, i) => ({ id: `e${i}`, src: `n${Math.floor(i / 3)}`, tgt: `n${(i * 7919) % N}` })))
+  })
+  const t0 = performance.now()
+  s.task('rm', () => { for (let i = 0; i < 1000; i++) s.removeNodes('G', [`n${i * 100}`]) })
+  const ms = performance.now() - t0
+  assert.equal(s.count('G').nodes, N - 1000)
+  assert.ok(ms < 2000, `took ${Math.round(ms)} ms`)
   done()
 })
 
@@ -292,15 +393,16 @@ test('a position must be two finite numbers', () => {
   done()
 })
 
-test('an undo and a new task between two reads of the log still show a new row', () => {
+test('the log since a version names each later commit, also an undo', () => {
   const { s, done } = fresh()
   s.task('a', () => s.addGraph('G'))
   s.task('b', () => s.addNodes('G', [{ id: 'n' }]))
-  const before = s.logSince(Infinity)
+  const before = s.logSince(0).seq
   s.undo()
   s.task('c', () => s.addNodes('G', [{ id: 'm' }]))
-  const after = s.logSince(before.seq)
-  assert.equal(after.rows.length, 1, 'the row of task c has a seq that the log did not use before')
+  const after = s.logSince(before)
+  assert.deepEqual(after.rows.map(r => r.scopes), [['G'], ['G']])
+  assert.equal(after.seq, s.history().at(-1).version)
   done()
 })
 
@@ -314,4 +416,219 @@ test('a close with an open task still frees the claims of the session', () => {
   b.task('write', () => b.addNodes('G', [{ id: 'y' }]))
   assert.deepEqual(b.nodes('G').map(n => n.id), ['y'], 'the open task of A was discarded')
   b.close(); fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a store of 0.2 is copied once into the new file as one version, and the old file stays', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-'))
+  const oldFile = path.join(dir, 'quiver.db'), file = path.join(dir, 'quiver-2.db')
+  // The tables of 0.2 that hold data, without their keys: the copy reads only these columns.
+  const old = new DatabaseSync(oldFile)
+  old.exec(`CREATE TABLE graph (id TEXT); CREATE TABLE node (graph TEXT, id TEXT, labels TEXT, props TEXT, x REAL, y REAL);
+    CREATE TABLE edge (graph TEXT, id TEXT, src TEXT, tgt TEXT, label TEXT, props TEXT); CREATE TABLE hom (id TEXT, dom TEXT, cod TEXT);
+    CREATE TABLE hom_node (hom TEXT, dom TEXT, cod TEXT, from_id TEXT, to_id TEXT); CREATE TABLE hom_edge (hom TEXT, dom TEXT, cod TEXT, from_id TEXT, to_id TEXT);
+    INSERT INTO graph VALUES ('G'), ('T');
+    INSERT INTO node VALUES ('G', 'a', '["P"]', '{"n":1}', 1, 2), ('G', 'b', '[]', '{}', NULL, NULL), ('T', 'N', '[]', '{}', NULL, NULL);
+    INSERT INTO edge VALUES ('G', 'e', 'a', 'b', 'knows', '{}'), ('T', 'r', 'N', 'N', NULL, '{}');
+    INSERT INTO hom VALUES ('h', 'G', 'T');
+    INSERT INTO hom_node VALUES ('h', 'G', 'T', 'a', 'N'), ('h', 'G', 'T', 'b', 'N'); INSERT INTO hom_edge VALUES ('h', 'G', 'T', 'e', 'r');`)
+  old.close()
+  const s = openStore(file, { id: 'A', pid: process.pid }, { from: oldFile })
+  assert.deepEqual(s.nodes('G'), [{ id: 'a', labels: ['P'], props: { n: 1 } }, { id: 'b', labels: [], props: {} }])
+  assert.deepEqual(s.positions('G'), [['a', 1, 2], ['b', null, null]])
+  assert.deepEqual(s.edges('G'), [{ id: 'e', src: 'a', tgt: 'b', label: 'knows', props: {} }])
+  assert.deepEqual(counts(s.checkHom('h')), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
+  assert.deepEqual(s.history().map(c => [c.version, c.name]), [[1, 'copy of quiver.db']])
+  assert.equal(s.undo('G'), null, 'the copy cannot be undone')
+  s.close()
+  const again = openStore(file, { id: 'B', pid: process.pid }, { from: oldFile })
+  assert.equal(again.history().length, 1, 'the copy runs once')
+  again.close()
+  assert.ok(fs.existsSync(oldFile))
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('undo({hom}) takes back the last task that wrote a hom, also a task of an ended session', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-')), file = path.join(dir, 'quiver.db')
+  const a = openStore(file, { id: 'A', pid: process.pid })
+  sample(a)
+  a.task('type G', () => { a.addHom('typing', 'G', 'T'); a.mapNodes('typing', [['a', 'N']]) })
+  a.close()
+  const b = openStore(file, { id: 'B', pid: process.pid })
+  assert.equal(b.undo({ hom: 'typing' }), 'type G')
+  assert.deepEqual(b.homs(), [])
+  assert.deepEqual(ids(b.nodes('G')), ['a', 'b'], 'the graphs stay')
+  assert.throws(() => b.undo({ hom: 'no/such' }), /a hom id/)
+  b.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a write error drops the writes kept since the last read; a nested task keeps the error to itself', () => {
+  const { s, done } = fresh()
+  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
+  s.begin('outer')
+  s.addNodes('G', [{ id: 'x' }])
+  s.count('G')
+  s.addNodes('G', [{ id: 'lost' }])
+  s.removeNodes('G', ['zz'])
+  assert.throws(() => s.count('G'), /no node "zz"/)
+  assert.throws(() => s.task('inner', () => { s.addNodes('G', [{ id: 'also lost' }]); s.removeNodes('G', ['zz']) }), /no node "zz"/)
+  s.addNodes('G', [{ id: 'y' }])
+  s.commit()
+  assert.deepEqual(ids(s.nodes('G')), ['n', 'x', 'y'])
+  done()
+})
+
+test('undo selects its task under the write lock: a task that commits while the undo waits is not lost', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-')), file = path.join(dir, 'quiver.db')
+  const a = openStore(file, { id: 'A', pid: process.pid })
+  a.task('make g', () => { a.addGraph('G'); a.addNodes('G', [{ id: 'a' }]) })
+  a.close()
+  // Another process holds the write lock in a task, then commits. Its claim names a pid that does not run,
+  // as the claim of a session that crashed after its commit: the claim does not refuse the undo.
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    const { openStore } = await import(${JSON.stringify(path.join(REPO, 'plugins/quiver/server/store.mjs'))})
+    const s = openStore(${JSON.stringify(file)}, { id: 'C', pid: 4194303 })
+    s.begin('add b'); s.addNodes('G', [{ id: 'b' }]); s.count('G')
+    console.log('holding')
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000)
+    s.commit(); process.exit(0)`], { stdio: ['ignore', 'pipe', 'inherit'] })
+  await new Promise(resolve => child.stdout.on('data', d => { if (String(d).includes('holding')) resolve() }))
+  const b = openStore(file, { id: 'B', pid: process.pid })
+  assert.equal(b.undo('G'), 'add b')
+  assert.deepEqual(ids(b.nodes('G')), ['a'])
+  b.close()
+  await new Promise(resolve => child.exitCode === null ? child.on('exit', resolve) : resolve())
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('after a caught write error, the task can write again and commit', () => {
+  const { s, done } = fresh()
+  s.task('g', () => { s.addGraph('A'); s.addGraph('B'); s.addNodes('A', [{ id: 'n' }]) })
+  s.begin('t')
+  s.addHom('h', 'A', 'B')
+  s.addNodes('A', [{ id: 'n' }])
+  assert.throws(() => s.count('A'), /node "n" exists/)
+  s.addNodes('A', [{ id: 'm' }])
+  s.commit()
+  assert.equal(s.openTasks(), 0)
+  assert.deepEqual(s.homs(), [], 'the hom went with the error')
+  assert.deepEqual(ids(s.nodes('A')), ['m', 'n'])
+  done()
+})
+
+test('a task that changes nothing makes no version, and so undo does not use it up', () => {
+  const { s, done } = fresh()
+  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
+  s.begin('outer')
+  assert.throws(() => s.task('inner', () => { s.addNodes('G', [{ id: 'x' }]); throw new Error('stop') }), /stop/)
+  s.commit()
+  s.task('empty remove', () => s.removeNodes('G', []))
+  s.begin('failed write'); s.removeNodes('G', ['zz']); assert.throws(() => s.count('G')); s.commit()
+  assert.deepEqual(names(s.history()), ['g'])
+  assert.equal(s.undo(), 'g')
+  done()
+})
+
+test('two large writes of one kind in one task are merged without a stack overflow', () => {
+  const { s, done } = fresh()
+  const batch = (from, n) => Array.from({ length: n }, (_, i) => ({ id: `n${from + i}` }))
+  s.task('big', () => { s.addGraph('G'); s.addNodes('G', batch(0, 150000)); s.addNodes('G', batch(150000, 150000)) })
+  assert.equal(s.count('G').nodes, 300000)
+  done()
+})
+
+test('a version that is not an integer is refused with a clear error', () => {
+  const { s, done } = fresh()
+  sample(s)
+  for (const version of ['abc', 1.5, '1 OR 1'])
+    for (const read of [() => s.nodes('G', { version }), () => s.edges('G', { version }), () => s.count('G', { version })])
+      assert.throws(read, /a version must be an integer/)
+  assert.deepEqual(s.count('G', { version: 0 }), { nodes: 0, edges: 0 })
+  done()
+})
+
+test('a task lists only the graphs whose rows it changed, so undo(graph) never takes back a task that did not change it', () => {
+  const { s, done } = fresh()
+  s.task('make', () => { s.addGraph('G'); s.addGraph('H'); s.addNodes('G', [{ id: 'g' }]) })
+  s.task('h only', () => { s.addNodes('H', [{ id: 'h' }]); s.removeNodes('G', []) })
+  s.begin('caught')
+  s.addNodes('H', [{ id: 'r' }]); s.count('H')
+  s.removeNodes('G', ['missing'])
+  assert.throws(() => s.count('G'))
+  s.commit()
+  assert.deepEqual(names(s.history('G')), ['make'])
+  assert.throws(() => s.undo('G'), /cannot undo "make": the later task "caught" changed H/)
+  done()
+})
+
+test('a write that gives a row the value that it has makes no version', () => {
+  const { s, done } = fresh()
+  sample(s)
+  s.task('type G', () => { s.addHom('typing', 'G', 'T'); s.mapNodes('typing', [['a', 'N'], ['b', 'N']]) })
+  s.task('layout', () => s.setPositions('G', [['a', 1, 2]]))
+  s.task('same props', () => { s.setNodeProps('G', [['a', { name: 'Ann' }]]); s.setNodeProps('G', [['b', {}]]) })
+  s.task('same position', () => s.setPositions('G', [['a', 1, 2]]))
+  s.task('same map', () => s.mapNodes('typing', [['a', 'N']]))
+  assert.deepEqual(names(s.history()), ['sample', 'type G', 'layout'])
+  s.task('one new', () => s.setPositions('G', [['a', 1, 2], ['b', 3, 4]]))
+  assert.deepEqual(names(s.history()).at(-1), 'one new')
+  assert.deepEqual(s.positions('G'), [['a', 1, 2], ['b', 3, 4]])
+  done()
+})
+
+test('history({hom}) lists the tasks that wrote a hom', () => {
+  const { s, done } = fresh()
+  sample(s)
+  s.task('type G', () => { s.addHom('typing', 'G', 'T'); s.mapNodes('typing', [['a', 'N']]) })
+  s.task('more map', () => s.mapNodes('typing', [['b', 'N']]))
+  assert.deepEqual(names(s.history({ hom: 'typing' })), ['type G', 'more map'])
+  assert.throws(() => s.history({ hom: 'a/b' }), /a hom id/)
+  done()
+})
+
+test('a hom is checked on its pinned versions, not on the head', () => {
+  const { s, done } = fresh()
+  s.task('graphs', () => {
+    s.addGraph('G'); s.addGraph('T')
+    s.addNodes('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'u' }]); s.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b' }])
+    s.addNodes('T', [{ id: 'N' }, { id: 'M' }]); s.addEdges('T', [{ id: 'r', src: 'N', tgt: 'N' }])
+  })
+  s.task('hom', () => { s.addHom('h', 'G', 'T'); s.mapNodes('h', [['a', 'N'], ['b', 'N'], ['c', 'N']]); s.mapEdges('h', [['e', 'r']]) })
+  // After the pin: a mapped node of the domain is removed, a node is added, and the image edge moves.
+  s.task('later', () => {
+    s.removeNodes('G', ['c']); s.addNodes('G', [{ id: 'd' }])
+    s.removeEdges('T', ['r']); s.count('T'); s.addEdges('T', [{ id: 'r', src: 'M', tgt: 'M' }])
+  })
+  // The old hom can still get a pair: its domain is the pinned version, where the mapped node c exists.
+  s.task('more', () => s.mapNodes('h', [['u', 'N']]))
+  assert.deepEqual(s.mapOf('h').nodes, [['a', 'N'], ['b', 'N'], ['c', 'N'], ['u', 'N']])
+  // On the pinned versions, e maps to an r with the ends N -> N, and the domain has no d.
+  assert.deepEqual(counts(s.checkHom('h')), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
+  done()
+})
+
+test('a nested rollback and a failed flush take back the scopes that their writes changed', () => {
+  const { s, done } = fresh()
+  s.task('make', () => { s.addGraph('G'); s.addGraph('H'); s.addNodes('G', [{ id: 'g' }]) })
+  // The inner task runs its write (a read), then fails. The outer task changes nothing.
+  s.begin('outer')
+  try { s.task('inner', () => { s.addNodes('G', [{ id: 'x' }]); s.count('G'); throw new Error('stop') }) } catch {}
+  s.commit()
+  // One flush: the write to H changes rows, then the write to G fails. The error is caught.
+  s.begin('batch')
+  s.addNodes('H', [{ id: 'r' }]); s.removeNodes('G', ['missing'])
+  assert.throws(() => s.count('G'), /missing/)
+  s.commit()
+  assert.deepEqual(names(s.history()), ['make'])
+  assert.deepEqual(names(s.history('H')), ['make'])
+  done()
+})
+
+test('history leaves out the open task', () => {
+  const { s, done } = fresh()
+  s.task('g', () => s.addGraph('G'))
+  s.begin('open one'); s.addNodes('G', [{ id: 'a' }]); s.count('G')
+  assert.deepEqual(names(s.history()), ['g'])
+  s.rollback()
+  done()
 })
