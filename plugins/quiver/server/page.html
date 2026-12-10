@@ -2,15 +2,256 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>quiver: {{GRAPH}}</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
-  main { display: grid; place-items: center; height: 100%; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e0f12; color: #cfd3da; font: 12px system-ui, sans-serif; }
+  #gl, #text { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  #text { pointer-events: none; }
+  #hud { position: fixed; left: 8px; top: 8px; padding: 4px 8px; background: #0009; border-radius: 4px; white-space: pre; pointer-events: none; }
+  #mini { position: fixed; right: 8px; bottom: 8px; width: 180px; height: 180px; background: #000a; border: 1px solid #333; border-radius: 4px; touch-action: none; }
 </style>
 </head>
 <body>
-<!-- A placeholder: the WebGL renderer comes in step 6 of plan 024. -->
-<main><p>quiver: graph <b>{{GRAPH}}</b></p></main>
+<canvas id="gl"></canvas>
+<canvas id="text"></canvas>
+<canvas id="mini"></canvas>
+<div id="hud">quiver: {{GRAPH}}</div>
+<script>
+'use strict'
+// The human can only pan and zoom. The agent changes the graph and can move the camera (an SSE "fly").
+// A pan or a zoom by the human stops a fly. The page sends its viewport, so the agent can read it.
+const GRAPH = '{{GRAPH}}'
+const token = new URLSearchParams(location.search).get('t')
+const api = sub => `${location.pathname.replace(/\/$/, '')}/${sub}?t=${encodeURIComponent(token)}`
+const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hud')
+const gl = cv.getContext('webgl2', { antialias: true })
+const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
+
+const VS = `#version 300 es
+layout(location=0) in vec2 p; layout(location=1) in vec4 col;
+uniform vec2 scale, off; uniform float size; out vec4 vc;
+void main(){ gl_Position = vec4(p * scale + off, 0., 1.); gl_PointSize = size; vc = col; }`
+const FS = `#version 300 es
+precision mediump float; in vec4 vc; uniform bool round; uniform float alpha; out vec4 o;
+void main(){ if (round) { vec2 d = gl_PointCoord - .5; if (dot(d, d) > .25) discard; } o = vec4(vc.rgb, vc.a * alpha); }`
+function shader(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s)
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s))
+  return s
+}
+const P = gl.createProgram()
+gl.attachShader(P, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(P, shader(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(P)
+const U = Object.fromEntries(['scale', 'off', 'size', 'round', 'alpha'].map(n => [n, gl.getUniformLocation(P, n)]))
+gl.useProgram(P); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+const posBuf = gl.createBuffer(), colBuf = gl.createBuffer(), idxBuf = gl.createBuffer(), vao = gl.createVertexArray()
+gl.bindVertexArray(vao)
+gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0)
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
+gl.bindVertexArray(null)
+
+// --- the graph
+let G = { ids: [], labels: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, bounds: [-1, -1, 1, 1], placed: 0 }
+const palette = new Map()
+function colorOf(label) {
+  if (!palette.has(label)) {
+    let h = 0; for (const c of String(label)) h = (h * 31 + c.charCodeAt(0)) >>> 0
+    const hue = (h % 360) / 360, s = label == null ? 0 : 0.65, l = 0.62
+    const f = n => { const k = (n + hue * 12) % 12, a = s * Math.min(l, 1 - l); return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))) }
+    palette.set(label, [f(0), f(8), f(4)])
+  }
+  return palette.get(label)
+}
+// Two "changed" events start two loads, and their answers can come back in either order.
+// Only the answer of the last load is drawn, so an older graph never replaces a newer one.
+let loads = 0
+// Until the first fit, the human sees no graph: the page sends no viewport, and the agent reads the empty
+// one from the server (or the view of another page).
+let hasFit = false
+async function load(fit) {
+  const mine = ++loads
+  const r = await fetch(api('data'))
+  if (mine !== loads) return
+  if (!r.ok) { hudEl.textContent = `quiver: ${GRAPH}: HTTP ${r.status}`; return }
+  const d = await r.json(), n = d.nodes.length
+  if (mine !== loads) return
+  const x = new Float32Array(n), y = new Float32Array(n), col = new Uint8Array(n * 4), pos = new Float32Array(n * 2)
+  let placed = 0
+  for (let i = 0; i < n; i++) {
+    let [, label, px, py] = d.nodes[i]
+    // A node with no layout yet goes on a spiral, so that it shows before g.layout runs.
+    if (px == null || py == null) { const a = i * 2.39996, rr = 10 * Math.sqrt(i); px = rr * Math.cos(a); py = rr * Math.sin(a) } else placed++
+    x[i] = px; y[i] = py; pos[2 * i] = px; pos[2 * i + 1] = py
+    const c = colorOf(label); col.set([c[0], c[1], c[2], 230], 4 * i)
+  }
+  const idx = new Uint32Array(d.edges.length * 2); let m = 0
+  for (const [a, b] of d.edges) if (a != null && b != null) { idx[m++] = a; idx[m++] = b }
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx.subarray(0, m), gl.STATIC_DRAW)
+  let b = [Infinity, Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < n; i++) { b[0] = Math.min(b[0], x[i]); b[1] = Math.min(b[1], y[i]); b[2] = Math.max(b[2], x[i]); b[3] = Math.max(b[3], y[i]) }
+  if (!n) b = [-1, -1, 1, 1]
+  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), x, y, edges: m / 2, bounds: b, placed }
+  drawMini()
+  if (fit) { fitView(); hasFit = true; moved() }
+  dirty()
+}
+
+// --- camera: cam.k is CSS px per world unit
+const cam = { x: 0, y: 0, k: 1 }
+let flying = null
+function fitView() {
+  const [x0, y0, x1, y1] = G.bounds
+  cam.x = (x0 + x1) / 2; cam.y = (y0 + y1) / 2
+  cam.k = 0.9 * Math.min(innerWidth / Math.max(x1 - x0, 1e-6), innerHeight / Math.max(y1 - y0, 1e-6))
+}
+const toWorld = (sx, sy) => [cam.x + (sx - innerWidth / 2) / cam.k, cam.y - (sy - innerHeight / 2) / cam.k]
+const toScreen = (wx, wy) => [innerWidth / 2 + (wx - cam.x) * cam.k, innerHeight / 2 - (wy - cam.y) * cam.k]
+function human() { flying = null; moved() }
+
+// --- drawing
+let pending = false, frames = 0, fpsT = performance.now(), fps = 0
+function dirty() { if (!pending) { pending = true; requestAnimationFrame(frame) } }
+function frame(t) {
+  pending = false
+  if (flying) {
+    const u = Math.min(1, (t - flying.t0) / 700), e = u < 0.5 ? 2 * u * u : 1 - (-2 * u + 2) ** 2 / 2
+    cam.x = flying.from.x + (flying.to.x - flying.from.x) * e
+    cam.y = flying.from.y + (flying.to.y - flying.from.y) * e
+    cam.k = Math.exp(Math.log(flying.from.k) + (Math.log(flying.to.k) - Math.log(flying.from.k)) * e)
+    if (u < 1) dirty(); else { flying = null; moved() }
+  }
+  const dpr = devicePixelRatio, W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr)
+  for (const c of [cv, tc]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H }
+  gl.viewport(0, 0, W, H); gl.clearColor(0.055, 0.06, 0.07, 1); gl.clear(gl.COLOR_BUFFER_BIT)
+  const sx = 2 * cam.k / innerWidth, sy = 2 * cam.k / innerHeight
+  gl.uniform2f(U.scale, sx, sy); gl.uniform2f(U.off, -cam.x * sx, -cam.y * sy)
+  gl.bindVertexArray(vao)
+  gl.uniform1i(U.round, 0); gl.uniform1f(U.alpha, G.edges > 50000 ? 0.25 : 0.5); gl.uniform1f(U.size, 1)
+  gl.drawElements(gl.LINES, G.edges * 2, gl.UNSIGNED_INT, 0)
+  const size = Math.max(2, Math.min(14, 0.6 * cam.k)) * dpr
+  gl.uniform1i(U.round, size > 3 ? 1 : 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.size, size)
+  gl.drawArrays(gl.POINTS, 0, G.ids.length)
+  gl.bindVertexArray(null)
+  drawLabels(dpr)
+  drawViewRect()
+  frames++
+  if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
+  hudEl.textContent = `quiver: ${GRAPH}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+}
+
+// Names when the view is close: at most LABELS, no two in one cell of the screen.
+const LABELS = 300
+function drawLabels(dpr) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, innerWidth, innerHeight)
+  if (G.ids.length > 300000) return
+  // Names only when the view holds few nodes: a crowded view of names is noise.
+  let visible = 0
+  for (let i = 0; i < G.ids.length && visible <= LABELS; i++) {
+    const [px, py] = toScreen(G.x[i], G.y[i])
+    if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) visible++
+  }
+  if (visible > LABELS) return
+  ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
+  const used = new Set(), CW = 90, CH = 16
+  let shown = 0
+  for (let i = 0; i < G.ids.length && shown < LABELS; i++) {
+    const [px, py] = toScreen(G.x[i], G.y[i])
+    if (px < 0 || py < 0 || px > innerWidth || py > innerHeight) continue
+    const key = Math.floor(px / CW) * 100003 + Math.floor(py / CH)
+    if (used.has(key)) continue
+    used.add(key); shown++
+    ctx.fillText(G.ids[i], px + 6, py)
+  }
+}
+
+// --- minimap: the whole graph once per load, and the viewport rectangle each frame
+let miniImg = null, miniK = 1
+const MS = 180
+function miniXY(wx, wy) { const [x0, y0, x1, y1] = G.bounds; return [MS / 2 + (wx - (x0 + x1) / 2) * miniK, MS / 2 - (wy - (y0 + y1) / 2) * miniK] }
+function drawMini() {
+  const dpr = devicePixelRatio
+  mc.width = MS * dpr; mc.height = MS * dpr
+  const [x0, y0, x1, y1] = G.bounds
+  miniK = 0.9 * MS / Math.max(x1 - x0, y1 - y0, 1e-6)
+  mctx.setTransform(dpr, 0, 0, dpr, 0, 0); mctx.clearRect(0, 0, MS, MS)
+  const step = Math.max(1, Math.floor(G.ids.length / 50000))
+  for (let i = 0; i < G.ids.length; i += step) {
+    const [mx, my] = miniXY(G.x[i], G.y[i]), c = colorOf(G.labels[i])
+    mctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`; mctx.fillRect(mx, my, 1, 1)
+  }
+  miniImg = mctx.getImageData(0, 0, mc.width, mc.height)
+}
+function drawViewRect() {
+  if (!miniImg) return
+  mctx.putImageData(miniImg, 0, 0)
+  const [ax, ay] = toWorld(0, 0), [bx, by] = toWorld(innerWidth, innerHeight)
+  const [p0x, p0y] = miniXY(ax, ay), [p1x, p1y] = miniXY(bx, by)
+  mctx.strokeStyle = '#fff'; mctx.lineWidth = 1; mctx.strokeRect(p0x, p0y, Math.max(2, p1x - p0x), Math.max(2, p1y - p0y))
+}
+mc.addEventListener('pointerdown', e => {
+  const r = mc.getBoundingClientRect(), [x0, y0, x1, y1] = G.bounds
+  cam.x = (x0 + x1) / 2 + (e.clientX - r.left - MS / 2) / miniK; cam.y = (y0 + y1) / 2 - (e.clientY - r.top - MS / 2) / miniK
+  human(); dirty()
+})
+
+// --- input: drag, pinch, wheel, keys. Each one is the human, so it stops a fly.
+const pts = new Map(); let drag = null, pinch = null
+function gesture() {
+  const p = [...pts.values()]; drag = pinch = null
+  if (p.length === 1) drag = { x: p[0].x, y: p[0].y, cx: cam.x, cy: cam.y }
+  else if (p.length >= 2) { const mx = (p[0].x + p[1].x) / 2, my = (p[0].y + p[1].y) / 2; pinch = { d0: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1, k0: cam.k, w: toWorld(mx, my) } }
+}
+cv.addEventListener('pointerdown', e => { pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); cv.setPointerCapture(e.pointerId); gesture(); human() })
+cv.addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId)) return
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); const p = [...pts.values()]
+  if (pinch && p.length >= 2) {
+    const mx = (p[0].x + p[1].x) / 2, my = (p[0].y + p[1].y) / 2
+    cam.k = pinch.k0 * Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) / pinch.d0
+    cam.x = pinch.w[0] - (mx - innerWidth / 2) / cam.k; cam.y = pinch.w[1] + (my - innerHeight / 2) / cam.k
+  } else if (drag) { cam.x = drag.cx - (e.clientX - drag.x) / cam.k; cam.y = drag.cy + (e.clientY - drag.y) / cam.k }
+  human(); dirty()
+})
+const lift = e => { pts.delete(e.pointerId); gesture() }
+cv.addEventListener('pointerup', lift); cv.addEventListener('pointercancel', lift)
+function zoomAt(sx, sy, f) { const [wx, wy] = toWorld(sx, sy); cam.k *= f; cam.x = wx - (sx - innerWidth / 2) / cam.k; cam.y = wy + (sy - innerHeight / 2) / cam.k; human(); dirty() }
+cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)) }, { passive: false })
+addEventListener('keydown', e => {
+  const s = 80 / cam.k
+  if (e.key === 'ArrowLeft') cam.x -= s; else if (e.key === 'ArrowRight') cam.x += s
+  else if (e.key === 'ArrowUp') cam.y += s; else if (e.key === 'ArrowDown') cam.y -= s
+  else if (e.key === '+' || e.key === '=') return zoomAt(innerWidth / 2, innerHeight / 2, 1.25)
+  else if (e.key === '-') return zoomAt(innerWidth / 2, innerHeight / 2, 0.8)
+  else if (e.key === 'Home') fitView(); else return
+  human(); dirty()
+})
+addEventListener('resize', () => { moved(); dirty() })
+
+// --- the viewport for the agent, at most every 300 ms
+let sendTimer = null
+function moved() {
+  clearTimeout(sendTimer)
+  // Each caller (resize, pan, fly, load, the open of the stream) goes through this one place.
+  if (!hasFit) return
+  const v = { x: cam.x, y: cam.y, zoom: cam.k, width: innerWidth / cam.k, height: innerHeight / cam.k }
+  sendTimer = setTimeout(() => fetch(api('viewport'), { method: 'POST', body: JSON.stringify(v) }).catch(() => {}), 300)
+}
+
+// --- events from the session
+const es = new EventSource(api('events'))
+// The server takes a viewport only from a page that has an open event stream (409 before it): so send
+// the viewport when the stream opens, also after a reconnect, when the server forgot the viewport.
+es.addEventListener('open', moved)
+es.onmessage = m => {
+  const ev = JSON.parse(m.data)
+  if (ev.kind === 'changed') load(G.ids.length === 0)
+  else if (ev.kind === 'fly') { flying = { t0: performance.now(), from: { ...cam }, to: { x: ev.x, y: ev.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty() }
+}
+load(true)
+window.__quiver = { cam, get G() { return G }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+</script>
 </body>
 </html>
