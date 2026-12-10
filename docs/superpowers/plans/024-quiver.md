@@ -100,8 +100,8 @@ Other measured facts:
 | 7 | Edges cost more than nodes because of vertex work and rasterization of lines, not because long lines fill many pixels | A spike page with edges inside clusters only | 6 |
 | 8 | Culling with a spatial index keeps the cost of a frame bounded by the screen, not by the size of the graph | The tune bench on the new renderer | 6 |
 | 9 | A hierarchy from community detection (for example Leiden) gives a useful LOD pyramid | Maintenance of the library, then a run on the user's data | 8 |
-| 11 | quiver and wingman work in one session: the user speaks on the wingman page, and the agent changes the quiver page | Start both plugins in one session | 5 |
 | 10 | Neo4j can store a homomorphism (a node map and an edge map) in a useful form | Design it with the user before step 10 | 10 |
+| 11 | quiver and wingman work in one session: the user speaks on the wingman page, and the agent changes the quiver page | Start both plugins in one session | 5 |
 
 ## Steps
 
@@ -147,6 +147,7 @@ Each step names the proposed items that it uses. The user accepted them (see abo
 - 3D.
 - Edges that point to edges (option a).
 - Search or editing by the human.
+- The quiver page inside the wingman page. The user plans a local-only iframe in wingman, and a quiver page can go in it later. So do not block framing of the quiver page for all origins. A later step can allow only the wingman origin (`frame-ancestors`).
 
 ## Spike code
 
