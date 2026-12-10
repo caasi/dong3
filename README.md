@@ -60,7 +60,7 @@ Explore property graphs together with a Claude Code session. The agent changes t
 
 It has two tools:
 
-- `run` runs code that the agent writes, in a QuickJS sandbox. The code builds graphs and maps between graphs (homomorphisms) in a SQLite file, imports CSV files, computes a layout, and moves the camera of the page. Each `task` is one unit of undo.
+- `run` runs code that the agent writes, in a QuickJS sandbox. The code builds graphs and maps between graphs (homomorphisms) in a SQLite file, imports CSV files, computes a layout, and moves the camera of the page. Each `task` is one unit of undo, and makes a new version of the graphs that it wrote. The agent can read an older version, and can undo a task of a session that ended.
 - `view` gives the URL of a token-gated page for a graph, on the LAN or the tailnet. Several sessions share one port.
 
 The page draws the graph with WebGL2 and reloads after each change, also a change by another session. You can pan and zoom, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
@@ -76,6 +76,8 @@ quiver uses a local CA that you already have. Write `config.json` in the data fo
   "tls": { "cert": "/path/to/server.pem", "key": "/path/to/server-key.pem", "ca": "/path/to/ca.pem" }
 }
 ```
+
+The graphs are in `quiver-2.db` in the same folder. Version 0.3 copies the graphs of an older `quiver.db` once, as the first version, and does not change or remove the old file. A session that still runs 0.2 keeps writing `quiver.db`, and those writes do not reach `quiver-2.db`. After you update the plugin, reload the plugins in each open session before you write graphs. Each change keeps the old rows, so the file only grows.
 
 The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
 
