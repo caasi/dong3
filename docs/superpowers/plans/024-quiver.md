@@ -39,7 +39,7 @@ quiver is a Claude Code plugin in this repository. With it, a user and an agent 
 An agent proposed these items. The user accepted them on 2026-12-10.
 
 - One graph has one writer at a time: the agent of one session. Other sessions can read the graph.
-- Each graph page is at `/g/<graphId>`, and its URL holds a token.
+- Each graph has a page, and its URL holds a token. The URL is `/<sessionId>/g/<graphId>` (the user chose this on 2026-12-10, so the daemon rules of wingman stay as they are). The URL does not lock the graph: two sessions can open one graph, so the lock for one writer is in the store (step 3).
 - The agent uses three tools: `run(code)`, `inspect(ref, budget)` and `view(ref)`.
 - For long sessions: short names for graphs and selections, and a notebook of findings. The notebook can be a quiver graph (an idea of the user, not decided). Checkpoints of the op log wait until the op log is too long.
 - Undo uses inverse patches, not snapshots.
@@ -91,9 +91,9 @@ Other measured facts:
 
 | # | Fact | How to check | Step |
 |---|---|---|---|
-| 1 | A plugin update keeps `${CLAUDE_PLUGIN_DATA}` | Plugin documentation, or an update test | 1 |
+| 1 | A plugin update keeps `${CLAUDE_PLUGIN_DATA}`. The plugin documentation says so (read on 2026-12-10, not tested). | An update test | 1 |
 | 2 | The Node version on each other machine has `node:sqlite`. quiver runs on the Linux machine first, where this is measured. | `node --version` on that machine | before it runs there |
-| 3 | A plugin can ship npm dependencies in the same way as wingman (`package.json` at the plugin root) | The wingman notes in `CLAUDE.md`, then an install test | 1 |
+| 3 | A marketplace install runs the dependency install when the plugin root has `package.json` and a lockfile. The plugin documentation says so (read on 2026-12-10, not tested). A plugin from a local path gets no install. | An install from the marketplace | 1 |
 | 4 | "GML" is Graph Modelling Language, not Geography Markup Language | The first GML file from the user | 4 |
 | 5 | The layout of the user's CSV files (one file for nodes and one for edges, or another layout) | The first CSV files from the user | 4 |
 | 6 | With bulk ops, an op round trip of 17 µs is fast enough, also with SQLite behind it | Import of 1M nodes, timed | 4 |
@@ -108,7 +108,7 @@ Other measured facts:
 Each step names the proposed items that it uses. The user accepted them (see above).
 
 1. **Plugin skeleton.** Make `plugins/quiver/` with `.claude-plugin/plugin.json`, `.mcp.json`, a Node MCP server, and a daemon that holds the port (a copy of the wingman daemon). Serve one page for each graph, over HTTPS.
-   - Proposed: the `/g/<graphId>` route and the token.
+   - Done on 2026-12-10: `view(graph, on)`, the daemon, the token, and `tools/quiver/test-daemon.mjs`. Not done: the entry in `marketplace.json` and the README. Add them when quiver is useful.
    - CA: as in wingman, `config.json` gives the paths of the server certificate, its key and the CA certificate. If the user has no CA, guide the user to make one (wingman uses `bin/wingman-tls`).
    - Check: two sessions share one port. The daemon stops 10 s after the last session.
    - Facts: 1, 3.
@@ -116,7 +116,7 @@ Each step names the proposed items that it uses. The user accepted them (see abo
    - Proposed: inverse patches, names, the notebook.
    - Check: tests for parallel edges, self-loops, a homomorphism round trip, and the undo of a task.
 3. **eDSL runtime.** Run the QuickJS sandbox and the generator driver, with `task`, a host rollback when the guest stops at the deadline, a deadline, a memory limit, and one FIFO write queue for each graph.
-   - Proposed: one writer for each graph.
+   - The lock for one writer for each graph, in SQLite.
    - Check: the sandbox spike cases A to I (listed above) become tests.
 4. **Bulk ops, import and loading in parts.** Import CSV and GML into a graph, with one op for each batch. Load a graph in parts.
    - Proposed: the frontier.
