@@ -108,7 +108,7 @@ Other measured facts:
 Each step names the proposed items that it uses. The user accepted them (see above).
 
 1. **Plugin skeleton.** Make `plugins/quiver/` with `.claude-plugin/plugin.json`, `.mcp.json`, a Node MCP server, and a daemon that holds the port (a copy of the wingman daemon). Serve one page for each graph, over HTTPS.
-   - Done on 2026-12-10: `view(graph, on)`, the daemon, the token, and `tools/quiver/test-daemon.mjs`. Not done: the entry in `marketplace.json` and the README. Add them when quiver is useful.
+   - Done on 2026-12-10: `view(graph, on)`, the daemon, the token, and `tools/quiver/test-daemon.mjs`. Also in `marketplace.json` and the README, so that the user can install it early.
    - CA: as in wingman, `config.json` gives the paths of the server certificate, its key and the CA certificate. If the user has no CA, guide the user to make one (wingman uses `bin/wingman-tls`).
    - Check: two sessions share one port. The daemon stops 10 s after the last session.
    - Facts: 1, 3.
