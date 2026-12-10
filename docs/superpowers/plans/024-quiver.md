@@ -34,16 +34,16 @@ quiver is a Claude Code plugin in this repository. With it, a user and an agent 
 - The agent composes actions in an eDSL, not in a new language. Almost every action is `(...args) => Promise<T>` or a lazy form of it. Try generators first, as the do-notation. A group of composed actions is one undo unit (`task`).
 - The daemon has the same lifecycle as the wingman daemon. Copy the wingman daemon. Do not share code with wingman yet.
 
-## Proposed
+## Proposed, then decided
 
-The agent proposed these items. The user did not accept them yet.
+An agent proposed these items. The user accepted them on 2026-12-10.
 
-- One graph has one writer at a time: the agent of one session.
+- One graph has one writer at a time: the agent of one session. Other sessions can read the graph.
 - Each graph page is at `/g/<graphId>`, and its URL holds a token.
 - The agent uses three tools: `run(code)`, `inspect(ref, budget)` and `view(ref)`.
-- For long sessions: short names for graphs and selections, a notebook of findings, and checkpoints of the op log.
+- For long sessions: short names for graphs and selections, and a notebook of findings. The notebook can be a quiver graph (an idea of the user, not decided). Checkpoints of the op log wait until the op log is too long.
 - Undo uses inverse patches, not snapshots.
-- For loading in parts: the engine keeps a frontier (the nodes that have neighbors that are not loaded yet).
+- For loading in parts: the engine keeps a frontier (the nodes that have neighbors that are not loaded yet). The sources are SQLite and CSV. Neo4j is a later idea.
 - Camera: a pan or a zoom by the human stops a fly animation of the agent. The agent can read the current viewport.
 - Rendering: culling with a spatial index, and a budget for labels.
 
@@ -100,11 +100,12 @@ Other measured facts:
 | 7 | Edges cost more than nodes because of vertex work and rasterization of lines, not because long lines fill many pixels | A spike page with edges inside clusters only | 6 |
 | 8 | Culling with a spatial index keeps the cost of a frame bounded by the screen, not by the size of the graph | The tune bench on the new renderer | 6 |
 | 9 | A hierarchy from community detection (for example Leiden) gives a useful LOD pyramid | Maintenance of the library, then a run on the user's data | 8 |
+| 11 | quiver and wingman work in one session: the user speaks on the wingman page, and the agent changes the quiver page | Start both plugins in one session | 5 |
 | 10 | Neo4j can store a homomorphism (a node map and an edge map) in a useful form | Design it with the user before step 10 | 10 |
 
 ## Steps
 
-Each step names the proposed items that it uses. Ask the user about them before the step.
+Each step names the proposed items that it uses. The user accepted them (see above).
 
 1. **Plugin skeleton.** Make `plugins/quiver/` with `.claude-plugin/plugin.json`, `.mcp.json`, a Node MCP server, and a daemon that holds the port (a copy of the wingman daemon). Serve one page for each graph, over HTTPS.
    - Proposed: the `/g/<graphId>` route and the token.
@@ -123,6 +124,7 @@ Each step names the proposed items that it uses. Ask the user about them before 
    - Facts: 4, 5, 6.
 5. **Tools and skill.** Make the tools, and a skill that gives the types of the eDSL.
    - Proposed: the three tools `run`, `inspect` and `view`.
+   - Fact: 11.
    - Check: the skill is a prompt output, so its behavior claims need five simulation runs across model tiers (see the review-loop skill).
 6. **Renderer.** Draw the graph with WebGL2, with the quotient levels, the labels and the minimap.
    - Proposed: culling, the label budget, the camera rule, the readable viewport.
