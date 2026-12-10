@@ -92,7 +92,7 @@ Other measured facts:
 | # | Fact | How to check | Step |
 |---|---|---|---|
 | 1 | A plugin update keeps `${CLAUDE_PLUGIN_DATA}` | Plugin documentation, or an update test | 1 |
-| 2 | The Node version on the macOS machine has `node:sqlite` | `node --version` there | 1 |
+| 2 | The Node version on each other machine has `node:sqlite`. quiver runs on the Linux machine first, where this is measured. | `node --version` on that machine | before it runs there |
 | 3 | A plugin can ship npm dependencies in the same way as wingman (`package.json` at the plugin root) | The wingman notes in `CLAUDE.md`, then an install test | 1 |
 | 4 | "GML" is Graph Modelling Language, not Geography Markup Language | The first GML file from the user | 4 |
 | 5 | The layout of the user's CSV files (one file for nodes and one for edges, or another layout) | The first CSV files from the user | 4 |
@@ -111,7 +111,7 @@ Each step names the proposed items that it uses. The user accepted them (see abo
    - Proposed: the `/g/<graphId>` route and the token.
    - CA: as in wingman, `config.json` gives the paths of the server certificate, its key and the CA certificate. If the user has no CA, guide the user to make one (wingman uses `bin/wingman-tls`).
    - Check: two sessions share one port. The daemon stops 10 s after the last session.
-   - Facts: 1, 2, 3.
+   - Facts: 1, 3.
 2. **Store.** Make the SQLite schema: graphs, nodes, edges, properties, homomorphisms (node map and edge map), and an op log. Each edge has its own id, so parallel edges and self-loops are legal.
    - Proposed: inverse patches, names, the notebook.
    - Check: tests for parallel edges, self-loops, a homomorphism round trip, and the undo of a task.
