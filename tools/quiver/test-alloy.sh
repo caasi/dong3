@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Check the Alloy model of the quiver store (tools/quiver/alloy/store.als).
+# Each run and check in the model has an expect, so exit 0 means that each one gave the expected result.
+#
+# Usage: ALLOY_JAR=/path/to/org.alloytools.alloy.dist.jar bash tools/quiver/test-alloy.sh
+# The jar comes from the releases of AlloyTools/org.alloytools.alloy (version 6.2.0 was used).
+set -euo pipefail
+
+if [ -z "${ALLOY_JAR:-}" ] || [ ! -f "$ALLOY_JAR" ]; then
+  echo "ALLOY_JAR must give the path of the Alloy jar." >&2
+  exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp --directory)
+trap 'rm -rf -- "$out"' EXIT
+# Alloy writes one line for each command, and each error, to stderr.
+java --enable-native-access=ALL-UNNAMED -jar "$ALLOY_JAR" exec --force --type text --output "$out/result" "$here/alloy/store.als"
