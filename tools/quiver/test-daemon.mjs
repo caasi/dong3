@@ -52,10 +52,15 @@ function request(url, { method = 'GET', body: data } = {}) {
     }).on('error', reject).end(data)
   })
 }
-// A page's event stream: the parsed events so far.
-function events(url) {
-  const ev = { text: '', all: () => ev.text.split('\n\n').slice(0, -1).filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6))) }
-  ev.req = https.get(url, { ca: CA }, res => res.on('data', c => ev.text += c))
+// A page's event stream: the parsed events so far, each with its id (the version) when it has one.
+// lastId: the Last-Event-ID header that a browser sends when it connects again.
+function events(url, { lastId } = {}) {
+  const parse = block => {
+    const f = Object.fromEntries(block.split('\n').map(l => /^(id|data): (.*)$/.exec(l)).filter(Boolean).map(m => [m[1], m[2]]))
+    return f.data == null ? null : { ...JSON.parse(f.data), ...(f.id == null ? {} : { id: Number(f.id) }) }
+  }
+  const ev = { text: '', all: () => ev.text.split('\n\n').slice(0, -1).map(parse).filter(Boolean) }
+  ev.req = https.get(url, { ca: CA, headers: lastId == null ? {} : { 'Last-Event-ID': String(lastId) } }, res => res.on('data', c => ev.text += c))
   ev.req.on('error', () => {})
   return ev
 }
@@ -238,6 +243,33 @@ await test('a page follows the writes of another session to its graph, and only 
   assert.ok(ofGb.all().some(e => e.kind === 'changed'), 'no changed event on the page of gb after a write of session b')
   assert.ok(!ofG1.all().some(e => e.kind === 'changed'), 'the page of g1 reloaded for a write to gb')
   ofGb.req.destroy(); ofG1.req.destroy()
+})
+
+await test('each changed event has the version as its id; a page that comes back gets the changes that it missed', async () => {
+  const d = JSON.parse((await request(sub(urlA, 'data'))).body)
+  assert.ok(Number.isInteger(d.version) && d.version > 0, `the data gives its version: ${d.version}`)
+  const ev = events(`${sub(urlA, 'events')}&since=${d.version}`)
+  await sleep(300)
+  assert.deepEqual(ev.all(), [], 'a page at the head gets no event when it connects')
+  const fly = await a.call('run', { code: `return yield cam.fly('g1', { x: 0, y: 0 })` })
+  assert.ok(!fly.isError, fly.content[0].text)
+  await sleep(300)
+  assert.deepEqual(ev.all().map(e => e.kind), ['fly'], 'a run that writes nothing sends no changed event')
+  const r = await a.call('run', { code: `yield* task('more', function* () { yield g.addNodes('g1', [{ id: 'm' }]) })` })
+  assert.ok(!r.isError, r.content[0].text)
+  await sleep(300)
+  const changed = ev.all().filter(e => e.kind === 'changed')
+  assert.equal(changed.length, 1)
+  assert.ok(changed[0].id > d.version)
+  ev.req.destroy()
+  const back = events(sub(urlA, 'events'), { lastId: d.version })
+  await sleep(300)
+  assert.deepEqual(back.all().map(e => [e.kind, e.id]), [['changed', changed[0].id]], 'a page that comes back with an older version reads again')
+  back.req.destroy()
+  const now = events(sub(urlA, 'events'), { lastId: changed[0].id })
+  await sleep(300)
+  assert.deepEqual(now.all(), [], 'a page that comes back at the head does not read again')
+  now.req.destroy()
 })
 
 await test('the CA certificate is served', async () => {

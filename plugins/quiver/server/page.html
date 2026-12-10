@@ -78,13 +78,30 @@ let loads = 0
 // Until the first fit, the human sees no graph: the page sends no viewport, and the agent reads the empty
 // one from the server (or the view of another page).
 let hasFit = false
+// The version of the graph that the page shows: the event stream starts from it.
+let version = null
+// The browser counts an event as seen when it arrives, not when its read succeeds. A read that failed
+// leaves the page behind the id that the browser sends back: the page reads again when the stream opens, and
+// after a pause while the stream stays open.
+let stale = false, es = null
+const RETRY_MS = 3000
 async function load(fit) {
   const mine = ++loads
-  const r = await fetch(api('data'))
+  let d
+  try {
+    const r = await fetch(api('data'))
+    if (!r.ok) { hudEl.textContent = `quiver: ${GRAPH}: HTTP ${r.status}`; throw new Error(`HTTP ${r.status}`) }
+    d = await r.json()
+  } catch {
+    if (mine !== loads) return
+    stale = true
+    if (es?.readyState === EventSource.OPEN) setTimeout(() => { if (stale) load(!hasFit) }, RETRY_MS)
+    return
+  }
   if (mine !== loads) return
-  if (!r.ok) { hudEl.textContent = `quiver: ${GRAPH}: HTTP ${r.status}`; return }
-  const d = await r.json(), n = d.nodes.length
-  if (mine !== loads) return
+  stale = false
+  const n = d.nodes.length
+  version = d.version
   const x = new Float32Array(n), y = new Float32Array(n), col = new Uint8Array(n * 4), pos = new Float32Array(n * 2)
   let placed = 0
   for (let i = 0; i < n; i++) {
@@ -250,20 +267,23 @@ function moved() {
 }
 
 // --- events from the session
-const es = new EventSource(api('events'))
-// The server takes a viewport only from a page that has an open event stream (409 before it): so send
-// the viewport when the stream opens, also after a reconnect, when the server forgot the viewport.
-// The server keeps no events for a page that is away, so a page that was away reads the graph again:
-// after a reconnect (the stream drops when a phone locks), and when the page is visible again.
-let opened = false
-es.addEventListener('open', () => { if (opened) load(false); opened = true; moved() })
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(false) })
-es.onmessage = m => {
-  const ev = JSON.parse(m.data)
-  if (ev.kind === 'changed') load(G.ids.length === 0)
-  else if (ev.kind === 'fly') { flying = { t0: performance.now(), from: { ...cam }, to: { x: ev.x, y: ev.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty() }
+// The stream starts after the first read, from its version: a commit between the read and the open of the
+// stream comes as an event. Each "changed" event has its version as its id, and when the stream drops
+// (a phone locks) the browser sends the last id back, so the server sends a "changed" event for what the
+// page missed. A page that is visible again also reads the graph, because a stream can stop without a drop.
+function listen() {
+  es = new EventSource(`${api('events')}&since=${version ?? 0}`)
+  // The server takes a viewport only from a page that has an open event stream (409 before it): so send
+  // the viewport when the stream opens, also after a reconnect, when the server forgot the viewport.
+  es.addEventListener('open', () => { if (stale) load(!hasFit); moved() })
+  es.onmessage = m => {
+    const ev = JSON.parse(m.data)
+    if (ev.kind === 'changed') load(G.ids.length === 0)
+    else if (ev.kind === 'fly') { flying = { t0: performance.now(), from: { ...cam }, to: { x: ev.x, y: ev.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty() }
+  }
 }
-load(true)
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(false) })
+load(true).finally(listen)
 window.__quiver = { cam, get G() { return G }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
