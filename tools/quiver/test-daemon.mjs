@@ -121,6 +121,7 @@ await test('view gives a token-gated URL for the graph', async () => {
   assert.equal(page.status, 200)
   assert.match(page.body, /g1/)
   assert.notEqual(page.headers['x-frame-options']?.toUpperCase(), 'DENY', 'framing is not refused for all origins')
+  assert.equal(page.headers['referrer-policy'], 'no-referrer', 'the token in the URL does not leave in a Referer header')
   const u = new URL(urlA)
   assert.equal(await status(`${u.origin}${u.pathname}`), 403, 'no token')
   assert.equal(await status(`${u.origin}${u.pathname}?t=${'0'.repeat(32)}`), 403, 'wrong token')

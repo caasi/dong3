@@ -60,8 +60,9 @@ function handle(req, res) {
   const m = /^\/g\/([^/]+)$/.exec(url.pathname)
   if (req.method !== 'GET' || !m || !GRAPH_ID.test(m[1])) { res.writeHead(404).end(); return }
   // No X-Frame-Options: a later wingman page can show this page in an iframe.
+  // no-referrer: the URL holds the token, and a later script or link must not send it to another site.
   const page = fs.readFileSync(path.join(HERE, 'page.html'), 'utf8').replaceAll('{{GRAPH}}', () => escapeHtml(m[1]))
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' }).end(page)
 }
 
 // One bad request must not end the server. A request target that is not a URL is 400.
