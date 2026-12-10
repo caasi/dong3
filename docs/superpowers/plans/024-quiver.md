@@ -74,6 +74,7 @@ Other measured facts:
 - On the Intel Mac, `CPU + upload` with 8M nodes and 10k edges took 46 ms for each frame in JavaScript. An agent read this from the bench log. That log entry was lost later.
 - Labels, in the tune runs, frames with labels only (bench log): the Intel Mac drew 830 to 900 labels in 4.1 to 5.6 ms (mean of each run). The iPhone drew about 250 labels in 3.0 to 6.4 ms.
 - Near the limit, the result changes from run to run. On the Intel Mac, 1.19M nodes passed 1 of 5 runs.
+- wingman reads `tls.cert`, `tls.key` and `tls.ca` from its `config.json` (`server/voice.mjs`). On the user's main machine, these paths point to the user's own local CA, not to a CA that `bin/wingman-tls` made. So wingman can use a CA that the user already has.
 - `node:sqlite` works in Node v24.22.1 with no `ExperimentalWarning` (`node -e` with `DatabaseSync`, SQLite 3.53.4).
 - `quickjs-emscripten` 0.32.0 runs generator code in a sandbox, and the host drives it. The guest yields plain op objects. The host runs each op and sends the result back. The cases of the sandbox spike:
   - A: a task with ops that only take time (`wait`, `flyTo`) runs in order. The undo log has one named unit.
@@ -93,14 +94,13 @@ Other measured facts:
 | 1 | A plugin update replaces `${CLAUDE_PLUGIN_ROOT}`. If this is true, a database in the plugin folder is lost at each update, and `${CLAUDE_PLUGIN_DATA}` is the safe place. The user said "the plugin folder". Ask the user which folder that means. | Plugin documentation, or an update test | 1 |
 | 2 | The Node version on the macOS machine has `node:sqlite` | `node --version` there | 1 |
 | 3 | A plugin can ship npm dependencies in the same way as wingman (`package.json` at the plugin root) | The wingman notes in `CLAUDE.md`, then an install test | 1 |
-| 4 | The wingman TLS script can sign with a CA of the user. It cannot now: it keeps only its own CA (`bin/wingman-tls`). | Read the script before you copy it | 1 |
-| 5 | "GML" is Graph Modelling Language, not Geography Markup Language | The first GML file from the user | 4 |
-| 6 | The layout of the user's CSV files (one file for nodes and one for edges, or another layout) | The first CSV files from the user | 4 |
-| 7 | With bulk ops, an op round trip of 17 µs is fast enough, also with SQLite behind it | Import of 1M nodes, timed | 4 |
-| 8 | Edges cost more than nodes because of vertex work and rasterization of lines, not because long lines fill many pixels | A spike page with edges inside clusters only | 6 |
-| 9 | Culling with a spatial index keeps the cost of a frame bounded by the screen, not by the size of the graph | The tune bench on the new renderer | 6 |
-| 10 | A hierarchy from community detection (for example Leiden) gives a useful LOD pyramid | Maintenance of the library, then a run on the user's data | 8 |
-| 11 | Neo4j can store a homomorphism (a node map and an edge map) in a useful form | Design it with the user before step 10 | 10 |
+| 4 | "GML" is Graph Modelling Language, not Geography Markup Language | The first GML file from the user | 4 |
+| 5 | The layout of the user's CSV files (one file for nodes and one for edges, or another layout) | The first CSV files from the user | 4 |
+| 6 | With bulk ops, an op round trip of 17 µs is fast enough, also with SQLite behind it | Import of 1M nodes, timed | 4 |
+| 7 | Edges cost more than nodes because of vertex work and rasterization of lines, not because long lines fill many pixels | A spike page with edges inside clusters only | 6 |
+| 8 | Culling with a spatial index keeps the cost of a frame bounded by the screen, not by the size of the graph | The tune bench on the new renderer | 6 |
+| 9 | A hierarchy from community detection (for example Leiden) gives a useful LOD pyramid | Maintenance of the library, then a run on the user's data | 8 |
+| 10 | Neo4j can store a homomorphism (a node map and an edge map) in a useful form | Design it with the user before step 10 | 10 |
 
 ## Steps
 
@@ -108,9 +108,9 @@ Each step names the proposed items that it uses. Ask the user about them before 
 
 1. **Plugin skeleton.** Make `plugins/quiver/` with `.claude-plugin/plugin.json`, `.mcp.json`, a Node MCP server, and a daemon that holds the port (a copy of the wingman daemon). Serve one page for each graph, over HTTPS.
    - Proposed: the `/g/<graphId>` route and the token.
-   - Not decided: how the user tells quiver where an existing CA is.
+   - CA: as in wingman, `config.json` gives the paths of the server certificate, its key and the CA certificate. If the user has no CA, guide the user to make one (wingman uses `bin/wingman-tls`).
    - Check: two sessions share one port. The daemon stops 10 s after the last session.
-   - Facts: 1, 2, 3, 4.
+   - Facts: 1, 2, 3.
 2. **Store.** Make the SQLite schema: graphs, nodes, edges, properties, homomorphisms (node map and edge map), and an op log. Each edge has its own id, so parallel edges and self-loops are legal.
    - Proposed: inverse patches, names, the notebook.
    - Check: tests for parallel edges, self-loops, a homomorphism round trip, and the undo of a task.
@@ -120,25 +120,25 @@ Each step names the proposed items that it uses. Ask the user about them before 
 4. **Bulk ops, import and loading in parts.** Import CSV and GML into a graph, with one op for each batch. Load a graph in parts.
    - Proposed: the frontier.
    - Check: import 1M nodes, and give the time.
-   - Facts: 5, 6, 7.
+   - Facts: 4, 5, 6.
 5. **Tools and skill.** Make the tools, and a skill that gives the types of the eDSL.
    - Proposed: the three tools `run`, `inspect` and `view`.
    - Check: the skill is a prompt output, so its behavior claims need five simulation runs across model tiers (see the review-loop skill).
 6. **Renderer.** Draw the graph with WebGL2, with the quotient levels, the labels and the minimap.
    - Proposed: culling, the label budget, the camera rule, the readable viewport.
    - Check: the tune bench on the Intel Mac and the iPhone. Compare with the measured table.
-   - Facts: 8, 9.
+   - Facts: 7, 8.
 7. **Homomorphism view.** Show G and H side by side, with the map between them.
    - Check: a quotient G → T on the page.
 8. **Structure finding.** Add the quotient by label, a community hierarchy, and type graph inference.
    - Check: a run on the user's data.
-   - Fact: 10.
+   - Fact: 9.
 9. **Long sessions.** Run the page for several hours, and watch its memory and FPS (a soak test).
    - Proposed: names, the notebook, checkpoints of the op log.
    - Check: memory and FPS after 8 hours, and the token use of a real session.
 10. **Export to Neo4j.**
     - Check: a round trip of a graph with parallel edges and self-loops.
-    - Fact: 11.
+    - Fact: 10.
 
 ## Not in this plan
 
