@@ -14,6 +14,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp --directory)
 trap 'rm -rf -- "$out"' EXIT
 # Alloy writes one line for each command, and each error, to stderr.
-for model in store versions; do
+for model in store versions views; do
   java --enable-native-access=ALL-UNNAMED -jar "$ALLOY_JAR" exec --force --type text --output "$out/$model" "$here/alloy/$model.als"
 done
