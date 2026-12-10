@@ -137,9 +137,10 @@ function sse(url) {
 
 // A minimal MCP client over stdio.
 // title: the session title in a fake transcript. The test's own Claude Code session and tmux pane must not leak in.
-function session(cwd, server = path.join(PLUGIN, 'server/voice.mjs'), title) {
+// more: environment variables for this session, and for a daemon that it starts.
+function session(cwd, server = path.join(PLUGIN, 'server/voice.mjs'), title, more = {}) {
   fs.mkdirSync(cwd, { recursive: true })
-  const env = { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200', WINGMAN_RELINK_MS: '4000', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude') }
+  const env = { ...process.env, WINGMAN_DATA: DATA, WINGMAN_GRACE_MS: String(GRACE), WINGMAN_BACKOFF_MS: '200', WINGMAN_RELINK_MS: '4000', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude'), ...more }
   delete env.CLAUDE_CODE_SESSION_ID; delete env.TMUX_PANE; delete env.TMUX
   if (title) {
     env.CLAUDE_CODE_SESSION_ID = `sid-${path.basename(cwd)}`
@@ -680,7 +681,7 @@ try {
     process.kill(pid, 'SIGKILL')
     if (i < 6) await until(`start ${i} of the ASR backend`, () => asrs().length === 1 && asrs()[0] !== pid)
   }
-  await until('the page gets an error', () => evR.data().some(e => e.kind === 'error' && /^asr: the backend ended 6 times/.test(e.text)))
+  await until('the page gets an error', () => evR.data().some(e => e.kind === 'error' && /^asr: the backend ended again after 5 restarts in 5 minutes, /.test(e.text)))
   await sleep(2500)
   assert.deepEqual(asrs(), [], 'the daemon does not start the backend again after it gave up')
   evR.req.destroy()
@@ -694,6 +695,98 @@ try {
   await sleep(1500)
   assert.deepEqual(asrs(), [], 'no backend starts again after the exit of the daemon')
   console.log('ok: the daemon starts a backend again that ended by itself, and gives up after 6 ends')
+
+  // Rule 15 of daemon.mjs (tools/wingman/tla/Restart.tla, #146): a restart timer whose watched object was replaced starts
+  // nothing. The ASR backend here ends 500 ms after its start without a listen, as a backend that cannot bind its port.
+  // The daemon of this test waits 3 s before each restart. So the reload apply below, with no change, starts its own
+  // process about 3 s before the first timer fires. That process also ends. Without rule 15, the first timer then starts
+  // one more process, in a second restart chain (measured: this test fails with the daemon.mjs of version 8).
+  const dieCmd = [process.execPath, '-e', 'setTimeout(() => process.exit(1), 500)', tmp]  // tmp: the cleanup finds it
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { ...cfg.asr, command: dieCmd } }))
+  const h = session(path.join(tmp, 'proj-eta'), undefined, undefined, { WINGMAN_BACKOFF_MS: '3000' })
+  all.push(h)
+  await h.init()
+  const logFrom = daemonLog().length, logNow = () => daemonLog().slice(logFrom)
+  assert.ok(!(await h.call('start')).isError)
+  await until('the first restart timer waits', () => /asr: backend group \d+ ended; start it again in 3000 ms/.test(logNow()), 5000)
+  const [, groupA] = /asr: backend group (\d+) ended; start it again/.exec(logNow())
+  const chained = await h.call('reload', { apply: true })
+  assert.ok(!chained.isError, chained.content[0].text)
+  const starts = () => [...new Set([...logNow().matchAll(/asr: started \(pid (\d+)\)/g)].map(m => m[1]))]  // a timer logs each start twice
+  assert.equal(starts().length, 2, `the apply starts the ASR backend: ${logNow()}`)
+  const stale = `asr: no restart for backend group ${groupA}: it is no longer the watched backend`
+  await until('the first timer fires', () => logNow().includes(stale) || starts().length > 2, 6000)
+  assert.ok(logNow().includes(stale) && starts().length === 2, `the first timer starts nothing:\n${logNow()}`)
+  // The one chain that is left still restarts: the timer of the apply's object starts the backend again.
+  await until('the timer of the new object starts the backend again', () => starts().length === 3, 8000)
+  fs.writeFileSync(cfgPath, cfgText)
+  assert.ok(!(await h.call('reload', { apply: true })).isError)
+  assert.ok(!(await h.call('stop')).isError)
+  await daemonGone('after the restart chain')
+  console.log('ok: a restart timer whose backend a reload started again starts nothing: one restart chain')
+
+  // Rule 15, the register race (Restart.tla with Regs = 1): a session that registers during the await of answers() in
+  // the ensure of a restart timer. The ASR URL here goes to a server that accepts each connection and never answers,
+  // so each answers() takes its 2 s timeout. The first timer fires 3 s after its log line, at T. The second session
+  // registers so that its own ensure spawns at about T + 0.85 s, and the test fails if the spawn is not between T and
+  // T + 1.5 s. That process ends 300 ms after its start, plus the startup of Node. The first timer resumes at T + 2 s.
+  // With the check before the await (daemon.mjs version 9), it then starts a third process. A later spawn by the
+  // register could still run at T + 2 s: a version 9 timer would then adopt it and pass this test.
+  const hole = net.createServer(() => {}).listen(0, '127.0.0.1')
+  await new Promise(r => hole.once('listening', r))
+  const quickDie = [process.execPath, '-e', 'setTimeout(() => process.exit(1), 300)', tmp]
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { url: `http://127.0.0.1:${hole.address().port}/`, command: quickDie } }))
+  const k = session(path.join(tmp, 'proj-kappa'))
+  all.push(k)
+  await k.init()
+  const regFrom = daemonLog().length, regLog = () => daemonLog().slice(regFrom)
+  assert.ok(!(await h.call('start')).isError)
+  await until('the first restart timer waits', () => /asr: backend group \d+ ended; start it again in 3000 ms/.test(regLog()), 8000)
+  const [, setAt, groupR] = /^(\S+) \[\d+\] asr: backend group (\d+) ended; start it again/m.exec(regLog())
+  const fireAt = Date.parse(setAt) + 3000
+  await sleep(fireAt - 1150 - Date.now())  // the register's answers() ends about 0.85 s after T
+  const joinedK = k.call('start')
+  const regStarts = () => [...regLog().matchAll(/^(\S+) \[\d+\] asr: started \(pid (\d+)\)$/gm)].map(m => ({ at: Date.parse(m[1]), pid: m[2] }))
+  const skipped = `asr: no restart for backend group ${groupR}: it is no longer the watched backend`
+  await until('the first timer resumes', () => regLog().includes(skipped) || regStarts().length > 2, 8000)
+  assert.ok(!(await joinedK).isError)
+  const [, byReg] = regStarts()
+  assert.ok(byReg && byReg.at > fireAt && byReg.at < fireAt + 1500, `the register starts the backend inside the window of the race:\n${regLog()}`)
+  assert.ok(regLog().includes(skipped) && regStarts().length === 2, `the first timer starts nothing:\n${regLog()}`)
+  // With rule 15, the timer logs the skip after its 2 s answers(). A check when the timer fires logs it at T.
+  // 50 ms: the rounding of the timers. Limit: the test sees only the time that the timer was set for, not when its
+  // callback starts. If the callback starts more than about 2 s late, a check when the timer fires also passes this
+  // assert. Restart.tla (Guard "fire") covers that case.
+  const skippedAt = Date.parse(regLog().split('\n').find(l => l.endsWith(skipped)).split(' ')[0])
+  assert.ok(skippedAt >= fireAt + 2000 - 50, `the timer checks after its answers(), not when it fires:\n${regLog()}`)
+  await until('the timer of the register\'s object starts the backend again', () => regStarts().length === 3, 10000)
+  fs.writeFileSync(cfgPath, cfgText)
+  assert.ok(!(await h.call('reload', { apply: true })).isError)
+  for (const s of [h, k]) assert.ok(!(await s.call('stop')).isError)
+  hole.close()
+  await daemonGone('after the register race')
+  console.log('ok: a restart timer whose backend a register started again during its await starts nothing')
+
+  // Rule 15 counts only a spawn by a restart timer. Here the timer adopts a process that a person started while the
+  // timer waited. The count shows in the wait of the next restart: 1500 ms when it is 0, 6000 ms when it is 1.
+  const m = session(path.join(tmp, 'proj-mu'), undefined, undefined, { WINGMAN_BACKOFF_MS: '1500,6000' })
+  all.push(m)
+  await m.init()
+  const adoptFrom = daemonLog().length, adoptLog = () => daemonLog().slice(adoptFrom)
+  assert.ok(!(await m.call('start')).isError)
+  await until('the ASR backend runs', async () => asrs().length === 1 && await listening(asrPort))
+  process.kill(asrs()[0], 'SIGKILL')
+  await until('the restart timer waits', () => /asr: backend group \d+ ended; start it again in 1500 ms/.test(adoptLog()))
+  const hand = spawn(asrCmd[0], asrCmd.slice(1), { stdio: 'ignore', detached: true })
+  await sleep(2500)  // the timer fires 1500 ms after its log line and adopts the process
+  assert.deepEqual(asrs(), [hand.pid], `the daemon starts no process of its own:\n${adoptLog()}`)
+  assert.equal([...adoptLog().matchAll(/asr: started \(pid \d+\)$/gm)].length, 1, `only the start of the session spawned:\n${adoptLog()}`)
+  hand.kill('SIGKILL')
+  await until('the adopted process is restarted', () => new RegExp(`asr: backend group ${hand.pid} ended; start it again in \\d+ ms`).test(adoptLog()))
+  assert.match(adoptLog(), new RegExp(`asr: backend group ${hand.pid} ended; start it again in 1500 ms`), `an adopt is not counted:\n${adoptLog()}`)
+  assert.ok(!(await m.call('stop')).isError)
+  await daemonGone('after the adopt')
+  console.log('ok: a restart timer that adopts a process started by hand does not count it')
 
   // tts.api "openai": the session talks to the speech server itself. The speech of a reply goes to POST /v1/audio/speech,
   // the page gets its PCM with the rate in a header, and a barge-in closes the open request.

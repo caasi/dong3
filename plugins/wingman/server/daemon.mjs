@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 8
+const DAEMON_VERSION = 10
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -185,9 +185,9 @@ const watch = (name, pgid) => { watched[name] = { pgid, restarts: watched[name]?
 let reloading = null  // a promise while a reload runs
 let inflight = 0, settledWaiters = []
 const settled = () => inflight ? new Promise(r => settledWaiters.push(r)) : Promise.resolve()
-async function counted(name) {
+async function counted(name, owner) {
   inflight++
-  try { return await ensureNow(name) } finally { if (!--inflight) for (const w of settledWaiters.splice(0)) w() }
+  try { return await ensureNow(name, owner) } finally { if (!--inflight) for (const w of settledWaiters.splice(0)) w() }
 }
 async function ensure(name) {
   while (reloading) await reloading  // rule 14
@@ -197,17 +197,23 @@ async function ensure(name) {
 // Everything after the await is synchronous, and spawn() returns only after the exec of the
 // child (measured: ps shows the new command line at once). So two sessions that register together
 // start a backend once, and the scan of the exit sees every backend that an ensure started.
-async function ensureNow(name) {
+// owner: the watched object of a restart timer (rule 15, see restart()).
+async function ensureNow(name, owner) {
   const args = cfg[name]?.command?.length ? cfg[name].command.map(expand) : null
   if (!args) return null
   const up = await answers(cfg[name].url)
   if (exiting) return null  // rule 10: the exit can have stopped the backends already
+  if (owner && watched[name] !== owner) {  // rule 15: after the await, in the same synchronous step as the adopt or the spawn
+    log(`${name}: no restart for backend group ${owner.pgid}: it is no longer the watched backend`)
+    return null
+  }
   const found = procs().find(p => p.args === args.join(' '))
   if (found) {  // rule 11: adopt it
     watch(name, found.pgid)
     return up ? null : `${name}: still loading (pid ${found.pid}).`
   }
   if (up) return null
+  owner?.restarts.push(Date.now())  // rule 15: only a spawn by a restart timer counts
   const logPath = path.join(DATA, `${name}.log`), out = fs.openSync(logPath, 'a')
   const child = spawn(args[0], args.slice(1), { detached: true, stdio: ['ignore', out, out], cwd: DATA })
   fs.closeSync(out)
@@ -242,7 +248,7 @@ function restart(name, w) {
   w.restarts = w.restarts.filter(t => Date.now() - t < RESTART_WINDOW_MS)
   if (w.restarts.length >= RESTARTS) {
     delete watched[name]
-    const note = `${name}: the backend ended ${RESTARTS + 1} times in 5 minutes, so wingman does not start it again. Its log: ${path.join(DATA, `${name}.log`)}`
+    const note = `${name}: the backend ended again after ${RESTARTS} restarts in 5 minutes, so wingman does not start it again. Its log: ${path.join(DATA, `${name}.log`)}`
     log(note)
     for (const c of conns) if (c.registered) c.write(line({ note }))
     return
@@ -250,9 +256,18 @@ function restart(name, w) {
   const wait = BACKOFF_MS[Math.min(w.restarts.length, BACKOFF_MS.length - 1)]
   log(`${name}: backend group ${w.pgid} ended; start it again in ${wait} ms`)
   w.pending = true
+  // Rule 15 (checked with the TLA+ model tools/wingman/tla/Restart.tla, #146): the timer starts nothing when w is no
+  // longer watched[name]. Then a reload or a register started or adopted a process after the scan, or a reload deleted
+  // watched[name]. A new watched object gets its own timer when its process ends, and it continues the count of w: it
+  // shares the restarts array of w, unless a reload changed the command, which starts a new count. Without this rule,
+  // two timers start processes, each one counts in its own array, and the limit of RESTARTS does not stop them.
+  // ensureNow() does the check after its await of answers(), in the same synchronous step as the spawn: a register can
+  // replace w during that await, and a reload during the wait of rule 14. Only a spawn by the timer pushes to
+  // w.restarts. An adopt, for example of a process that a person started, and a URL that answers are not counted.
+  // If they were counted, the daemon could give up after fewer than RESTARTS starts.
   setTimeout(async () => {
-    w.restarts.push(Date.now())
-    await ensure(name).then(n => n && log(n), e => log(`${name}: ${e.message}`))
+    while (reloading) await reloading  // rule 14
+    await counted(name, w).then(n => n && log(n), e => log(`${name}: ${e.message}`))
     if (watched[name] === w) delete watched[name]  // nothing started or adopted: another program answers, or the exit began
   }, wait)
 }

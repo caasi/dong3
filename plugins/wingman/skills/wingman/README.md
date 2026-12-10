@@ -109,7 +109,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 
 The wingman daemon starts each backend that has a `command`, if the backend does not answer and no process runs its command line. The backend runs apart from Claude Code. Its output is in `asr.log`, `tts.log` or `speaker.log` in the data directory. When the daemon exits, it stops each process that runs the command line of a backend. It does not stop a backend with a different command line.
 
-If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2 seconds, then 10, then 30. After 5 starts in 5 minutes, the daemon stops trying, and the page shows an error. The example TTS server (`examples/tts/tts.py`) ends itself with an error when its speech thread fails or its engine cannot work any more, so that the daemon can start it again.
+If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2 seconds, then 10, then 30. After 5 restarts in 5 minutes, the daemon stops trying, and the page shows an error. The example TTS server (`examples/tts/tts.py`) ends itself with an error when its speech thread fails or its engine cannot work any more, so that the daemon can start it again.
 
 ## Calibrate a voice
 
