@@ -78,7 +78,8 @@ Other measured facts:
 ## Steps
 
 1. **Plugin skeleton.** Make `plugins/quiver/` with `.claude-plugin/plugin.json`, `.mcp.json`, a Node MCP server, and a daemon that holds the port. Serve a page at `/g/<id>` with a token, over HTTPS.
-   - Ask the user first: copy the wingman daemon, or share its code? Which CA: the wingman CA, or the local CA of the user?
+   - Daemon (decided): copy the wingman daemon. Do not share code with wingman yet.
+   - CA (decided): as in wingman. If the user has a local CA, use it to sign the server certificate. If not, guide the user to make one and to trust it on each device (see `/wingman:init`, section TLS). How the user tells quiver where an existing CA is: not decided. Ask before you build it.
    - Check: two sessions share one port. The daemon stops 10 s after the last session.
    - Facts: 1, 2, 3.
 2. **Store.** Make the SQLite schema: graphs, nodes, edges, properties, homomorphisms (node map and edge map), names, a notebook, and an op log with inverse patches. Each edge has its own id, so parallel edges and self-loops are legal.
