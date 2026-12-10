@@ -12,8 +12,18 @@ The wingman daemon starts and stops the backends (see the README). The `command`
 - The daemon starts a backend in its own process group. The output goes to `asr.log`, `tts.log` or `speaker.log` in the data directory.
 - When the daemon exits, it stops each process group whose command line is the `command` of a backend. This includes a backend that you started by hand with the same command line. A backend with a different command line continues to run.
 - The daemon sends SIGTERM to the process group. If the group still runs after 5 seconds, the daemon sends SIGKILL.
-- If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2, 10, then 30 seconds. After 5 starts in 5 minutes, it stops trying and the page shows an error. It does not watch a program with a different command line.
+- If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2, 10, then 30 seconds. After 5 restarts in 5 minutes, it stops trying and the page shows an error. It does not watch a program with a different command line.
 - A backend that cannot work any more must end with a non-zero exit code. Then the daemon can start it again. A backend that still answers HTTP but does nothing is not found.
+
+### The port of a TTS backend
+
+Give each TTS engine its own port. A reload that changes the engine and keeps the port can fail to bind for about 60 seconds. When the old backend stops, the kernel keeps each of its closed TCP connections for about 60 seconds. This state is TIME_WAIT. The new backend cannot bind next to these connections, unless both listening sockets set `SO_REUSEADDR`, or both set `SO_REUSEPORT`.
+
+When the new engine has a different port, the new backend does not meet the TIME_WAIT connections of the old port. A reload sends the new URL to each session, so nothing else is necessary.
+
+An author of a backend must set `SO_REUSEADDR` on the listening socket. `SO_REUSEPORT` alone does not help next to a socket that set only `SO_REUSEADDR`. The example server `examples/tts/tts.py` sets `SO_REUSEADDR`, because Python `http.server` does it by default (`allow_reuse_address` is `1`).
+
+Known limit: two engines that share one port can fail to bind when they do not both set `SO_REUSEADDR` and do not both set `SO_REUSEPORT` (for example, one sets `SO_REUSEADDR` and the other sets `SO_REUSEPORT`). The second engine cannot bind for about 60 seconds after the first one stopped, until TIME_WAIT ends. This case does not occur when each engine has its own port. An engine that sets a reuse option (`SO_REUSEADDR` or `SO_REUSEPORT`) binds again at once on its own port, also next to its own TIME_WAIT sockets. An engine that sets none waits for the TIME_WAIT sockets (about 60 seconds). While the bind fails, the backend ends, and the daemon starts it again after 2, 10, then 30 seconds. If the backend keeps ending, the restart limit above applies: the daemon does not start the backend again, and the page shows an error with the path of the log. `tts.log` holds the failed binds.
 
 ## ASR contract
 
@@ -311,11 +321,11 @@ examples/tts/index-tts-platform.sh ~/index-tts-platform ~/index-tts-platform/env
 You can also put `tts.py` with this engine in front of the server:
 
 ```bash
-python3 -I examples/tts/tts.py --port 52145 --engine openai-speech --url http://127.0.0.1:18251 --rate 22050 \
+python3 -I examples/tts/tts.py --port 52149 --engine openai-speech --url http://127.0.0.1:18251 --rate 22050 \
   --ref-wav voice.wav --warm-up '先暖身一下。' --warm-up 'Warming up.'
 ```
 
-Then the `command` of TTS is `tts.py`, so the wingman daemon does not start or stop the server. Start the server yourself, for example with a systemd unit. `tts.py` waits for it (`--wait`).
+Then `tts.url` is `http://127.0.0.1:52149`, and the `command` of TTS is `tts.py`. So the wingman daemon does not start or stop the server. Start the server yourself, for example with a systemd unit. `tts.py` waits for it (`--wait`).
 
 The script differs from `ttsctl.py start 2.5` of the platform in two ways:
 
