@@ -1,6 +1,6 @@
 {
   "name": "quiver",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Explore property graphs together with a Claude Code session: a token-gated WebGL page on the LAN",
   "license": "MIT",
