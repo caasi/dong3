@@ -1,0 +1,11 @@
+{
+  "name": "quiver",
+  "description": "Explore property graphs together with a Claude Code session: the agent changes the graphs and the camera, and you pan and zoom a token-gated WebGL page on the LAN",
+  "author": {
+    "name": "caasi"
+  },
+  "homepage": "https://github.com/caasi/dong3",
+  "repository": "https://github.com/caasi/dong3",
+  "license": "MIT",
+  "keywords": ["graph", "property-graph", "webgl", "quiver", "lan"]
+}
