@@ -632,3 +632,49 @@ test('history leaves out the open task', () => {
   s.rollback()
   done()
 })
+
+test('an id that is not a string gives the error of quiver, not of SQLite', () => {
+  const { s, done } = fresh()
+  sample(s)
+  s.task('h', () => s.addHom('h', 'G', 'T'))
+  const bad = { id: 'G' }, graphId = /a graph id must be/, homId = /a hom id must be/
+  for (const f of [() => s.nodes(bad), () => s.edges(bad), () => s.neighbors(bad, 'a'), () => s.count(bad), () => s.positions(bad), () => s.drawData(bad)]) assert.throws(f, graphId)
+  assert.throws(() => s.neighbors('G', bad), /a node id must be/)
+  for (const f of [() => s.mapOf(bad), () => s.checkHom(bad)]) assert.throws(f, homId)
+  for (const op of ['addNodes', 'addEdges', 'removeNodes', 'removeEdges', 'setNodeProps', 'setEdgeProps', 'setPositions']) {
+    assert.throws(() => s.task('x', () => s[op](bad, [])), graphId, op)
+  }
+  done()
+})
+
+test('a read checks its id before it runs the kept writes', () => {
+  const { s, done } = fresh()
+  sample(s)
+  s.task('h', () => s.addHom('h', 'G', 'T'))
+  s.begin('open')
+  s.addEdges('G', [{ id: 'e9', src: 'a', tgt: 'missing' }])
+  for (const f of [() => s.nodes({}), () => s.count({}), () => s.positions({}), () => s.drawData({})]) assert.throws(f, /a graph id must be/)
+  for (const f of [() => s.mapOf({}), () => s.checkHom({})]) assert.throws(f, /a hom id must be/)
+  assert.throws(() => s.neighbors('G', {}), /a node id must be/)
+  assert.throws(() => s.count('G'), /missing/, 'the kept write runs at the next good read')
+  s.rollback()
+  done()
+})
+
+test('an option of a read with the wrong type gives the error of quiver, not of SQLite', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const calls = {
+    label: () => s.nodes('G', { label: {} }), edgeLabel: () => s.edges('G', { label: [1] }),
+    where: () => s.nodes('G', { where: { k: {} } }),
+    limit: () => s.nodes('G', { limit: 'x' }), fraction: () => s.nodes('G', { limit: 1.5 }),
+    offset: () => s.neighbors('G', 'a', { offset: {} }),
+  }
+  for (const [k, f] of Object.entries(calls)) assert.throws(f, /must be/, k)
+  assert.deepEqual(ids(s.nodes('G', { label: 'Person', where: { name: 'Ann' }, limit: 5, offset: 0 })), ['a'])
+  s.task('flags', () => s.setNodeProps('G', [['a', { ok: true }]]))
+  assert.deepEqual(ids(s.nodes('G', { where: { ok: true } })), ['a'], 'a boolean matches')
+  assert.deepEqual(ids(s.nodes('G', { where: { gone: null } })), [], 'null is legal, and it matches nothing, as in SQL')
+  assert.equal(s.nodes('G', { limit: -1 }).length, 2, 'a limit of -1 is no limit, as in SQLite')
+  done()
+})
