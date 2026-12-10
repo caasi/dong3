@@ -133,7 +133,11 @@ async function link(r) {
       if (reply?.ok) {
         r.ctl = d.c  // only now: a serve message before the register reply would be read as that reply
         d.c.on('close', () => { if (running === r) relink(r) })
-        d.lines.on('line', l => { const m = JSON.parse(l); if ('served' in m) r.onServed?.(m) })
+        d.lines.on('line', l => {
+          let m
+          try { m = JSON.parse(l) } catch { return }  // a bad line must not end the MCP server
+          if ('served' in m) r.onServed?.(m)
+        })
         return reply
       }
       d.c.destroy()
