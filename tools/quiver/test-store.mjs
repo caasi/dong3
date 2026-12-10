@@ -293,18 +293,6 @@ test('undo is a new version: the history grows, and an undone task is marked', (
   done()
 })
 
-test('positions are rows of the layout, and undo restores them', () => {
-  const { s, done } = fresh()
-  sample(s)
-  s.task('layout', () => s.setPositions('G', [['a', 1, 2], ['b', 3, 4]]))
-  assert.deepEqual(s.positions('G'), [['a', 1, 2], ['b', 3, 4]])
-  s.task('layout 2', () => s.setPositions('G', [['a', 5, 6]]))
-  assert.deepEqual(s.positions('G'), [['a', 5, 6], ['b', 3, 4]])
-  s.undo(); s.undo()
-  assert.deepEqual(s.positions('G'), [['a', null, null], ['b', null, null]])
-  done()
-})
-
 function two() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-')), file = path.join(dir, 'quiver.db')
   const a = openStore(file, { id: 'A', pid: process.pid }), b = openStore(file, { id: 'B', pid: process.pid })
@@ -319,10 +307,10 @@ test('an inner task that rolls back does not take away the claim of the outer ta
   done()
 })
 
-test('a position for a node that does not exist is refused, so undo stays possible', () => {
+test('a name for a view that does not exist is refused, so undo stays possible', () => {
   const { s, done } = fresh()
   s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
-  assert.throws(() => s.task('pos', () => s.setPositions('G', [['zz', 1, 2]])), /no node "zz" in graph G/)
+  assert.throws(() => s.task('name', () => s.nameView('G', 'main', 999)), /no view 999/)
   assert.equal(s.undo(), 'g')
   done()
 })
@@ -337,15 +325,15 @@ test('a removal does not touch a hom of another session: the hom stays on its ve
   done()
 })
 
-test('writes in one task are kept and merged: the last position of a node wins, and an add then a remove leaves nothing', () => {
+test('writes in one task are kept and merged: the last patch of a node wins, and an add then a remove leaves nothing', () => {
   const { s, done } = fresh()
   s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
   s.task('many', () => {
-    for (let i = 0; i < 5; i++) s.setPositions('G', [['n', i, i]])
+    for (let i = 0; i < 5; i++) s.setNodeProps('G', [['n', { i }]])
     s.addNodes('G', [{ id: 'tmp' }])
     s.removeNodes('G', ['tmp'])
   })
-  assert.deepEqual(s.positions('G'), [['n', 4, 4]])
+  assert.deepEqual(s.nodes('G'), [{ id: 'n', labels: [], props: { i: 4 } }])
   done()
 })
 
@@ -381,15 +369,6 @@ test('labels must be a list of strings', () => {
   s.task('g', () => s.addGraph('G'))
   assert.throws(() => s.task('n', () => s.addNodes('G', [{ id: 'b', labels: 'Person' }])), /labels of node "b" must be a list of strings/)
   assert.throws(() => s.task('n', () => s.addNodes('G', [{ id: 'b', labels: [1] }])), /labels of node "b" must be a list of strings/)
-  done()
-})
-
-test('a position must be two finite numbers', () => {
-  const { s, done } = fresh()
-  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'n' }]) })
-  for (const bad of [[NaN, 1], [1, undefined], ['1', 2]]) {
-    assert.throws(() => s.task('pos', () => s.setPositions('G', [['n', ...bad]])), /position of node "n" must be two finite numbers/)
-  }
   done()
 })
 
@@ -434,14 +413,15 @@ test('a store of 0.2 is copied once into the new file as one version, and the ol
   old.close()
   const s = openStore(file, { id: 'A', pid: process.pid }, { from: oldFile })
   assert.deepEqual(s.nodes('G'), [{ id: 'a', labels: ['P'], props: { n: 1 } }, { id: 'b', labels: [], props: {} }])
-  assert.deepEqual(s.positions('G'), [['a', 1, 2], ['b', null, null]])
+  assert.deepEqual(s.viewNodes(s.viewOf('G', 'main')), [['a', 1, 2], ['b', null, null]], 'the positions of 0.2 are a view named main')
+  assert.equal(s.viewOf('T', 'main'), null, 'T had no positions')
   assert.deepEqual(s.edges('G'), [{ id: 'e', src: 'a', tgt: 'b', label: 'knows', props: {} }])
   assert.deepEqual(counts(s.checkHom('h')), { unmappedNodes: 0, unmappedEdges: 0, broken: [] })
-  assert.deepEqual(s.history().map(c => [c.version, c.name]), [[1, 'copy of quiver.db']])
+  assert.deepEqual(s.history().map(c => [c.version, c.name]), [[1, 'copy of quiver.db'], [2, 'views from the positions of 0.3']])
   assert.equal(s.undo('G'), null, 'the copy cannot be undone')
   s.close()
   const again = openStore(file, { id: 'B', pid: process.pid }, { from: oldFile })
-  assert.equal(again.history().length, 1, 'the copy runs once')
+  assert.equal(again.history().length, 2, 'the copy and the migration of positions run once')
   again.close()
   assert.ok(fs.existsSync(oldFile))
   fs.rmSync(dir, { recursive: true, force: true })
@@ -565,14 +545,14 @@ test('a write that gives a row the value that it has makes no version', () => {
   const { s, done } = fresh()
   sample(s)
   s.task('type G', () => { s.addHom('typing', 'G', 'T'); s.mapNodes('typing', [['a', 'N'], ['b', 'N']]) })
-  s.task('layout', () => s.setPositions('G', [['a', 1, 2]]))
+  const w = s.task('layout', () => { const id = s.makeView('G'); s.nameView('G', 'main', id); return id })
   s.task('same props', () => { s.setNodeProps('G', [['a', { name: 'Ann' }]]); s.setNodeProps('G', [['b', {}]]) })
-  s.task('same position', () => s.setPositions('G', [['a', 1, 2]]))
+  s.task('same name', () => s.nameView('G', 'main', w))
   s.task('same map', () => s.mapNodes('typing', [['a', 'N']]))
   assert.deepEqual(names(s.history()), ['sample', 'type G', 'layout'])
-  s.task('one new', () => s.setPositions('G', [['a', 1, 2], ['b', 3, 4]]))
+  s.task('one new', () => { s.nameView('G', 'main', w); s.nameView('G', 'other', w) })
   assert.deepEqual(names(s.history()).at(-1), 'one new')
-  assert.deepEqual(s.positions('G'), [['a', 1, 2], ['b', 3, 4]])
+  assert.deepEqual(s.names('G'), [{ name: 'main', view: w }, { name: 'other', view: w }])
   done()
 })
 
@@ -638,10 +618,10 @@ test('an id that is not a string gives the error of quiver, not of SQLite', () =
   sample(s)
   s.task('h', () => s.addHom('h', 'G', 'T'))
   const bad = { id: 'G' }, graphId = /a graph id must be/, homId = /a hom id must be/
-  for (const f of [() => s.nodes(bad), () => s.edges(bad), () => s.neighbors(bad, 'a'), () => s.count(bad), () => s.positions(bad), () => s.drawData(bad)]) assert.throws(f, graphId)
+  for (const f of [() => s.nodes(bad), () => s.edges(bad), () => s.neighbors(bad, 'a'), () => s.count(bad), () => s.names(bad), () => s.viewOf(bad, 'main')]) assert.throws(f, graphId)
   assert.throws(() => s.neighbors('G', bad), /a node id must be/)
   for (const f of [() => s.mapOf(bad), () => s.checkHom(bad)]) assert.throws(f, homId)
-  for (const op of ['addNodes', 'addEdges', 'removeNodes', 'removeEdges', 'setNodeProps', 'setEdgeProps', 'setPositions']) {
+  for (const op of ['addNodes', 'addEdges', 'removeNodes', 'removeEdges', 'setNodeProps', 'setEdgeProps', 'makeView']) {
     assert.throws(() => s.task('x', () => s[op](bad, [])), graphId, op)
   }
   done()
@@ -653,7 +633,7 @@ test('a read checks its id before it runs the kept writes', () => {
   s.task('h', () => s.addHom('h', 'G', 'T'))
   s.begin('open')
   s.addEdges('G', [{ id: 'e9', src: 'a', tgt: 'missing' }])
-  for (const f of [() => s.nodes({}), () => s.count({}), () => s.positions({}), () => s.drawData({})]) assert.throws(f, /a graph id must be/)
+  for (const f of [() => s.nodes({}), () => s.count({}), () => s.names({})]) assert.throws(f, /a graph id must be/)
   for (const f of [() => s.mapOf({}), () => s.checkHom({})]) assert.throws(f, /a hom id must be/)
   assert.throws(() => s.neighbors('G', {}), /a node id must be/)
   assert.throws(() => s.count('G'), /missing/, 'the kept write runs at the next good read')
@@ -675,6 +655,8 @@ test('an option of a read with the wrong type gives the error of quiver, not of 
   s.task('flags', () => s.setNodeProps('G', [['a', { ok: true }]]))
   assert.deepEqual(ids(s.nodes('G', { where: { ok: true } })), ['a'], 'a boolean matches')
   assert.deepEqual(ids(s.nodes('G', { where: { gone: null } })), [], 'null is legal, and it matches nothing, as in SQL')
-  assert.equal(s.nodes('G', { limit: -1 }).length, 2, 'a limit of -1 is no limit, as in SQLite')
+  assert.throws(() => s.nodes('G', { limit: -1 }), /limit must be an integer of 0 or more: -1/, 'a negative limit is refused: SQLite reads it as no limit')
+  assert.throws(() => s.nodes('G', { offset: -1 }), /offset must be an integer of 0 or more: -1/)
+  assert.deepEqual(s.nodes('G', { limit: 0 }), [], 'a limit of 0 is legal')
   done()
 })
