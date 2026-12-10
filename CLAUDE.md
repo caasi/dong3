@@ -60,6 +60,16 @@ plugins/<name>/
 - Planning docs (specs, plans) can go directly on `main`. Code changes must go on a feature branch.
 - Bash scripts use `set -euo pipefail`.
 
+### An absent value is a case of a sum type
+
+The author decided this on 2026-12-10. A silent failure is not allowed, so code that we write shows each absent value as a case of a sum type (a tagged union), as an ADT does. This applies to the values of every type: a result that was not found, a field with no value, a node with no position.
+
+- Do not use `null`, `undefined`, `NaN`, `-1`, an empty string or a missing key to mean "no value" in a data shape, an API or the result of a function.
+- Give each case a tag, for example `{tag: 'none'}` and `{tag: 'some', value}`. In one plugin, use one tag name for one meaning.
+- An optional argument that the caller does not give is not a value. Leave it out of the call.
+- A format from outside can contain `null` (JSON, SQL `NULL`, a file). Read it at the boundary and change it into a sum type there. If the `null` has no meaning there, refuse it with an error that gives its place. Do not drop it, and do not read it as "no value".
+- Code that existed before this rule is not changed by it, for example quiver up to 0.4.0. Do not add a new `null` meaning to that code. Move it to sum types in a change of its own.
+
 ## Skill-Authoring Principles
 
 ### Dev tooling stays out of `plugins/<name>/`
