@@ -10,13 +10,15 @@ import { fileURLToPath } from 'node:url'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
-const { makeOps, parseCsv, forceLayout } = await import(path.join(REPO, 'plugins/quiver/server/ops.mjs'))
+const ops_module = await import(path.join(REPO, 'plugins/quiver/server/ops.mjs'))
+const { makeOps, parseCsv, forceLayout, some, none } = ops_module
 
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
-  const ops = makeOps(s, { fly: () => null, viewport: () => null })
-  return { dir, s, ops, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
+  const cam = { pages: 0, fly: () => ({ pages: 0 }), viewport: () => cam.pages ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none }
+  const ops = makeOps(s, cam)
+  return { dir, s, ops, cam, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
 
 // The CSV ops are async, and the task of the store is sync: the run drives begin and commit the same way.
@@ -89,10 +91,11 @@ test('view.place makes a new view with some positions changed', () => {
   assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', 9, 9], ['c', 3, 3]])
   assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['zz', 1, 1]])), /position of node "zz", which is not in the view/)
   for (const bad of [[null, 5], [1, NaN], ['1', 2]]) {
-    assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['a', ...bad]])), /position of node "a" must be two finite numbers/)
+    // A position that is not a number is refused by the shape, NaN by the store.
+    assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['a', ...bad]])), /position of node "a" must be two finite numbers|at \[0\]\[[12]\] must be a number/)
   }
   assert.deepEqual(s.viewNodes(v1)[0], ['a', 1, 1], 'a bad position does not remove the old one')
-  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place'](v1, bad)), /positions must be a list of \[id, x, y\]/)
+  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place'](v1, bad)), /^Error: argument 2 of view\.place( at \[0\])? must be a list/)
   done()
 })
 
@@ -104,7 +107,7 @@ test('view.make copies the positions of another view with from', () => {
   assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', null, null]])
   s.task('h', () => { s.addGraph('H'); s.addNodes('H', [{ id: 'a' }]) })
   assert.throws(() => s.task('bad', () => ops['view.make']('H', { from: v1 })), /view \d+ is a view of graph G, not of H/)
-  assert.throws(() => s.task('bad', () => ops['view.make']('G', { from: v1, positions: 'x' })), /positions must be a list of \[id, x, y\]/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('G', { from: v1, positions: 'x' })), /at \.positions must be a list/)
   done()
 })
 
@@ -125,10 +128,13 @@ test('the read ops of views', () => {
   const { s, ops, done } = fresh()
   abc(s)
   const v = s.task('v', () => { const w = ops['view.make']('G'); ops['view.name']('G', 'main', w); return w })
-  assert.equal(ops['view.of']('G', 'main'), v)
+  assert.deepEqual(ops['view.of']('G', 'main'), some(v))
+  assert.deepEqual(ops['view.of']('G', 'other'), none)
   assert.deepEqual(ops['view.names']('G'), [{ name: 'main', view: v }])
   assert.equal(ops['view.get'](v).nodes, 3)
-  assert.deepEqual(ops['view.nodes'](v, { limit: 1, offset: 1 }), [['b', null, null]])
+  assert.deepEqual(ops['view.nodes'](v, { limit: 1, offset: 1 }), [['b', none]])
+  const w = s.task('p', () => ops['view.place'](v, [['b', 1, 2]]))
+  assert.deepEqual(ops['view.nodes'](w, { limit: 1, offset: 1 }), [['b', some({ x: 1, y: 2 })]])
   done()
 })
 
@@ -162,8 +168,8 @@ test('readCsv takes limit and offset as the paged ops of the store do', async ()
   const f = path.join(dir, 't.csv')
   fs.writeFileSync(f, 'k\na\nb\nc\n')
   for (const [opts, re] of [[{ offset: -1 }, /offset must be an integer of 0 or more: -1/], [{ limit: -1 }, /limit must be an integer of 0 or more: -1/],
-    [{ offset: 1.5 }, /offset must be an integer of 0 or more: 1.5/], [{ limit: '2' }, /limit must be an integer of 0 or more: "2"/]])
-    await assert.rejects(ops['io.readCsv'](f, opts), re, JSON.stringify(opts))
+    [{ offset: 1.5 }, /offset must be an integer of 0 or more: 1.5/], [{ limit: '2' }, /at \.limit must be a number/]])
+    await assert.rejects(async () => ops['io.readCsv'](f, opts), re, JSON.stringify(opts))
   assert.deepEqual(await ops['io.readCsv'](f, { limit: 0 }), [])
   assert.equal((await ops['io.readCsv'](f)).length, 3, 'no limit reads every row')
   done()
@@ -216,7 +222,291 @@ test('the ops pass a graph to undo and history, a version to the reads, and a so
   assert.deepEqual(ops['g.count']('G', { version: v }), { nodes: 1, edges: 0 })
   assert.deepEqual(ops['g.nodes']('G', { version: v }).map(n => n.id), ['a'])
   assert.deepEqual(ops['g.history']('G').map(c => c.name), ['one', 'two'])
-  assert.equal(ops['g.undo']('G'), 'two')
-  assert.equal(ops['g.undo'](), 'hom2', 'with no graph: the last task of this session')
+  assert.deepEqual(ops['g.undo']('G'), some('two'))
+  assert.deepEqual(ops['g.undo'](), some('hom2'), 'with no graph: the last task of this session')
+  assert.deepEqual(ops['g.history']('G').map(c => c.undo), [none, none, some(3)])
+  assert.deepEqual(ops['g.undo']('T'), some('one'))
+  assert.deepEqual(ops['g.undo']('T'), none, 'nothing left to take back')
+  done()
+})
+
+// An absent value is a case of a sum type, never null (dong3 CLAUDE.md). The store keeps null inside;
+// the ops change it at their boundary.
+test('an edge label is some or none, also from a CSV with an empty label field', async () => {
+  const { dir, s, ops, done } = fresh()
+  fs.writeFileSync(path.join(dir, 'e.csv'), 'src,tgt,rel\na,b,\nb,a,K\n')
+  await atask(s, 'g', async () => {
+    ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }])
+    await ops['io.importCsv']('G', { edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
+    ops['g.addEdges']('G', [{ id: 'x', src: 'a', tgt: 'a' }])
+  })
+  assert.deepEqual(ops['g.edges']('G').map(e => [e.id, e.label]), [['e0', none], ['e1', some('K')], ['x', none]])
+  assert.deepEqual(ops['g.neighbors']('G', 'b').map(e => e.label), [none, some('K')])
+  assert.deepEqual(ops['g.edges']('G', { label: 'K' }).map(e => e.id), ['e1'])
+  done()
+})
+
+test('a prop patch is {set, remove}', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a', props: { k: 1, gone: 2 } }]); ops['g.addEdges']('G', [{ id: 'e', src: 'a', tgt: 'a', props: { w: 1 } }]) })
+  s.task('p', () => {
+    ops['g.setNodeProps']('G', [['a', { set: { k: 3, n: 'x' }, remove: ['gone'] }], ['a', { remove: ['n'] }]])
+    ops['g.setEdgeProps']('G', [['e', { set: { w: 2 } }]])
+  })
+  assert.deepEqual(ops['g.nodes']('G')[0].props, { k: 3 })
+  assert.deepEqual(ops['g.edges']('G')[0].props, { w: 2 })
+  const bad = [
+    [{ k: 1 }, /argument 2 of g.setNodeProps at \[0\]\[1\]\.k is not a key of it: use set or remove/],
+    [{ set: { k: 1 }, remove: ['k'] }, /the patch of node a sets and removes k/],
+    [{ remove: 'k' }, /at \[0\]\[1\]\.remove must be a list/],
+    [{ set: [1] }, /at \[0\]\[1\]\.set must be an object/],
+    ['k', /at \[0\]\[1\] must be an object/],
+  ]
+  for (const [p, re] of bad) assert.throws(() => s.task('bad', () => ops['g.setNodeProps']('G', [['a', p]])), re)
+  done()
+})
+
+test('cam.viewport is some viewport, or none when no page shows the graph', () => {
+  const { ops, cam, done } = fresh()
+  assert.deepEqual(ops['cam.viewport']('G'), none)
+  cam.pages = 1
+  assert.deepEqual(ops['cam.viewport']('G'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
+  done()
+})
+
+test('no op gives a null, at any depth of its result', async () => {
+  const { dir, s, ops, cam, done } = fresh()
+  cam.pages = 1
+  fs.writeFileSync(path.join(dir, 'n.csv'), 'id,kind\na,\nb,P\n')
+  fs.writeFileSync(path.join(dir, 'e.csv'), 'src,tgt,rel\na,b,\nb,a,K\n')
+  const nulls = (v, at = '') => v === null ? [at || '(top)'] : typeof v !== 'object' || v === undefined ? [] : Object.entries(v).flatMap(([k, x]) => nulls(x, `${at}[${JSON.stringify(k)}]`))
+  const called = new Set()
+  const call = async (op, ...a) => { called.add(op); const r = await ops[op](...a); assert.deepEqual(nulls(r), [], `${op} gave ${JSON.stringify(r)}`); return r }
+  await atask(s, 'g', async () => {
+    await call('g.addGraph', 'G'); await call('g.addGraph', 'T')
+    await call('io.importCsv', 'G', { nodes: { path: path.join(dir, 'n.csv'), label: 'kind' }, edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
+    await call('g.addNodes', 'T', [{ id: 't' }]); await call('g.addEdges', 'T', [{ id: 'tt', src: 't', tgt: 't' }])
+    await call('g.addEdges', 'G', [{ id: 'x', src: 'a', tgt: 'a' }])
+    await call('g.setNodeProps', 'G', [['a', { set: { k: 1 } }]]); await call('g.setEdgeProps', 'G', [['x', { set: { k: 1 } }]])
+    await call('g.addHom', 'h', 'G', 'T'); await call('g.mapNodes', 'h', [['a', 't']]); await call('g.mapEdges', 'h', [['x', 'tt']])
+  })
+  await atask(s, 'v', async () => {
+    const v = await call('view.make', 'G', { positions: [['a', 1, 2]] }); await call('view.name', 'G', 'main', v)
+    const w = await call('view.place', v, [['b', 3, 4]]); await call('view.layout', w, { rounds: 1 }); await call('view.refresh', 'G', 'main')
+  })
+  await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
+  for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'],
+    ['view.get', 1], ['view.nodes', 1], ['view.names', 'G'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', { x: 0, y: 0 }], ['cam.viewport', 'G'], ['cam.viewport', 'none'],
+    ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
+  cam.pages = 0
+  await call('cam.viewport', 'G')
+  assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
+  done()
+})
+
+test('a where value that is not a scalar is refused, and the error names no null', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a', props: { k: 1 } }]) })
+  assert.throws(() => ops['g.nodes']('G', { where: { k: [1] } }), /^Error: argument 2 of g.nodes at \.where\.k must be a string, a number or a boolean$/)
+  done()
+})
+
+// Each param of each op in edsl.d.ts: the depth-aware split keeps a nested { a, b } as one param.
+function declaredParams() {
+  const dts = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/edsl.d.ts'), 'utf8')
+  const out = new Map()
+  for (const [, ns, body] of dts.matchAll(/declare namespace (\w+) \{\n([\s\S]*?)\n\}/g))
+    for (const [, name, params] of body.matchAll(/function (\w+)\((.*)\): Op</g)) {
+      const parts = []; let depth = 0, cur = ''
+      for (const ch of params) {
+        if ('{[(<'.includes(ch)) depth++
+        if ('}])>'.includes(ch)) depth--
+        if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = '' } else cur += ch
+      }
+      if (cur.trim()) parts.push(cur.trim())
+      out.set(`${ns}.${name}`, parts.map(p => p.split(':')[0].trim()))
+    }
+  return out
+}
+
+test('each op has a shape for each param that edsl.d.ts declares, and the optional ones match', () => {
+  const { SHAPES } = ops_module
+  const declared = declaredParams()
+  assert.deepEqual([...Object.keys(SHAPES)].sort(), [...declared.keys()].sort())
+  for (const [op, params] of declared) assert.deepEqual(SHAPES[op].map(p => p[0]), params, op)
+})
+
+test('an op refuses an unknown key, a wrong shape, an extra argument and a missing one, with the place', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a', props: { k: 1 } }, { id: 'b' }]) })
+  const cases = [
+    [() => ops['g.nodes']('G', { wher: { k: 1 } }), /^Error: argument 2 of g\.nodes at \.wher is not a key of it: use label, where, version, limit or offset$/],
+    [() => ops['g.nodes']('G', { limt: 1 }), /at \.limt is not a key of it/],
+    [() => ops['g.nodes']('G', { where: 'k=1' }), /^Error: argument 2 of g\.nodes at \.where must be an object$/],
+    [() => ops['g.count']('G', {}, 'extra'), /^Error: g\.count takes up to 2 arguments, not 3$/],
+    [() => ops['g.addGraph'](), /^Error: argument 1 of g\.addGraph is missing: it must be a string$/],
+    [() => ops['g.addNodes']('G', [{ id: 'c', prop: { k: 1 } }]), /^Error: argument 2 of g\.addNodes at \[0\]\.prop is not a key of it: use id, labels or props$/],
+    [() => ops['g.addNodes']('G', [{ labels: [] }]), /^Error: argument 2 of g\.addNodes at \[0\]\.id is missing: it must be a string$/],
+    [() => ops['g.addNodes']('G', [{ id: 'c', labels: 'P' }]), /at \[0\]\.labels must be a list$/],
+    [() => ops['g.setNodeProps']('G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
+    [() => ops['cam.fly']('G', { node: 'a', x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node or zoom$/],
+    [() => ops['cam.fly']('G', { x: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
+    [() => ops['view.place'](1, [['a', 1]]), /at \[0\] must be a list of 3$/],
+    [() => ops['g.undo']({ hom: 1 }), /^Error: argument 1 of g\.undo at \.hom must be a string$/],
+    [() => ops['g.undo'](3), /^Error: argument 1 of g\.undo must be a string or an object$/],
+  ]
+  for (const [call, re] of cases) assert.throws(call, re)
+  assert.equal(s.nodes('G').length, 2, 'no refused call wrote')
+  done()
+})
+
+test('a prop value that is an Option is refused: the store keeps values, not Options', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }]); ops['g.addEdges']('G', [{ id: 'e', src: 'a', tgt: 'b' }]) })
+  const msg = 'is an Option: for some(v) give v, and for none leave the key out (in a patch, remove the key)'
+  const cases = [
+    [() => ops['g.addNodes']('G', [{ id: 'c', props: { note: none } }]), `argument 2 of g.addNodes at [0].props.note ${msg}`],
+    [() => ops['g.addEdges']('G', [{ id: 'f', src: 'a', tgt: 'b', props: { w: some(1) } }]), `argument 2 of g.addEdges at [0].props.w ${msg}`],
+    [() => ops['g.setNodeProps']('G', [['a', { set: { note: { value: 'x', tag: 'some' } } }]]), `argument 2 of g.setNodeProps at [0][1].set.note ${msg}`],
+    [() => ops['g.setEdgeProps']('G', [['e', { set: { note: { tag: 'none' } } }]]), `argument 2 of g.setEdgeProps at [0][1].set.note ${msg}`],
+  ]
+  for (const [call, text] of cases) assert.throws(call, { message: text })
+  // Only those two exact shapes: a value with a tag field and other keys, or an Option deeper inside, is a value.
+  s.task('ok', () => ops['g.addNodes']('G', [{ id: 'd', props: { kind: { tag: 'none', why: 'x' }, list: [none], t: { tag: 'some' } } }]))
+  assert.equal(s.nodes('G').length, 3)
+  done()
+})
+
+test('SHAPES and edsl.d.ts give each argument the same keys, optional keys and leaf types', async () => {
+  // tsc compares them: for each object of a param, an assertion on keyof and on each optional key.
+  const { compileTs } = await import(path.join(REPO, 'plugins/quiver/server/typecheck.mjs'))
+  const lines = [], labels = []
+  const uncovered = []
+  const walk = (check, type, label) => {
+    if (check.ts) { lines.push(`const _${lines.length}: Same<${type}, ${check.ts}> = true`); labels.push(`${label}: the type`) }
+    else if (check.fields) {
+      const keys = Object.keys(check.fields)
+      const names = keys.map(k => k.replace(/\?$/, ''))
+      lines.push(`const _${lines.length}: Same<keyof ${type}, ${names.map(k => `'${k}'`).join(' | ') || 'never'}> = true`); labels.push(`${label}: the keys`)
+      for (const k of keys) {
+        const name = k.replace(/\?$/, '')
+        lines.push(`const _${lines.length}: Same<{} extends Pick<${type}, '${name}'> ? true : false, ${k.endsWith('?')}> = true`); labels.push(`${label}.${name}: optional or not`)
+        walk(check.fields[k], `NonNullable<${type}['${name}']>`, `${label}.${name}`)
+      }
+    } else if (check.item) walk(check.item, `${type}[number]`, `${label}[]`)
+    else if (check.items) check.items.forEach((c, i) => walk(c, `${type}[${i}]`, `${label}[${i}]`))
+    else uncovered.push(label)
+  }
+  for (const [op, params] of Object.entries(ops_module.SHAPES))
+    params.forEach(([name, check], i) => walk(check, `NonNullable<Parameters<typeof ${op}>[${i}]>`, `${op} ${name.replace(/\?$/, '')}`))
+  assert.deepEqual(uncovered, [], 'each check of SHAPES has a type to compare')
+  assert.ok(lines.length > 100, `${lines.length} assertions`)
+  const code = `type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false\n${lines.join('\n')}`
+  try { await compileTs(code) } catch (e) {
+    const bad = [...e.message.matchAll(/line (\d+),/g)].map(m => labels[Number(m[1]) - 2])
+    assert.fail(`edsl.d.ts and SHAPES differ: ${bad.join('; ') || e.message}`)
+  }
+})
+
+test('import CSV: a column that the file does not have is refused, with the columns of the file', async () => {
+  const { dir, s, ops, done } = fresh()
+  fs.writeFileSync(path.join(dir, 'n.csv'), 'id,kind\na,P\n')
+  fs.writeFileSync(path.join(dir, 'e.csv'), 'from,to,relation\na,a,K\n')
+  s.task('g', () => ops['g.addGraph']('G'))
+  const n = path.join(dir, 'n.csv'), e = path.join(dir, 'e.csv')
+  for (const [o, col] of [[{ nodes: { path: n, label: 'knd' } }, 'knd'], [{ nodes: { path: n, id: 'key' } }, 'key'], [{ edges: { path: e, src: 'from', tgt: 'to', label: 'rel' } }, 'rel'], [{ edges: { path: e } }, 'src']])
+    await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', o)), { message: new RegExp(`has no column "${col}": its columns are `) })
+  assert.equal(s.nodes('G').length, 0)
+  done()
+})
+
+test('CSV: a row with another number of fields than the header is refused, unless ragged is given', async () => {
+  const { dir, s, ops, done } = fresh()
+  const f = path.join(dir, 'r.csv')
+  fs.writeFileSync(f, 'id,k,m\na,1\nb,2,3,4\n')
+  const msg = /r\.csv: the row on line 2 has 2 fields, and the header \(line 1\) has 3: fix the file, or give ragged: true/
+  await assert.rejects(ops['io.readCsv'](f), msg)
+  assert.deepEqual(await ops['io.readCsv'](f, { ragged: true }), [{ id: 'a', k: '1', m: '' }, { id: 'b', k: '2', m: '3' }])
+  s.task('g', () => ops['g.addGraph']('G'))
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f } })), msg)
+  await atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, ragged: true } }))
+  assert.equal(s.nodes('G').length, 2)
+  done()
+})
+
+test('CSV: only an empty line is skipped; "" is a row, and an error gives the line in the file', async () => {
+  const { dir, ops, done } = fresh()
+  const f = path.join(dir, 'b.csv')
+  fs.writeFileSync(f, 'id\na\n""\n\nb\n')
+  assert.deepEqual(await ops['io.readCsv'](f), [{ id: 'a' }, { id: '' }, { id: 'b' }])
+  fs.writeFileSync(f, '\nid,k\r\na,"1\n2"\r\n\r\n""\r\n')
+  await assert.rejects(ops['io.readCsv'](f), /b\.csv: the row on line 6 has 1 fields, and the header \(line 2\) has 2/)
+  done()
+})
+
+test('CSV: a quote that is not closed is refused with the line where it opens', async () => {
+  const { dir, ops, done } = fresh()
+  const f = path.join(dir, 'q.csv')
+  fs.writeFileSync(f, 'id,v\na,"x\nb,y\n')
+  await assert.rejects(ops['io.readCsv'](f), /q\.csv: the quote that opens a field on line 2 is not closed: the rest of the file would be one field/)
+  assert.throws(() => parseCsv('a\n"x'), /the quote that opens a field on line 2 is not closed/)
+  done()
+})
+
+test('CSV: a repeated column name gets a number, and a name that JavaScript gives a meaning to is refused', async () => {
+  const { dir, s, ops, done } = fresh()
+  const f = path.join(dir, 'h.csv')
+  fs.writeFileSync(f, 'id,k,k,k (2)\na,1,2,3\n')
+  assert.deepEqual(await ops['io.readCsv'](f), [{ id: 'a', k: '1', 'k (3)': '2', 'k (2)': '3' }])
+  s.task('g', () => ops['g.addGraph']('G'))
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, label: 'k' } })),
+    /h\.csv has the column "k" 2 times: rename one of them/)
+  await atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, label: 'k (2)' } }))
+  assert.deepEqual(s.nodes('G').map(n => [n.labels, n.props]), [[['3'], { k: '1', 'k (3)': '2' }]])
+  fs.writeFileSync(f, 'id,toJSON\na,1\n')
+  await assert.rejects(ops['io.readCsv'](f), /h\.csv: the column "toJSON" has a name that JavaScript gives a meaning to: rename the column/)
+  done()
+})
+
+test('CSV: numbering repeated column names takes linear time', async () => {
+  const { dir, ops, done } = fresh()
+  const f = path.join(dir, 'w.csv'), n = 20000
+  fs.writeFileSync(f, `${Array(n).fill('k').join(',')},k (3)\n${Array(n + 1).fill('v').join(',')}\n`)
+  const t = Date.now()
+  const [row] = await ops['io.readCsv'](f, { limit: 1 })
+  assert.ok(Date.now() - t < 2000, `${Date.now() - t} ms: a search from 2 for each name took about 10 s`)
+  const keys = Object.keys(row)
+  assert.equal(new Set(keys).size, n + 1)
+  assert.deepEqual(keys.slice(0, 4), ['k', 'k (2)', 'k (4)', 'k (5)'], 'k (3) is a name of the file, so the numbers skip it')
+  done()
+})
+
+test('CSV: an empty column name in importCsv is a name, and the file must have it', async () => {
+  const { dir, s, ops, done } = fresh()
+  const f = path.join(dir, 'e.csv')
+  fs.writeFileSync(f, 'id,kind\na,P\n')
+  s.task('g', () => ops['g.addGraph']('G'))
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, label: '' } })), /e\.csv has no column "": its columns are id, kind/)
+  fs.writeFileSync(f, 'src,tgt\na,b\n')
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { edges: { path: f, id: '' } })), /has no column ""/)
+  done()
+})
+
+test('a paged read with no limit refuses more than 1000 rows, and a read with a limit gives its page', () => {
+  const { s, ops, done } = fresh()
+  const many = Array.from({ length: 1001 }, (_, i) => ({ id: `n${String(i).padStart(4, '0')}` }))
+  s.task('g', () => {
+    ops['g.addGraph']('G'); ops['g.addNodes']('G', [...many, { id: 'hub' }])
+    ops['g.addEdges']('G', many.map((n, i) => ({ id: `e${i}`, src: 'hub', tgt: n.id })))
+  })
+  const v = s.task('v', () => ops['view.make']('G'))
+  const msg = (what, more = '') => ({ message: `${what} gives more than 1000 rows: give limit (and offset) to read a page${more}` })
+  assert.throws(() => ops['g.nodes']('G'), msg('g.nodes', '; g.count gives the number of nodes of the graph'))
+  assert.throws(() => ops['g.edges']('G', {}), msg('g.edges', '; g.count gives the number of edges of the graph'))
+  assert.throws(() => ops['g.neighbors']('G', 'hub'), msg('g.neighbors'))
+  assert.throws(() => ops['view.nodes'](v), msg('view.nodes', '; view.get(view).nodes gives the number of nodes of the view'))
+  assert.equal(ops['g.nodes']('G', { limit: 2000 }).length, 1002)
+  assert.equal(ops['g.nodes']('G', { offset: 1000, limit: 1000 }).length, 2)
+  assert.equal(ops['g.nodes']('G', { label: 'none' }).length, 0, 'a filter that gives few rows needs no limit')
   done()
 })

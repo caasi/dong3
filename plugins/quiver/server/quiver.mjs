@@ -21,7 +21,8 @@ import readline from 'node:readline'
 import { spawn } from 'node:child_process'
 import { openStore } from './store.mjs'
 import { runCode } from './runtime.mjs'
-import { makeOps, REFERENCE } from './ops.mjs'
+import { makeOps, REFERENCE, some, none } from './ops.mjs'
+import { compileTs } from './typecheck.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DATA = process.env.QUIVER_DATA || ''
@@ -51,8 +52,6 @@ let runs = Promise.resolve()  // one run at a time in a session: the store has o
 // or null for a page of one view. sent: the id of the last move of the name that the page has.
 const listeners = new Map()
 const viewports = new Map()  // graph id -> the last viewport that a page sent: { x, y, zoom, width, height }
-// What the agent reads when no page shows the graph: no page is open, or the open pages did not fit the view yet.
-const EMPTY_VIEWPORT = Object.freeze({ x: 0, y: 0, zoom: 1, width: 0, height: 0 })
 
 const write = (res, event, id) => res.write(`${id == null ? '' : `id: ${id}\n`}data: ${JSON.stringify(event)}\n\n`)
 function send(graph, event) {
@@ -99,7 +98,7 @@ const db = () => store ??= openStore(STORE, { id: SESSION, pid: process.pid }, {
 // The pages read on a second connection: it sees only committed data (WAL), so a page never draws the
 // open task of a run, and it does not wait for the run. It never writes, so it holds no claim.
 let readStore = null
-const reader = () => readStore ??= (db(), openStore(STORE, { id: `${SESSION}:read`, pid: process.pid }))
+const reader = () => readStore ??= (db(), openStore(STORE, { id: `${SESSION}:read`, pid: process.pid }, { migrate: false }))
 let starting = null  // the first view call in flight: a second call waits for it
 
 // --- the pages of this session. The app listens only on its Unix socket; the daemon strips the /<id> prefix.
@@ -166,15 +165,16 @@ async function handle(req, res) {
       clearInterval(ping)
       const set = listeners.get(graph)
       set?.delete(p)
-      // No open page: cam.viewport gives the empty viewport again (REFERENCE).
+      // No open page: cam.viewport gives none again (REFERENCE).
       if (!set?.size) { listeners.delete(graph); viewports.delete(graph) }
     })
   } else if (route === 'POST /viewport') {
     const v = JSON.parse(await body(req, 1024))
     // A viewport needs an open page: a late POST after the last page closed must not bring one back.
     if (!listeners.get(graph)?.size) { res.writeHead(409, HEADERS).end('no open page of this graph'); return }
-    const num = k => typeof v[k] === 'number' && Number.isFinite(v[k]) ? v[k] : null
-    viewports.set(graph, { x: num('x'), y: num('y'), zoom: num('zoom'), width: num('width'), height: num('height') })
+    const bad = ['x', 'y', 'zoom', 'width', 'height'].find(k => typeof v?.[k] !== 'number' || !Number.isFinite(v[k]))
+    if (bad) { res.writeHead(400, HEADERS).end(`the field ${bad} of the viewport must be a finite number`); return }
+    viewports.set(graph, { x: v.x, y: v.y, zoom: v.zoom, width: v.width, height: v.height })
     res.writeHead(204, HEADERS).end()
   } else res.writeHead(404).end()
 }
@@ -383,7 +383,7 @@ function fly(graph, target = {}) {
   // The page interpolates the zoom on a log scale: 0 or less leaves it with no view.
   if (zoom != null && !(Number.isFinite(zoom) && zoom > 0)) throw new Error('cam.fly: zoom must be a number above 0')
   const pages = send(graph, node != null ? { kind: 'fly', node, zoom: zoom ?? null } : { kind: 'fly', x, y, zoom: zoom ?? null })
-  return pages ? { pages } : { pages, note: `no page of graph ${graph} is open: call view` }
+  return { pages }
 }
 
 // --- the run tool
@@ -391,15 +391,32 @@ function fly(graph, target = {}) {
 const RESULT_MAX = 20000
 const RUN_MS = 120000  // the deadline of a run: the sandbox and the host ops that loop (view.layout)
 
-async function run(code) {
-  const s = db()
-  const ops = makeOps(s, { fly, viewport: graph => viewports.get(graph) ?? EMPTY_VIEWPORT }, { until: Date.now() + RUN_MS })
+// A failed run has the same keys each time. They come before logs, because a long result is cut at its end.
+// The error is cut before the JSON: a long error (a long key, a long id) must not push committed out of the cut.
+const ERROR_MAX = 2000
+const cut = e => e.length > ERROR_MAX ? `${e.slice(0, ERROR_MAX)} ... (cut at ${ERROR_MAX} characters)` : e
+const failed = (error, committed = [], rolledBack = [], logs = []) => ({ error: cut(error), committed, rolledBack, logs })
+
+async function run(code, lang) {
+  // The type check comes before the store: a type error must leave no trace.
+  let js
+  if (lang === 'ts') try { js = await compileTs(code) } catch (e) { return { text: JSON.stringify(failed(e.message), null, 1), error: true } }
+  // The open can fail: the file is locked for longer than the busy timeout (the migration waits for the lock), or not a store.
+  let s
+  try { s = db() } catch (e) { return { text: JSON.stringify(failed(`the store did not open (the run did not start): ${e.message}`), null, 1), error: true } }
+  const ops = makeOps(s, { fly, viewport: graph => viewports.has(graph) ? some(viewports.get(graph)) : none }, { until: Date.now() + RUN_MS })
   const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
-  const out = await runCode(code, ops, abort, { totalMs: RUN_MS })
+  const since = s.lastCommit()
+  // runCode can throw after the run: QuickJS aborted at dispose when the code changed a built-in prototype.
+  let ran
+  try { ran = await runCode(js ?? code, ops, abort, { totalMs: RUN_MS, wrapped: js !== undefined }) }
+  catch (e) { ran = { error: `the sandbox failed: ${e.message}`, logs: [], rolledBack: abort() } }
+  // A task that committed before the error stays: say so, or a run again writes it twice.
+  const out = 'error' in ran ? failed(ran.error, s.commitsSince(since), ran.rolledBack, ran.logs) : ran
   notify()
   let text = JSON.stringify(out, null, 1)
   if (text.length > RESULT_MAX) text = `${text.slice(0, RESULT_MAX)}\n... (cut at ${RESULT_MAX} characters: read less, with limit and offset)`
-  return { text, error: !!out.error }
+  return { text, error: 'error' in out }
 }
 
 // --- MCP
@@ -413,7 +430,10 @@ const TOOLS = [{
   description: `Run eDSL code on the graphs of quiver (a property graph store with pages on the LAN). ${REFERENCE}`,
   inputSchema: {
     type: 'object',
-    properties: { code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield g.addGraph(\'G\') })' } },
+    properties: {
+      code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield* g.addGraph(\'G\') })' },
+      lang: { type: 'string', enum: ['js', 'ts'], description: 'Optional. "ts": the code is TypeScript, and the host checks its types before the run. The default is "js".' },
+    },
     required: ['code'],
   },
 }, {
@@ -437,9 +457,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
   try {
     if (req.params.name === 'view') return text(await view(req.params.arguments ?? {}))
     if (req.params.name === 'run') {
-      const code = req.params.arguments?.code
-      if (typeof code !== 'string') throw new Error('code must be a string')
-      const r = await (runs = runs.then(() => run(code), () => run(code)))
+      const { code, lang = 'js' } = req.params.arguments ?? {}
+      // A refused argument is a failed run too: the agent reads one shape for each failure.
+      const bad = typeof code !== 'string' ? 'code must be a string' : lang !== 'js' && lang !== 'ts' ? `lang must be "js" or "ts": ${JSON.stringify(lang)}` : null
+      if (bad) return { ...text(JSON.stringify(failed(`${bad} (the run did not start)`), null, 1)), isError: true }
+      const r = await (runs = runs.then(() => run(code, lang), () => run(code, lang)))
       return r.error ? { ...text(r.text), isError: true } : text(r.text)
     }
     throw new Error(`unknown tool: ${req.params.name}`)

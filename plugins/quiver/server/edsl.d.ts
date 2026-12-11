@@ -1,0 +1,63 @@
+// The types of the eDSL. REFERENCE (ops.mjs) gives this file to the agent, and a run with lang 'ts' is checked against it.
+type Json = string | number | boolean | Json[] | { [k: string]: Json }
+type Scalar = string | number | boolean
+type Props = { [k: string]: Json }
+type Some<T> = { tag: 'some'; value: T }
+type None = { tag: 'none' }
+type Option<T> = Some<T> | None
+declare function some<T>(value: T): Some<T>
+declare const none: None
+interface Op<T> { op: string; args: Json[]; [Symbol.iterator](): Generator<Op<T>, T, unknown> }
+type ViewId = number & { readonly __view: unique symbol }  // only an op gives one
+type Version = number
+type Node = { id: string; labels: string[]; props: Props }
+type Edge = { id: string; src: string; tgt: string; label: Option<string>; props: Props }
+type Page = { limit?: number; offset?: number }  // no limit: up to 1000 rows, and more rows throw
+type Read = Page & { label?: string; where?: { [k: string]: Scalar }; version?: Version }
+type Patch = { set?: Props; remove?: string[] }
+type Target = string | { hom: string }  // a graph id, or a hom
+type Ends = { graph: string; version: Version; head: Version }
+type Position = [id: string, x: number, y: number]
+declare namespace g {
+  function addGraph(id: string): Op<void>
+  function graphs(): Op<{ id: string }[]>
+  function count(graph: string, o?: { version?: Version }): Op<{ nodes: number; edges: number }>
+  function addNodes(graph: string, nodes: { id: string; labels?: string[]; props?: Props }[]): Op<void>
+  function addEdges(graph: string, edges: { id: string; src: string; tgt: string; label?: string; props?: Props }[]): Op<void>
+  function removeNodes(graph: string, ids: string[]): Op<void>  // also their edges
+  function removeEdges(graph: string, ids: string[]): Op<void>
+  function setNodeProps(graph: string, patches: [id: string, patch: Patch][]): Op<void>
+  function setEdgeProps(graph: string, patches: [id: string, patch: Patch][]): Op<void>
+  function nodes(graph: string, o?: Read): Op<Node[]>
+  function edges(graph: string, o?: Read): Op<Edge[]>
+  function neighbors(graph: string, id: string, o?: Page): Op<Edge[]>
+  function addHom(id: string, dom: string, cod: string, o?: { from?: string }): Op<void>  // from: copy the map of this hom
+  function mapNodes(hom: string, pairs: [from: string, to: string][]): Op<void>
+  function mapEdges(hom: string, pairs: [from: string, to: string][]): Op<void>
+  function homs(): Op<{ id: string; dom: string; cod: string }[]>
+  function mapOf(hom: string): Op<{ nodes: [string, string][]; edges: [string, string][] }>
+  function checkHom(hom: string): Op<{ unmappedNodes: number; unmappedEdges: number; broken: string[]; dom: Ends; cod: Ends }>
+  function undo(target?: Target): Op<Option<string>>  // the name of the task taken back
+  function history(target?: Target): Op<{ version: Version; name: string; undo: Option<Version>; undone: boolean }[]>
+}
+declare namespace view {
+  function make(graph: string, o?: { ids?: string[]; from?: ViewId; version?: Version; positions?: Position[] }): Op<ViewId>
+  function place(view: ViewId, rows: Position[]): Op<ViewId>
+  function layout(view: ViewId, o?: { rounds?: number; keep?: boolean; seed?: number }): Op<ViewId>  // rounds: 200
+  function name(graph: string, name: string, view: ViewId): Op<void>
+  function refresh(graph: string, name: string): Op<ViewId>
+  function of(graph: string, name: string, o?: { version?: Version }): Op<Option<ViewId>>
+  function names(graph: string): Op<{ name: string; view: ViewId }[]>
+  function get(view: ViewId): Op<{ id: ViewId; graph: string; version: Version; made: Version; nodes: number }>
+  function nodes(view: ViewId, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
+}
+declare namespace io {
+  function readCsv(path: string, o?: Page & { ragged?: boolean }): Op<{ [column: string]: string }[]>  // no limit: every row
+  function importCsv(graph: string, o: { nodes?: { path: string; id?: string; label?: string; ragged?: boolean }; edges?: { path: string; src?: string; tgt?: string; id?: string; label?: string; ragged?: boolean } }): Op<{ nodes: number; edges: number }>  // columns: id, src, tgt
+}
+declare namespace cam {
+  function fly(graph: string, target: { node: string; zoom?: number; x?: never; y?: never } | { x: number; y: number; zoom?: number; node?: never }): Op<{ pages: number }>  // pages 0: no page is open, call view
+  function viewport(graph: string): Op<Option<{ x: number; y: number; zoom: number; width: number; height: number }>>
+}
+declare function task<T>(name: string, body: () => Generator<Op<unknown>, T, unknown>): Generator<Op<unknown>, T, unknown>
+declare function log(...values: unknown[]): void
