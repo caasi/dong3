@@ -78,8 +78,8 @@ function colorOf(label) {
   }
   return palette.get(label)
 }
-// Until the first fit, the human sees no graph: the page sends no viewport, and the agent reads the empty
-// one from the server (or the view of another page).
+// Until the first fit, the human sees no graph: the page sends no viewport, and cam.viewport gives none
+// (or the viewport of another page).
 let hasFit = false
 // shownId: the id of the move of the name that the page shows (0 for a page of one view). Two moves start
 // two loads, and their answers can come back in either order: an answer is drawn only when its id is newer

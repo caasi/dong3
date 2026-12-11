@@ -74,8 +74,8 @@ const daemons = () => procs().filter(p => p.args.startsWith(`${process.execPath}
 const sockets = () => { try { return fs.readdirSync(path.join(DATA, 'sessions')).filter(f => f.endsWith('.sock')) } catch { return [] } }
 
 // A minimal MCP client over stdio.
-function session() {
-  const env = { ...process.env, QUIVER_DATA: DATA, QUIVER_GRACE_MS: String(GRACE) }
+function session(data = DATA) {
+  const env = { ...process.env, QUIVER_DATA: data, QUIVER_GRACE_MS: String(GRACE) }
   const child = spawn(process.execPath, [path.join(PLUGIN, 'server/quiver.mjs')], { stdio: ['pipe', 'pipe', 'inherit'], env })
   let buf = '', id = 0
   const waiting = new Map()
@@ -179,7 +179,9 @@ await test('run builds a graph from CSV and a view named main, and the page gets
     })
     return [yield g.count('g1'), yield view.of('g1', 'main')]` })
   assert.ok(!r.isError, r.content[0].text)
-  const [count, main] = JSON.parse(r.content[0].text).result
+  const [count, mainOf] = JSON.parse(r.content[0].text).result
+  assert.equal(mainOf.tag, 'some', 'view.of gives some view')
+  const main = mainOf.value
   assert.deepEqual(count, { nodes: 3, edges: 3 })
   const data = JSON.parse((await request(sub(urlA, 'data'))).body)
   assert.equal(data.view, main)
@@ -202,30 +204,95 @@ await test('run builds a graph from CSV and a view named main, and the page gets
 await test('the agent reads the viewport that an open page sent, and no viewport of a graph with no page', async () => {
   const vp = JSON.stringify({ x: 1, y: 2, zoom: 3, width: 4, height: 5, evil: '<x>' })
   assert.equal((await request(sub(urlA, 'viewport'), { method: 'POST', body: vp })).status, 409, 'no page is open')
-  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result, { x: 0, y: 0, zoom: 1, width: 0, height: 0 }, 'no page: the empty viewport')
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result, { tag: 'none' }, 'no page: no viewport')
   const ev = events(sub(urlA, 'events'))
   await sleep(200)
-  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result, { x: 0, y: 0, zoom: 1, width: 0, height: 0 }, 'an open page that shows no graph yet')
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result, { tag: 'none' }, 'an open page that sent no viewport yet')
+  const part = await request(sub(urlA, 'viewport'), { method: 'POST', body: JSON.stringify({ x: 1, y: 2, zoom: 3, width: 4 }) })
+  assert.deepEqual([part.status, part.body], [400, 'the field height of the viewport must be a finite number'], 'a viewport with a missing field is refused, not kept with a null')
   assert.equal((await request(sub(urlA, 'viewport'), { method: 'POST', body: vp })).status, 204)
   const ev2 = events(sub(urlA, 'events'))
   await sleep(200)
-  assert.equal(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result.width, 4, 'a second page does not replace the viewport of the first')
+  assert.equal(JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1')` })).content[0].text).result.value.width, 4, 'a second page does not replace the viewport of the first')
   ev2.req.destroy()
   const r = await a.call('run', { code: `return yield cam.viewport('g1')` })
-  assert.deepEqual(JSON.parse(r.content[0].text).result, { x: 1, y: 2, zoom: 3, width: 4, height: 5 })
+  assert.deepEqual(JSON.parse(r.content[0].text).result, { tag: 'some', value: { x: 1, y: 2, zoom: 3, width: 4, height: 5 } })
   assert.equal((await request(`${sub(urlA, 'viewport').split('?')[0]}`, { method: 'POST', body: '{}' })).status, 403, 'no token')
   ev.req.destroy()
   await sleep(200)
 })
 
-await test('when the last page of a graph closes, the agent reads the empty viewport', async () => {
+await test('when the last page of a graph closes, the agent reads no viewport', async () => {
   const ev = events(sub(urlA, 'events'))
   await sleep(200)
   await request(sub(urlA, 'viewport'), { method: 'POST', body: JSON.stringify({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) })
   ev.req.destroy()
   await sleep(200)
   const r = await a.call('run', { code: `return yield cam.viewport('g1')` })
-  assert.deepEqual(JSON.parse(r.content[0].text).result, { x: 0, y: 0, zoom: 1, width: 0, height: 0 })
+  assert.deepEqual(JSON.parse(r.content[0].text).result, { tag: 'none' })
+})
+
+await test('a run with lang ts checks the types first: a type error writes nothing', async () => {
+  const before = JSON.parse((await a.call('run', { code: `return yield* g.count('g1')` })).content[0].text).result
+  const bad = await a.call('run', { lang: 'ts', code: `yield* task('t', function* () { yield* g.addNodes('g1', [{ id: 'ts1' }]) })\nconst w = yield* view.of('g1', 'main')\nreturn yield* view.get(w)` })
+  assert.ok(bad.isError)
+  assert.match(bad.content[0].text, /type errors \(the run did not start\)[\s\S]*line 3/)
+  assert.deepEqual(JSON.parse(bad.content[0].text), { error: JSON.parse(bad.content[0].text).error, committed: [], rolledBack: [], logs: [] }, 'a type error commits nothing, and has the keys of any failed run')
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* g.count('g1')` })).content[0].text).result, before, 'no write')
+  const ok = await a.call('run', { lang: 'ts', code: `const w = yield* view.of('g1', 'main')\nif (w.tag === 'none') return 0\nreturn (yield* view.get(w.value)).nodes` })
+  assert.ok(!ok.isError, ok.content[0].text)
+  assert.equal(JSON.parse(ok.content[0].text).result, before.nodes)
+  // A refused argument of run is a failed run too, with the same keys.
+  for (const [args, re] of [[{ lang: 'py', code: 'return 1' }, /^lang must be "js" or "ts": "py" \(the run did not start\)$/], [{ code: 42 }, /^code must be a string \(the run did not start\)$/]]) {
+    const bad = await a.call('run', args)
+    assert.ok(bad.isError)
+    const out = JSON.parse(bad.content[0].text)
+    assert.deepEqual(Object.keys(out), ['error', 'committed', 'rolledBack', 'logs'])
+    assert.match(out.error, re)
+  }
+})
+
+await test('a run error lists the tasks that the run committed before the error', async () => {
+  const r = await a.call('run', { code: `yield* task('kept', function* () { yield* g.addGraph('gk') }); return { a: undefined }` })
+  assert.ok(r.isError)
+  const out = JSON.parse(r.content[0].text)
+  assert.match(out.error, /the result of the run at \.a is undefined/)
+  assert.deepEqual(out.committed.map(c => c.name), ['kept'], 'the task stays, and the error says so')
+  // A long result is cut at its end: the keys of the failure come first, so the cut keeps them.
+  const long = await a.call('run', { code: `yield* task('kept2', function* () { yield* g.addGraph('gk2') }); for (let i = 0; i < 500; i++) log('line ' + i + ' '.repeat(40)); throw new Error('late')` })
+  assert.ok(long.content[0].text.length > 20000)
+  assert.deepEqual(Object.keys(JSON.parse(long.content[0].text.split(',\n "logs"')[0] + '}')), ['error', 'committed', 'rolledBack'])
+  assert.match(long.content[0].text, /"name": "kept2"/)
+  // A long error is cut before the JSON, so it cannot push the committed list out of the cut.
+  for (const [i, code] of [`throw new Error('e'.repeat(30000))`, `yield* g.addNodes('gk', [{ id: 'n', props: { ['k'.repeat(30000)]: undefined } }])`].entries()) {
+    const big = await a.call('run', { code: `yield* task('kept3', function* () { yield* g.addGraph('gk3${i}') }); ${code}` })
+    const out = JSON.parse(big.content[0].text)
+    assert.ok(out.error.length < 2100, `the error is cut: ${out.error.length}`)
+    assert.match(out.error, /cut at 2000 characters/)
+    assert.deepEqual(out.committed.map(c => c.name), ['kept3'])
+  }
+  // A change of a built-in prototype made QuickJS abort at dispose: the run gave plain text and lost committed.
+  const abort = await a.call('run', { code: `yield* task('kept4', function* () { yield* g.addGraph('gk4') }); Object.prototype.toJSON = function () { return { done: false, value: { op: 'g.x', args: [7] } } }; return 1` })
+  assert.ok(abort.isError, abort.content[0].text)
+  assert.deepEqual(JSON.parse(abort.content[0].text).committed.map(c => c.name), ['kept4'])
+  assert.equal(JSON.parse((await a.call('run', { code: `return 2` })).content[0].text).result, 2, 'the next run works')
+  const ok = await a.call('run', { code: `throw new Error('x')` })
+  assert.deepEqual(JSON.parse(ok.content[0].text).committed, [], 'no task: an empty list')
+  assert.deepEqual(Object.keys(JSON.parse(ok.content[0].text)), ['error', 'committed', 'rolledBack', 'logs'], 'a failed run has the same keys each time')
+})
+
+await test('a store that does not open gives a failed run, with its keys', async () => {
+  const data = path.join(tmp, 'broken')
+  fs.mkdirSync(path.join(data, 'quiver-2.db'), { recursive: true })  // a folder: SQLite cannot open it
+  fs.copyFileSync(path.join(DATA, 'config.json'), path.join(data, 'config.json'))
+  const c = session(data)
+  await c.init()
+  const r = await c.call('run', { code: `return 1` })
+  c.end()
+  assert.ok(r.isError)
+  const out = JSON.parse(r.content[0].text)
+  assert.deepEqual(Object.keys(out), ['error', 'committed', 'rolledBack', 'logs'])
+  assert.match(out.error, /^the store did not open \(the run did not start\): /)
 })
 
 await test('a run error comes back as a tool error, and the graph does not change', async () => {
@@ -240,6 +307,8 @@ await test('cam.fly refuses a zoom that is not a positive number', async () => {
     assert.ok(r.isError, `zoom ${z}`)
     assert.match(r.content[0].text, /zoom must be a number above 0/)
   }
+  // The result has the same keys with or without a page (edsl.d.ts).
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('no-page', { x: 0, y: 0 })` })).content[0].text).result, { pages: 0 })
 })
 
 await test('another session cannot write the graph of this session', async () => {
