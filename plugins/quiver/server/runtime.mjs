@@ -230,6 +230,15 @@ export async function runCode(code, ops, abort, { stepMs = 2000, totalMs = 12000
   } catch (e) {
     readLogs()
     const rolledBack = abort()
+    // QuickJS 2025-09-13 does not compile a yield in the head of a for...of in a generator (caasi/dong3#166,
+    // fixed in bellard/quickjs@69090b9, in no release yet). The compile of the run fails, so no op runs, also
+    // when the loop is in a function that is never called, and the code cannot catch the error. The message
+    // depends on the shape: a bare yield gives stack underflow, a yield inside a call (Object.entries(yield* op))
+    // gives nip_catch. Another fault can give the same message, so the advice says "can". Remove the advice with
+    // the upgrade that has the fix: the test of #166 then fails.
+    if (/^InternalError: (stack underflow|nip_catch: no catch op)/.test(e.message)) {
+      return { error: `${e.message}. In QuickJS, a yield in the head of a for...of can cause this error, before the first op of the run: write const xs = yield* op; for (const x of xs)`, logs, rolledBack }
+    }
     return { error: e.message, logs, rolledBack }
   } finally {
     vm.dispose()

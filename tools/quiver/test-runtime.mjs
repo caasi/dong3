@@ -228,6 +228,26 @@ test('log shows an error with its message, and a RegExp as itself', async () => 
   done()
 })
 
+// QuickJS 2025-09-13 (quickjs-emscripten 0.32.0) does not compile a yield in the head of a for...of inside a
+// generator (caasi/dong3#166). The fix is bellard/quickjs@69090b9, in no release yet. Until then the error says what to write.
+test('a yield in the head of a for...of stops the run before its first op, and the error gives the workaround', async () => {
+  const { s, run, done } = fresh()
+  const cases = [
+    ['yield* test.args(1, 2)', /^InternalError: stack underflow/],
+    ['yield test.args(1, 2)', /^InternalError: stack underflow/],
+    ['Object.entries(yield* test.args({ a: 1 }))', /^InternalError: nip_catch: no catch op/],
+  ]
+  for (const [head, error] of cases) {
+    // The op before the loop does not run: the compile of the run fails, so nothing is written.
+    const r = await run(`yield* task('t', function* () { yield* g.addGraph('G') }); for (const x of ${head}) log(x); return 1`)
+    assert.match(r.error, error)
+    assert.match(r.error, /const xs = yield\* op; for \(const x of xs\)/)
+  }
+  assert.deepEqual(s.graphs(), [])
+  assert.deepEqual(await run(`const xs = yield* test.args(1, 2); for (const x of xs) log(x); return 2`), { result: 2, logs: ['1', '2'] })
+  done()
+})
+
 test('a deep recursion or a deep value is an error of the run, and the sandbox stays usable', async () => {
   const { run, done } = fresh()
   const deep = n => `let v = 1; for (let i = 0; i < ${n}; i++) v = { a: v };`
