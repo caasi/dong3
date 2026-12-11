@@ -24,7 +24,10 @@ import { fileURLToPath } from 'node:url'
 
 const PAGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/page.html')
 let src = /<script>\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'))[1]
-for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80]]) {
+// The server puts the stream setting in the page (#169). Pieces of 100 ms keep the test short.
+assert.match(src, /const STREAM=\{\{STREAM\}\};/, 'page.html takes the stream setting from the server')
+src = src.replace('{{STREAM}}', '{"tag":"on","pieceMs":100}')
+for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80], ['PIECE_WAIT_MS', 150]]) {
   const re = new RegExp(`\\b${name}=\\d+`)
   assert.match(src, re, `page.html defines ${name}`)
   src = src.replace(re, `${name}=${ms}`)
@@ -41,8 +44,9 @@ const el = () => {
   return d
 }
 // items: the lines of the log, oldest first, as the page appends them
-// atAppend: the classes and parts of a line when it enters the log; the log scrolls to the line at that height
-const log = { append: d => { d.atAppend = { classes: [...d.classes], children: [...d.children] }; items.push(d) }, querySelectorAll: () => items.filter(d => d.dataset.from === 'server'),
+// atAppend: the classes and parts of a line when it enters the log, and the text of each part then; the log scrolls to
+// the line at that height
+const log = { append: d => { d.atAppend = { classes: [...d.classes], children: [...d.children], texts: d.children.map(c => c.textContent) }; items.push(d) }, querySelectorAll: () => items.filter(d => d.dataset.from === 'server'),
   scrollHeight: 1000, clientHeight: 400, clientWidth: 390, top: 600, on: {},
   get scrollTop() { return this.top }, set scrollTop(v) { this.top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)) },
   addEventListener(type, f) { (this.on[type] ??= []).push(f) }, scroll() { this.on.scroll?.forEach(f => f()) } }
@@ -58,7 +62,22 @@ const rates = []  // the sample rate of each buffer that the page makes
 // /utt answers after 60 ms with uttStatus.
 let uttStatus = 204, uttBody = ''
 const uttUrls = []
+// The requests of the stream test (#169): each /piece and /utt, with its query and the size of its body.
+// A piece answers after 20 ms with pieceStatus(query); 'stall' gives no answer until the page aborts the request; the last piece answers as /utt does. inflight counts the
+// requests that run at the same time.
+const sent = []
+let pieceStatus = () => 204, inflight = 0, maxInflight = 0
 function fetchStub(url, opts = {}) {
+  if (/^(piece|utt)/.test(String(url))) {
+    const [path, query] = String(url).split('?'), p = new URLSearchParams(query)
+    sent.push({ path, p, bytes: opts.body?.byteLength ?? 0 })
+    if (path === 'piece' && p.get('last') !== '1') {
+      inflight++; maxInflight = Math.max(maxInflight, inflight)
+      if (pieceStatus(p) === 'stall') return new Promise((_, reject) => opts.signal?.addEventListener('abort', () => { inflight--; reject(new Error('aborted')) }))
+      return sleep(20).then(() => { inflight--; return { ok: true, status: p.get('cancel') ? 204 : pieceStatus(p) } })
+    }
+  }
+  if (String(url).startsWith('piece')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus, text: () => Promise.resolve(uttBody) }))
   if (String(url).startsWith('utt')) uttUrls.push(String(url))
   if (String(url).startsWith('utt')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus, text: () => Promise.resolve(uttBody) }))
   if (!String(url).startsWith('audio')) return Promise.resolve({ ok: true, status: 204 })
@@ -115,7 +134,7 @@ const ctx = {
     createAnalyser() { return { fftSize: 0, connect() {}, getFloatTimeDomainData() {} } } },
   Float32Array,
   ResizeObserver: class { constructor(f) { resized.push(f) } observe() {} },
-  fetch: fetchStub, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, performance,
+  fetch: fetchStub, AbortController, AbortSignal, setTimeout, clearTimeout, setInterval, clearInterval, performance,
   Uint8Array, Int16Array, ArrayBuffer, DataView, Blob, URL, Promise, Date, Math, JSON, Error, String, Number,
   addEventListener: (t, f) => { (win[t] ||= []).push(f) }, console,
 }
@@ -201,6 +220,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   cues.length = 0
   console.log('ok: an utterance shows no timing on the page, and sends the end wait for timing.jsonl')
 
+
   // The first /audio failed at the start, and the page retries every RETRY_MS: one line for the loss, however many tries.
   await sleep(200)
   assert.ok(audioCalls > 3, `the page tries again (${audioCalls} tries)`)
@@ -254,6 +274,102 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await until(() => rates.length === 2, 'a speech block from a stream without the header')
   assert.equal(rates[1], 24000, 'without the header, the rate is 24000')
   console.log('ok: the page plays the PCM at the rate of the X-Wingman-Rate header, else at 24000')
+
+  // Streaming ASR (#169). A piece is 100 ms here: 1600 samples, 3200 bytes of PCM.
+  const PIECE = 1600
+  const speak = (a, n) => { for (let i = 0; i < n; i++) { a.push(...new Array(PIECE).fill(0)); ctx.streamFeed(a) } }
+  const shape = () => sent.map(r => [r.path, r.p.get('seq'), r.p.get('last') || r.p.get('cancel') && 'cancel', r.bytes])
+  sent.length = 0; maxInflight = 0
+  const a = []
+  speak(a, 3)
+  a.push(...new Array(500).fill(0))
+  await ctx.send(a, 700)
+  assert.deepEqual(shape(), [['piece', '0', null, 3200], ['piece', '1', null, 3200], ['piece', '2', null, 3200], ['piece', '3', '1', 1000]],
+    'each full piece goes out while the user speaks; the end sends only the rest, with no /utt')
+  assert.equal(maxInflight, 1, 'one piece at a time: the next waits for the answer of the one before')
+  assert.equal(sent.at(-1).p.get('end'), '700', 'the last piece has the query of /utt')
+  assert.equal(cues.at(-1), 'ACK', 'the answer of the last piece plays ACK, as /utt does')
+  console.log('ok: a stream sends its pieces in order, one at a time, and only the rest at the end')
+
+  // The partial text: one dim line for each stream, replaced at each piece, removed by partial-end.
+  const partialLines = () => items.filter(d => d.classes.includes('partial'))
+  send({ kind: 'partial', id: 'aa', text: 'hel' })
+  assert.equal(partialLines()[0].atAppend.texts.at(-1), 'hel', 'the line has its text when it enters the log')
+  // A longer text makes the line taller: a log at the bottom follows it, a log that the user scrolled up stays.
+  const span = partialLines()[0].children.at(-1)
+  let shown = span.textContent
+  Object.defineProperty(span, 'textContent', { get: () => shown, set: v => { shown = v; log.scrollHeight += 100 } })
+  log.scrollTop = 1e9
+  send({ kind: 'partial', id: 'aa', text: 'hello' })
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'a log at the bottom follows the partial line')
+  log.scrollTop = 100
+  send({ kind: 'partial', id: 'aa', text: 'hello th' })
+  assert.equal(log.scrollTop, 100, 'a log that the user scrolled up keeps its place')
+  log.scrollHeight = 1000; log.top = 600
+  send({ kind: 'partial', id: 'aa', text: 'hello' })
+  assert.equal(partialLines().length, 1, 'one line for one stream')
+  assert.equal(partialLines()[0].children.at(-1).textContent, 'hello', 'the line shows the newest partial text')
+  send({ kind: 'partial', id: 'aa', text: '' })
+  assert.equal(partialLines().length, 1, 'empty text is a guess that the backend took back: the line stays')
+  assert.equal(partialLines()[0].children.at(-1).textContent, '', 'the line shows no words')
+  send({ kind: 'partial-end', id: 'aa' })
+  assert.equal(partialLines().length, 0, 'partial-end removes the line')
+  assert.deepEqual(cues.slice(-1), ['ACK'], 'partial text plays no cue')
+  console.log('ok: partial text is one dim line that changes, and goes away at the end')
+
+  // A failed piece ends the stream: no later piece, a cancel, then the whole WAV to /utt.
+  sent.length = 0
+  pieceStatus = p => p.get('seq') === '1' ? 500 : 204
+  const b = []
+  speak(b, 3)
+  await ctx.send(b, 700)
+  pieceStatus = () => 204
+  // The cancel and the WAV go to different routes of the server, so their order does not matter.
+  await until(() => sent.length === 4, 'the cancel is sent')
+  const unordered = xs => [...xs.slice(0, 2), ...xs.slice(2).sort((x, y) => x[0].localeCompare(y[0]))]
+  assert.deepEqual(unordered(shape()), [['piece', '0', null, 3200], ['piece', '1', null, 3200], ['piece', null, 'cancel', 0], ['utt', null, null, 44 + 3 * 3200]],
+    'after a failed piece: no more pieces, a cancel, and the whole utterance as a WAV')
+  // The server does not know the stream (409: a gap, or it dropped the stream; 404: streaming is off now).
+  sent.length = 0
+  uttStatus = 409
+  const c = []
+  speak(c, 1)
+  const fallback = ctx.send(c, 700)
+  await sleep(100); uttStatus = 204  // the /utt after the 409 answers 204
+  await fallback
+  await until(() => sent.length === 4, 'the cancel is sent')
+  assert.deepEqual(unordered(shape()).map(x => x.slice(0, 3)), [['piece', '0', null], ['piece', '1', '1'], ['piece', null, 'cancel'], ['utt', null, null]],
+    'a 409 on the last piece: a cancel, and the whole WAV')
+  // A piece that gets no answer (a stalled network): the page stops waiting, cancels, and sends the whole WAV.
+  sent.length = 0
+  pieceStatus = p => p.get('seq') === '0' ? 'stall' : 204
+  const stalled = []
+  speak(stalled, 2)
+  await ctx.send(stalled, 700)
+  pieceStatus = () => 204
+  await until(() => sent.some(r => r.p.get('cancel')), 'the cancel is sent')
+  assert.deepEqual([shape()[0].slice(0, 3), ...shape().slice(1).map(x => x.slice(0, 3)).sort((x, y) => x[0].localeCompare(y[0]))],
+    [['piece', '0', null], ['piece', null, 'cancel'], ['utt', null, null]], 'a stalled piece: no later piece, a cancel, and the whole WAV')
+  console.log('ok: a failed piece, a stalled piece, or a stream that the server does not know, falls back to the whole WAV')
+
+  // No full piece: nothing was streamed, so the utterance goes to /utt as before.
+  sent.length = 0
+  await ctx.send(new Array(PIECE - 1).fill(0), 700)
+  assert.deepEqual(shape(), [['utt', null, null, 44 + 2 * (PIECE - 1)]], 'a short utterance sends one WAV and no piece')
+  // An utterance that ends without a send (too short, a tap, a hidden tab): the next frame finds another utterance.
+  sent.length = 0
+  const d = []
+  speak(d, 2)
+  await until(() => sent.length === 2, 'the two pieces are sent')
+  ctx.streamFeed([])
+  await until(() => sent.some(r => r.p.get('cancel')), 'the dropped stream is cancelled')
+  assert.deepEqual(shape().map(x => x.slice(0, 3)), [['piece', '0', null], ['piece', '1', null], ['piece', null, 'cancel']],
+    'the pieces of the dropped utterance, then its cancel, after the pieces')
+  assert.equal(new Set(sent.map(r => r.p.get('id'))).size, 1, 'the cancel names the dropped stream')
+  // The empty utterance that ended it has no piece: a frame of a next utterance drops it with no cancel.
+  ctx.streamFeed(new Array(10).fill(0)); await sleep(50)
+  assert.equal(sent.filter(r => r.p.get('cancel')).length, 1, 'a dropped utterance with no piece sends no cancel')
+  console.log('ok: a short utterance sends a WAV only, and a dropped utterance cancels its stream')
 
   // The PTT key (#115): one key with two modes. A tap switches push-to-talk on and off; in push-to-talk, a hold talks.
   // A phone has no Space key, so the key is how a phone uses push-to-talk (#120).
@@ -597,7 +713,9 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   doc.visibilityState = 'visible'; doc.fire('visibilitychange')  // a re-take that waits
   ctx.asleep(true)  // the browser still holds the sound when the session stops
   log.scrollTop = 0  // the user scrolled up
+  send({ kind: 'partial', id: 'bb', text: 'half a sent' })  // the user speaks when the session stops
   es.readyState = 2; es.onerror()
+  assert.equal(partialLines().length, 0, 'the stop removes the partial line: the utterance never ends')
   await sleep(150)
   assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'the stop scrolls to the stop line, also from above')
   assert.ok(ctx.sid.classes.includes('off'), 'the stop turns the id off')
