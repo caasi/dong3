@@ -1,12 +1,14 @@
 {
   "name": "quiver",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Explore property graphs together with a Claude Code session: a token-gated WebGL page on the LAN",
   "license": "MIT",
   "type": "module",
+  "engines": { "node": "^22.16.0 || >=24" },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "quickjs-emscripten": "^0.32.0"
+    "quickjs-emscripten": "^0.32.0",
+    "typescript": "^7.0.2"
   }
 }
