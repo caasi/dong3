@@ -194,6 +194,12 @@ const hello = () => new Promise(resolve => {
   let t = ''
   c.on('data', d => { t += d; if (t.includes('\n')) { c.destroy(); resolve(JSON.parse(t.split('\n')[0])) } }).on('error', () => resolve(null))
 })
+// hello() counts a session when the daemon adds its route. The session can send a reload only after the daemon answered its
+// register, and that answer waits for the start of the backends (ensureAll). A reload before it gets "starting again" (#149).
+const registered = (...ss) => until('each session has the answer to its register', async () => {
+  for (const s of ss) if (/starting again/.test((await s.call('reload')).content[0].text)) return false
+  return true
+})
 const daemonGone = what => until(`${what}: the daemon exits`, async () => !daemons().length && !(await hello()), GRACE + 8000)
 // The last session ended without the stop tool: the same cleanup as stop, then exit 0; the daemon follows after the grace.
 async function endsClean(s, what) {
@@ -1132,6 +1138,7 @@ try {
   assert.ok(Date.now() - tK < 10000, `a reload during a daemon restart took ${Date.now() - tK} ms`)
   if (during.isError) assert.match(during.content[0].text, /starting again\. Try the reload again/)
   await until('the sessions register again', async () => daemons().length === 1 && (await hello())?.sessions === 4)
+  await registered(d, g)
   console.log('ok: a reload while the daemon starts again answers at once')
 
   // A full restart whose next daemon does not come back: the result says so, not a URL that does not work.
@@ -1157,6 +1164,7 @@ try {
   fs.writeFileSync(cfgPath, cfgText)
   blocker.close()
   await until('the sessions register again on the port of the config', async () => daemons().length === 1 && (await hello())?.sessions === 3, 20000)
+  await registered(d)
   console.log('ok: a full restart that does not come back says so')
 
   // host, port or tls: a full restart. The id and the token stay; the URL changes to the new port.
