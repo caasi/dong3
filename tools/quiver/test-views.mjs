@@ -11,7 +11,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
+const { openStore, drawChange } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
 const { DatabaseSync } = await import('node:sqlite')
 
 function fresh() {
@@ -39,7 +39,7 @@ test('a view is a list of nodes with positions, and it shows the edges between i
   assert.deepEqual(s.viewNodes(v), [['a', 1, 2], ['b', null, null]])
   const d = s.drawView(v)
   assert.deepEqual(d.nodes, [['a', 'P', 1, 2], ['b', null, null, null]])
-  assert.deepEqual(d.edges, [[0, 1, null]], 'only the edge whose two ends are in the view')
+  assert.deepEqual(d.edges, [[0, 1, null, 'ab']], 'only the edge whose two ends are in the view')
   assert.equal(s.view(v).graph, 'G')
   assert.equal(s.view(v).nodes, 2)
   done()
@@ -59,7 +59,7 @@ test('a view stays the same after later writes to its graph', () => {
   const v = s.task('view', () => s.makeView('G', { ids: ['a', 'b'] }))
   s.task('change', () => { s.removeNodes('G', ['b']); s.addNodes('G', [{ id: 'd' }]) })
   assert.deepEqual(s.viewNodes(v).map(r => r[0]), ['a', 'b'])
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null]], 'the edge a -> b of its version')
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'ab']], 'the edge a -> b of its version')
   done()
 })
 
@@ -78,7 +78,7 @@ test('the ids of a view are nodes of its version', () => {
   assert.throws(() => s.task('later', () => { s.addNodes('G', [{ id: 'd' }]); s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']) }), /view .* has nodes that its version does not have: "b"/)
   // A view made before the first write is pinned to the version before the task, which has b.
   const w = s.task('before', () => { const id = s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']); return id })
-  assert.deepEqual(s.drawView(w).edges, [[0, 1, null]])
+  assert.deepEqual(s.drawView(w).edges, [[0, 1, null, 'ab']])
   s.undo()
   assert.deepEqual(s.nodes('G').map(n => n.id), ['a', 'b', 'c'], 'the task rolled back')
   done()
@@ -92,7 +92,7 @@ test('a view can be pinned to an older version', () => {
   assert.throws(() => s.task('bad', () => s.makeView('G', { ids: ['c'] })), /no node "c"/)
   const v = s.task('old', () => s.makeView('G', { ids: ['b', 'c'], version: before }))
   assert.equal(s.view(v).version, before)
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null]])
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'bc']])
   done()
 })
 
@@ -216,5 +216,33 @@ test('an open of the store takes no write lock when there is nothing to migrate'
   assert.ok(Date.now() - t0 < 1000, `the open waited ${Date.now() - t0} ms`)
   s.rollback()
   r.close()  // close deletes the writer rows of r: that write waits for the lock, so it comes after the rollback
+  done()
+})
+
+// The functions byId and applied of page.html: the page shows d, and applies a change to it.
+function pageApplied(d) {
+  const html = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8')
+  const fn = name => new RegExp(`^function ${name}\\(\\w\\) \\{\\n[\\s\\S]*?\\n\\}$`, 'm').exec(html)[0]
+  return new Function('d', `${fn('byId')}\n${fn('applied')}\nconst D = byId(d)\nreturn applied`)(d)
+}
+const byId = d => ({ nodes: d.nodes, edges: d.edges.map(([a, b, label, id]) => [d.nodes[a][0], d.nodes[b][0], label, id]).sort((x, y) => x[3] < y[3] ? -1 : 1) })
+
+test('a page that applies the change from one view to another draws the second view', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const views = [
+    s.task('v1', () => s.makeView('G', { ids: ['a', 'b'], positions: [['a', 1, 2]] })),
+    s.task('v2', () => s.makeView('G', { ids: ['a', 'b', 'c'], positions: [['a', 3, 2], ['c', 0, 0]] })),
+    s.task('v3', () => s.makeView('G', { ids: ['b', 'c'] })),
+    s.task('v4', () => s.makeView('G', { ids: [] })),
+  ]
+  s.task('more', () => { s.addNodes('G', [{ id: 'd', labels: ['Q'] }]); s.addEdges('G', [{ id: 'cd', src: 'c', tgt: 'd' }, { id: 'da', src: 'd', tgt: 'a' }]) })
+  views.push(s.task('v5', () => s.makeView('G', { ids: ['a', 'c', 'd'], positions: [['d', 5, 5]] })))
+  s.task('less', () => s.removeNodes('G', ['b']))
+  views.push(s.task('v6', () => s.makeView('G', { ids: ['a', 'c', 'd'] })))
+  for (const v of views) for (const w of views) {
+    const da = s.drawView(v), db = s.drawView(w)
+    assert.deepEqual(byId(pageApplied(da)(drawChange(da, db))), byId(db), `${v} -> ${w}`)
+  }
   done()
 })

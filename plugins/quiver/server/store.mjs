@@ -194,6 +194,22 @@ function nullPropsRemoved(db, owner) {
   } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e }
 }
 
+// The change from one drawn view to another, for a page that shows the first ({nodes, edges} of drawView):
+// the nodes that are new or changed and the ids of the nodes that went; the same for the edges, as
+// [id, src, tgt, label]. The page applies it in place (page.html, applied).
+export function drawChange(da, db) {
+  const nodeKey = n => JSON.stringify(n)
+  const edgeRows = d => new Map(d.edges.map(([i, j, label, id]) => [id, [id, d.nodes[i][0], d.nodes[j][0], label]]))
+  const na = new Map(da.nodes.map(n => [n[0], nodeKey(n)])), nb = new Set(db.nodes.map(n => n[0]))
+  const ea = edgeRows(da), eb = edgeRows(db)
+  return {
+    nodes: db.nodes.filter(n => na.get(n[0]) !== nodeKey(n)),
+    drop: da.nodes.map(n => n[0]).filter(id => !nb.has(id)),
+    edges: [...eb.values()].filter(e => JSON.stringify(ea.get(e[0])) !== JSON.stringify(e)),
+    cut: [...ea.keys()].filter(id => !eb.has(id)),
+  }
+}
+
 // owner: the session that opens the store. Each session has its own connection to the same file.
 // from: the file of a store of 0.2, copied once into a new file.
 // migrate: false for a connection that only reads (the pages): the migrations write, and their BEGIN IMMEDIATE
@@ -328,15 +344,32 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     },
     mapNodes: (hom, pairs) => map('hom_node', hom, pairs),
     mapEdges: (hom, pairs) => map('hom_edge', hom, pairs),
-    // The last move of a name wins. A move to the view that the name has already writes no row.
+    // The moves of a batch are checked in order, so each one sees the moves before it: a name that the task
+    // made can be removed, and a second removal fails as it does in another task. Only the net move of each
+    // name is written, so a name that ends on the view that it had writes no row, and a task that moves a
+    // name away and back makes no version. A move to null removes the name: the views stay, and an undo
+    // gives it back. Limit: the net move is per batch, and a read flushes the batch. A task that moves a name
+    // away, reads, and moves it back makes a version, as a task that adds a node and removes it does.
     nameView(graph, moves) {
       graphExists(graph)
-      for (const [nm, w] of new Map(moves)) {
-        const row = viewRow(w)
-        if (row.graph !== graph) throw new Error(`view ${w} is a view of graph ${row.graph}, not of ${graph}`)
-        if (q('SELECT view FROM vname WHERE graph = ? AND name = ? AND v1 IS NULL').get(graph, nm)?.view === w) continue
+      const had = new Map(), now = new Map()
+      const current = nm => {
+        if (!had.has(nm)) had.set(nm, q('SELECT view FROM vname WHERE graph = ? AND name = ? AND v1 IS NULL').get(graph, nm)?.view ?? null)
+        return now.has(nm) ? now.get(nm) : had.get(nm)
+      }
+      for (const [nm, w] of moves) {
+        if (w == null && current(nm) == null) throw new Error(`no view named ${nm} in graph ${graph}`)
+        if (w != null) {
+          const row = viewRow(w)
+          if (row.graph !== graph) throw new Error(`view ${w} is a view of graph ${row.graph}, not of ${graph}`)
+          current(nm)
+        }
+        now.set(nm, w)
+      }
+      for (const [nm, w] of now) {
+        if (had.get(nm) === w) continue
         end('vname', 'graph = ? AND name = ?', [graph, nm])
-        q('INSERT INTO vname (graph, name, view, v0) VALUES (?, ?, ?, ?)').run(graph, nm, w, v)
+        if (w != null) q('INSERT INTO vname (graph, name, view, v0) VALUES (?, ?, ?, ?)').run(graph, nm, w, v)
       }
     },
   }
@@ -621,6 +654,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     mapNodes(homId, pairs) { writing(`hom:${name('a hom id', homId)}`); keep('mapNodes', homId, pairs.map(([a, b]) => [key('a node id', a), key('a node id', b)])) },
     mapEdges(homId, pairs) { writing(`hom:${name('a hom id', homId)}`); keep('mapEdges', homId, pairs.map(([a, b]) => [key('an edge id', a), key('an edge id', b)])) },
     nameView(graph, nm, w) { writing(name('a graph id', graph)); keep('nameView', graph, [[viewName(nm), viewId(w)]]) },
+    dropName(graph, nm) { writing(name('a graph id', graph)); keep('nameView', graph, [[viewName(nm), null]]) },
     // ids: the nodes of the view (all nodes of the version when left out). version: the version to pin to;
     // with none, the view is pinned to the newest version of the graph. positions: [[id, x, y]].
     // A view claims nothing: no other session can change it.
@@ -678,6 +712,21 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         edges: q(`SELECT count(*) AS n FROM edge WHERE graph = ? AND ${v}`).get(graph, ...va).n,
       }
     }),
+    // For a write on a view: the ids of the list that a version of the graph has (the newest with no version),
+    // and the edges of that version whose two ends are in the list, [[src, tgt]]. One read of the ids of the
+    // view, not of the whole graph: a small view of a large graph stays fast.
+    present(graph, ids, opts = {}) {
+      name('a graph id', graph); flush(); graphExists(graph)
+      loadIds(ids)
+      const [w, a] = at(opts.version, 'n.')
+      return q(`SELECT i.id FROM temp.ids i WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph = ? AND n.id = i.id AND ${w})`).all(graph, ...a).map(r => r.id)
+    },
+    edgesAmong(graph, ids, opts = {}) {
+      name('a graph id', graph); flush(); graphExists(graph)
+      loadIds(ids)
+      const [w, a] = at(opts.version, 'e.')
+      return q(`SELECT e.src, e.tgt FROM edge e WHERE e.graph = ? AND ${w} AND e.src IN (SELECT id FROM temp.ids) AND e.tgt IN (SELECT id FROM temp.ids) ORDER BY e.id`).all(graph, ...a).map(r => [r.src, r.tgt])
+    },
     // A view: { id, graph, version (the version that it is pinned to), made, nodes (the count) }.
     view(w) {
       viewId(w); flush()
@@ -696,6 +745,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       return q(`SELECT view FROM vname WHERE graph = ? AND name = ? AND ${w}`).get(graph, nm, ...a)?.view ?? null
     },
     names: ofGraph(graph => q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
+    allNames: read(() => q('SELECT graph, name, view FROM vname WHERE v1 IS NULL ORDER BY graph, name').all().map(r => ({ graph: r.graph, name: r.name, view: r.view }))),
     // For the pages: the view of a name, and the version of its last change. A name that an undo removed
     // gives view null. A name that never had a view gives null.
     nameHead(graph, nm) {
@@ -713,14 +763,14 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         row = viewRow(w)
         const [wn, an] = at(row.at, 'n.'), [we, ae] = at(row.at, 'e.')
         nodes = q(`SELECT vn.id, n.labels, vn.x, vn.y FROM view_node vn JOIN node n ON n.graph = ? AND n.id = vn.id AND ${wn} WHERE vn.view = ? ORDER BY vn.id`).all(row.graph, ...an, w)
-        edges = q(`SELECT e.src, e.tgt, e.label FROM edge e WHERE e.graph = ? AND ${we}
+        edges = q(`SELECT e.id, e.src, e.tgt, e.label FROM edge e WHERE e.graph = ? AND ${we}
           AND e.src IN (SELECT id FROM view_node WHERE view = ?) AND e.tgt IN (SELECT id FROM view_node WHERE view = ?) ORDER BY e.id`).all(row.graph, ...ae, w, w)
       } finally { if (own) db.exec('COMMIT') }
       const index = new Map(nodes.map((n, i) => [n.id, i]))
       return {
         view: row.id, graph: row.graph, version: row.at,
         nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y]),
-        edges: edges.map(e => [index.get(e.src), index.get(e.tgt), e.label]),
+        edges: edges.map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id]),
       }
     },
     homs: read(() => q('SELECT id, dom, cod FROM hom WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id, dom: r.dom, cod: r.cod }))),

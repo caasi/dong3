@@ -39,14 +39,14 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   const misuse = `
   const w = yield* view.of('G', 'main')
   // @ts-expect-error an Option is not a view id
-  yield* view.get(w)
+  yield* view.get('G', w)
   // @ts-expect-error a plain number is not a view id
-  yield* view.get(3)
+  yield* view.get('G', 3)
   // @ts-expect-error null is not an argument
   yield* g.nodes('G', { where: { k: null } })
   // @ts-expect-error the patch of 0.4
   yield* g.setNodeProps('G', [['a', { k: 1 }]])
-  const rows = yield* view.nodes(w.tag === 'some' ? w.value : (0 as ViewId))
+  const rows = yield* view.nodes('G', w.tag === 'some' ? w.value : 'main')
   // @ts-expect-error the rows of 0.4: [id, x, y]
   const [id, x, y] = rows[0]; void id; void x; void y
   // @ts-expect-error a label is an Option
@@ -82,8 +82,8 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
 
 test('a run with lang ts: a type error stops the run before any op, with the line in the code', async () => {
   const { s, run, done } = fresh()
-  await assert.rejects(run(`yield* task('g', function* () { yield* g.addGraph('G') })\nconst w = yield* view.of('G', 'main')\nreturn yield* view.get(w)`),
-    /line 3, column \d+: .*Option<ViewId>.*ViewId/s)
+  await assert.rejects(run(`yield* task('g', function* () { yield* g.addGraph('G') })\nconst w = yield* view.of('G', 'main')\nreturn yield* view.get('G', w)`),
+    /line 3, column \d+: .*Option<ViewId>.*'Ref'/s)
   assert.deepEqual(s.graphs(), [], 'no op ran')
   const r = await run(`yield* task('g', function* () {
     yield* g.addGraph('G')
@@ -97,7 +97,7 @@ test('a run with lang ts: a type error stops the run before any op, with the lin
   yield* cam.fly('G', { node: 'a', ...opt })
   const w = yield* view.of('G', 'main')
   if (w.tag === 'none' || named.length !== 1) return 'none'
-  const info = yield* view.get(w.value)
+  const info = yield* view.get('G', w.value)
   return info.nodes`)
   assert.deepEqual(r, { result: 1, logs: [] })
   done()
