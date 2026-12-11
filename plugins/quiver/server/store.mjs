@@ -164,15 +164,53 @@ function viewsFromPositions(db, owner) {
   } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e }
 }
 
+// 0.4 kept a prop with the value null: the eDSL did not refuse it. 0.5 has no null in the eDSL (CLAUDE.md),
+// so the first open removes each such key from the head rows, in one base commit: an undo does not take it
+// back, and older versions keep their rows. A null inside a value is not a key, and it stays.
+// The check runs at each open, without the lock (about 80 ms for 200k rows): a session of 0.4 that still
+// runs on the same file can write a null prop after the first open of 0.5.
+// Only props that are an object have keys: a list [1, null] became {"0": 1}, and the text null failed the open.
+const NULL_KEYS = t => `SELECT DISTINCT ${t}.graph FROM ${t}, json_each(${t}.props) j WHERE ${t}.v1 IS NULL AND json_type(${t}.props) = 'object' AND j.type = 'null'`
+const NULLS = `${NULL_KEYS('node')} UNION ${NULL_KEYS('edge')}`
+function nullPropsRemoved(db, owner) {
+  if (!db.prepare(`${NULLS} LIMIT 1`).get()) return
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const graphs = db.prepare(`${NULLS} ORDER BY 1`).all().map(r => r.graph)
+    if (graphs.length) {
+      const v = Number(db.prepare('INSERT INTO commits (name, owner, scopes, base) VALUES (?, ?, ?, 1)').run('remove the null props of 0.4', owner.id, JSON.stringify(graphs)).lastInsertRowid)
+      for (const [t, cols] of [['node', ['graph', 'id', 'labels', 'props']], ['edge', ['graph', 'id', 'src', 'tgt', 'label', 'props']]]) {
+        const rows = db.prepare(`SELECT rowid AS r, ${cols.join(', ')} FROM ${t} WHERE v1 IS NULL AND json_type(${t}.props) = 'object' AND EXISTS (SELECT 1 FROM json_each(${t}.props) j WHERE j.type = 'null')`).all()
+        const end = db.prepare(`UPDATE ${t} SET v1 = ? WHERE rowid = ?`)
+        const ins = db.prepare(`INSERT INTO ${t} (${cols.join(', ')}, v0) VALUES (${cols.map(() => '?').join(', ')}, ?)`)
+        for (const row of rows) {
+          const props = Object.fromEntries(Object.entries(JSON.parse(row.props)).filter(([, x]) => x !== null))
+          end.run(v, row.r)
+          ins.run(...cols.map(c => c === 'props' ? JSON.stringify(props) : row[c]), v)
+        }
+      }
+    }
+    db.exec('COMMIT')
+  } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e }
+}
+
 // owner: the session that opens the store. Each session has its own connection to the same file.
 // from: the file of a store of 0.2, copied once into a new file.
-export function openStore(file, owner = { id: 'local', pid: process.pid }, { from } = {}) {
+// migrate: false for a connection that only reads (the pages): the migrations write, and their BEGIN IMMEDIATE
+// waits for the write lock, so an open task of this process blocked the open for the busy timeout.
+export function openStore(file, owner = { id: 'local', pid: process.pid }, { from, migrate = true } = {}) {
   const db = new DatabaseSync(file)
-  // A task of another session holds the write lock of the file: wait for it, up to the timeout.
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;')
-  db.exec(SCHEMA)
-  if (from) copyOld(db, from, owner)
-  viewsFromPositions(db, owner)
+  // A failed open closes its connection: the server tries the open again at each run.
+  try {
+    // A task of another session holds the write lock of the file: wait for it, up to the timeout.
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;')
+    db.exec(SCHEMA)
+    if (migrate) {
+      if (from) copyOld(db, from, owner)
+      viewsFromPositions(db, owner)
+      nullPropsRemoved(db, owner)
+    }
+  } catch (e) { db.close(); throw e }
   const cache = new Map()
   const q = sql => { let s = cache.get(sql); if (!s) cache.set(sql, s = db.prepare(sql)); return s }
 
@@ -534,8 +572,15 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       args.push(label)
     }
     for (const [k, val] of Object.entries(where)) {
-      if (!scalar(val)) throw new Error(`a where value must be a string, a number, a boolean or null: ${JSON.stringify(k)}`)
-      sql.push('json_extract(props, ?) = ?'); args.push(`$.${JSON.stringify(k)}`, val)
+      if (!scalar(val)) throw new Error(`a where value must be a string, a number or a boolean: ${JSON.stringify(k)}`)
+      // SQLite reads a JSON true as 1 and false as 0, so the JSON type is compared too: {k: true} matched k: 1.
+      const at = `$.${JSON.stringify(k)}`
+      if (typeof val === 'boolean') { sql.push('json_type(props, ?) = ?'); args.push(at, String(val)) }
+      else if (val === null) { sql.push('json_extract(props, ?) = ?'); args.push(at, val) }
+      else {
+        sql.push(`json_type(props, ?) ${typeof val === 'string' ? "= 'text'" : "IN ('integer', 'real')"} AND json_extract(props, ?) = ?`)
+        args.push(at, at, val)
+      }
     }
     return [sql.map(x => ` AND ${x}`).join(''), args]
   }
@@ -705,6 +750,9 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         : q(`${sel} FROM commits c, json_each(c.scopes) j WHERE j.value = ? AND c.seq <> ? ORDER BY c.seq`).all(scope, notOpen())
       return rows.map(r => ({ version: r.seq, name: r.name, ...(r.undo == null ? {} : { undo: r.undo }), undone: !!r.undone }))
     }),
+    // The newest version, and the commits of this session after a version: what a run wrote before it failed.
+    lastCommit: read(() => q('SELECT coalesce(max(seq), 0) AS v FROM commits').get().v),
+    commitsSince: read(seq => q('SELECT seq, name FROM commits WHERE owner = ? AND seq > ? AND seq <> ? ORDER BY seq').all(owner.id, seq, notOpen()).map(r => ({ version: r.seq, name: r.name }))),
     openTasks: () => open.length,
     // The end of the session: its claims go, so that another session can write.
     // A shutdown can come while a run awaits a file read in a task: the delete of the claims must not be

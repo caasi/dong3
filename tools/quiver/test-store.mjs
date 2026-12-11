@@ -660,3 +660,70 @@ test('an option of a read with the wrong type gives the error of quiver, not of 
   assert.deepEqual(s.nodes('G', { limit: 0 }), [], 'a limit of 0 is legal')
   done()
 })
+
+// 0.4 kept a prop with the value null. 0.5 has no null in the eDSL (CLAUDE.md), so the first open removes them.
+test('the first open of 0.5 removes the null props of 0.4 at the head, once, in a base commit', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-nulls-'))
+  const file = path.join(dir, 'quiver.db')
+  const s = openStore(file)
+  s.task('g', () => {
+    s.addGraph('G'); s.addGraph('H')
+    s.addNodes('G', [{ id: 'a', props: { k: null, n: 1 } }, { id: 'b', props: { n: 2 } }])
+    s.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b', label: 'L', props: { w: null } }])
+    s.addNodes('H', [{ id: 'x', props: { m: [1, null] } }, { id: 'y', props: [1, null] }])
+  })
+  s.close()
+  // 0.4 checked no shape of props: a list, or the JSON text null, is not an object of keys, so it stays.
+  const raw = new DatabaseSync(file)
+  raw.prepare(`INSERT INTO node (graph, id, labels, props, v0) VALUES ('H', 'z', '[]', 'null', 1)`).run()
+  raw.close()
+  const t = openStore(file)
+  assert.deepEqual(t.nodes('G').map(n => n.props), [{ n: 1 }, { n: 2 }])
+  assert.deepEqual(t.edges('G').map(e => [e.label, e.props]), [['L', {}]])
+  assert.deepEqual(t.nodes('H').map(n => n.props), [{ m: [1, null] }, [1, null], null], 'a null inside a value or in props that are not an object is not a key: it stays')
+  assert.deepEqual(t.history('G').map(c => c.name), ['g', 'remove the null props of 0.4'])
+  assert.deepEqual(t.history('H').map(c => c.name), ['g'], 'H had no null key')
+  assert.deepEqual(t.nodes('G', { version: 1 })[0].props, { k: null, n: 1 }, 'an older version keeps its rows')
+  assert.equal(t.undo('G'), null, 'an undo does not take back the migration')
+  t.close()
+  const u = openStore(file)
+  assert.equal(u.history('G').length, 2, 'a second open does not migrate again')
+  u.close()
+  // A session of 0.4 that still runs writes a null prop after the migration: the next open of 0.5 removes it.
+  const old = new DatabaseSync(file)
+  const seq = Number(old.prepare("INSERT INTO commits (name, owner, scopes) VALUES ('old', 'local', '[\"G\"]')").run().lastInsertRowid)
+  old.prepare("UPDATE node SET v1 = ? WHERE graph = 'G' AND id = 'b' AND v1 IS NULL").run(seq)
+  old.prepare(`INSERT INTO node (graph, id, labels, props, v0) VALUES ('G', 'b', '[]', '{"n":2,"z":null}', ?)`).run(seq)
+  old.close()
+  // The read connection of the pages does not migrate: it must not write, nor wait for the write lock.
+  const r = openStore(file, { id: 'reader', pid: process.pid }, { migrate: false })
+  assert.deepEqual(r.history('G').map(c => c.name), ['g', 'remove the null props of 0.4', 'old'])
+  r.close()
+  const w = openStore(file)
+  assert.deepEqual(w.nodes('G').map(n => n.props), [{ n: 1 }, { n: 2 }])
+  assert.deepEqual(w.history('G').map(c => c.name), ['g', 'remove the null props of 0.4', 'old', 'remove the null props of 0.4'])
+  w.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a where value matches a prop of the same JSON type only: true is not 1, and "1" is not 1', () => {
+  const { s, done } = fresh()
+  s.task('g', () => {
+    s.addGraph('W')
+    s.addNodes('W', [['a', 1], ['b', true], ['c', '1'], ['d', 0], ['e', false], ['f', 1.5], ['g', 'true']].map(([id, k]) => ({ id, props: { k } })))
+  })
+  const match = k => ids(s.nodes('W', { where: { k } }))
+  assert.deepEqual([match(true), match(1), match('1'), match(false), match(0), match(1.5), match('true')], [['b'], ['a'], ['c'], ['e'], ['d'], ['f'], ['g']])
+  done()
+})
+
+test('an open that fails closes its connection', { skip: !fs.existsSync('/proc/self/fd') }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-bad-'))
+  const file = path.join(dir, 'quiver.db')
+  fs.writeFileSync(file, 'not a store, '.repeat(100))
+  const fds = () => fs.readdirSync('/proc/self/fd').length
+  const before = fds()
+  for (let i = 0; i < 5; i++) assert.throws(() => openStore(file), /not a database/)
+  assert.equal(fds(), before, 'each failed open closed its file')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
