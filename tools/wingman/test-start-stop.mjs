@@ -49,10 +49,19 @@ async function until(what, check, ms = 8000) {
 const FAKE = path.join(tmp, 'fake.mjs')
 fs.writeFileSync(FAKE, `
 import http from 'node:http'
-const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}
+const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}, calls = [], streams = {}
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
-  if (mode === 'asr') { let b = ''; req.on('data', c => b += c).on('end', () => b === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' ? 'hello' : '')); return }
+  // The streaming contract (#169): a stream id that ends in eeee fails each /stream; one that ends in dddd loses a piece;
+  // one that ends in cccc takes back its guess at the second piece (empty text); one that ends in ffff answers /stream with 204.
+  if (mode === 'asr') { const chunks = []; req.on('data', c => chunks.push(c)).on('end', () => {
+    const b = Buffer.concat(chunks), id = u.searchParams.get('id') || ''
+    if (u.pathname === '/calls') { res.end(JSON.stringify(calls)); return }
+    if (u.pathname !== '/') calls.push([u.pathname.slice(1), id, b.length])
+    if (u.pathname === '/stream') { if (id.endsWith('eeee')) { res.writeHead(500).end(); return } if (id.endsWith('ffff')) { res.writeHead(204).end(); return } const s = streams[id] ??= { n: 0 }; s.n++; res.end(id.endsWith('cccc') && s.n === 2 ? '' : ' part' + s.n + ' '); return }
+    if (u.pathname === '/finish') { const n = streams[id]?.n ?? 0; delete streams[id]; res.end(JSON.stringify({ text: ' streamed ', pieces: id.endsWith('dddd') ? n - 1 : n })); return }
+    if (u.pathname === '/cancel') { delete streams[id]; res.writeHead(204).end(); return }
+    b.toString() === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' ? 'hello' : '') }); return }
   if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
   if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio })); return }
   if (u.pathname === '/voices') { res.end(JSON.stringify({ voices: [{ name: 'fake', languages: ['English'] }] })); return }
@@ -90,7 +99,7 @@ const asrCmd = backend('asr', asrPort, '1500'), ttsCmd = backend('tts', ttsPort)
 fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({
   host: '127.0.0.1', port, language: 'English',
   tls: { cert: path.join(TLS, 'server.pem'), key: path.join(TLS, 'server-key.pem'), ca: path.join(TLS, 'ca.pem') },
-  asr: { url: `http://127.0.0.1:${asrPort}/`, command: asrCmd },
+  asr: { url: `http://127.0.0.1:${asrPort}/`, command: asrCmd, stream: {} },
   tts: { url: `http://127.0.0.1:${ttsPort}`, command: ttsCmd },
   speaker: { url: `http://127.0.0.1:${speakerPort}/` },
 }))
@@ -203,7 +212,7 @@ const VERSION = Number(MARK.exec(fs.readFileSync(path.join(PLUGIN, 'server/daemo
 // started by the test, not by wingman, with a command line that is not the configured one: wingman must not stop it.
 // Its own process group, like a backend that wingman starts, so a wrong group kill would reach it.
 const tts = spawn(process.execPath, backend('tts', ttsPort, '0').slice(1), { stdio: 'ignore', detached: true })
-const a = session(path.join(tmp, 'proj-alpha')), b = session(path.join(tmp, 'proj-beta'), undefined, 'beta <b>'), c = session(path.join(tmp, 'proj-gamma'), undefined, "a$'b$&c")
+const a = session(path.join(tmp, 'proj-alpha')), b = session(path.join(tmp, 'proj-beta'), undefined, 'beta <b>', { WINGMAN_STREAM_IDLE_MS: '2000' }), c = session(path.join(tmp, 'proj-gamma'), undefined, "a$'b$&c")
 const d = session(path.join(tmp, 'proj-delta')), e = session(path.join(tmp, 'proj-epsilon'))
 const all = [a, b, c, d, e]
 let byHand
@@ -362,7 +371,84 @@ try {
   assert.deepEqual(b.channel[5].meta, { via: 'voice', ptt: 'true', speaker: 'off' }, 'the session learns that a guest can be speaking')
   await until('its timing line is written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 8)
   assert.equal(JSON.parse(fs.readFileSync(timingFile, 'utf8').trim().split('\n').at(-1)).speaker, 'off', 'timing.jsonl records that the check was off')
+  // Streaming ASR (#169): pieces of raw PCM, one request at a time; partial text only to the page; the final text from /finish.
+  const asrCalls = async id => (await (await fetch(`http://127.0.0.1:${asrPort}/calls`)).json()).filter(c => c[1] === `${idB}-${id}`).map(c => c.slice(0, 1).concat(c[2]))
+  const piece = (id, seq, bytes, more = '') => request(`${base}/${idB}/piece?t=${tokB}&id=${id}&seq=${seq}${more}`, { method: 'POST', body: Buffer.alloc(bytes) })
+  const timingLines = () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  const events = () => evB.text.split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)))
+  const ok = 'aaaa0000aaaa0000'
+  for (const seq of [0, 1, 2]) assert.equal((await piece(ok, seq, 9600)).status, 204, `piece ${seq} is taken`)
+  const before = b.channel.length, asked2 = checked.length
+  assert.equal((await piece(ok, 3, 1000, '&last=1&end=700')).status, 204, 'the last piece answers as /utt does')
+  await until('the streamed text reaches B', () => b.channel.length === before + 1)
+  assert.deepEqual(b.channel.at(-1), { content: 'streamed', meta: { via: 'voice' } }, 'the session gets the final text of /finish, trimmed')
+  assert.deepEqual(await asrCalls(ok), [['stream', 9600], ['stream', 9600], ['stream', 9600], ['finish', 1000]], 'three pieces stream, the last one goes with /finish; no whole WAV')
+  assert.deepEqual(events().filter(e => e.id === ok).map(e => [e.kind, e.text]), [['partial', 'part1'], ['partial', 'part2'], ['partial', 'part3'], ['partial-end', undefined]],
+    'each piece gives partial text, and the end removes it')
+  const finalAt = events().findIndex(e => e.kind === 'user' && e.text === 'streamed'), clearAt = events().findIndex(e => e.id === ok && e.kind === 'partial-end')
+  assert.ok(finalAt >= 0 && finalAt < clearAt, 'the final text comes before the partial line goes: no gap on the page')
+  assert.equal(checked[asked2]?.bytes, 44 + 3 * 9600 + 1000, 'the speaker check gets a WAV of all the pieces')
+  await until('the stream timing line is written', () => timingLines().length === 9)
+  assert.deepEqual([timingLines().at(-1).stream, timingLines().at(-1).end_ms], [{ tag: 'streamed', pieces: 3 }, 700], 'timing.jsonl has the pieces of the stream')
+  assert.deepEqual(timingLines()[0].stream, { tag: 'whole' }, 'an utterance of /utt is a whole WAV in timing.jsonl')
+  const replay = sse(`${base}/${idB}/events?t=${tokB}`)
+  await until('the replay arrives', () => replay.text.includes('"replay":true'))
+  assert.ok(!/"kind":"partial(-end)?"/.test(replay.text), 'partial text and its end are not in the history')
+  replay.req.destroy()
+  console.log('ok: a stream gives partial text to the page and the final text of /finish to the session')
+
+  // A failed /stream, and a backend that lost a piece: the server sends the whole WAV of the pieces to the ASR.
+  const failing = 'aaaa0000aaaaeeee', lost = 'aaaa0000aaaadddd'
+  for (const id of [failing, lost]) {
+    for (const seq of [0, 1]) assert.equal((await piece(id, seq, 9600)).status, 204, 'a failed backend step is not an error for the page')
+    assert.equal((await piece(id, 2, 1000, '&last=1')).status, 204)
+  }
+  await until('both fallbacks reach B', () => b.channel.length === before + 3)
+  assert.deepEqual(b.channel.slice(-2).map(m => m.content), ['hello', 'hello'], 'the fallback text comes from the whole WAV')
+  assert.deepEqual(await asrCalls(failing), [['stream', 9600]], 'after a failed step, no more steps and no finish')
+  assert.deepEqual(await asrCalls(lost), [['stream', 9600], ['stream', 9600], ['finish', 1000]], 'a short piece count is found at the finish')
+  await until('the fallback timing lines are written', () => timingLines().length === 11)
+  assert.deepEqual(timingLines().slice(-2).map(t => [t.stream, t.audio_s]),
+    [[{ tag: 'fallback', pieces: 0, why: 'stream: HTTP 500' }, 0.63], [{ tag: 'fallback', pieces: 2, why: 'the backend had 1 of 2 pieces' }, 0.63]],
+    'timing.jsonl names the reason of each fallback')
+
+  // A piece out of place, a cancel, and a bad id.
+  assert.equal((await piece('bbbb0000bbbb0000', 1, 100)).status, 409, 'an unknown stream that does not start at 0')
+  const gap = 'cccc0000cccc0000'
+  assert.equal((await piece(gap, 0, 9600)).status, 204)
+  assert.equal((await piece(gap, 2, 9600)).status, 409, 'a gap in the pieces')
+  assert.equal((await piece(gap, 0, 0, '&cancel=1')).status, 204, 'a cancel')
+  assert.deepEqual(await asrCalls(gap), [['stream', 9600], ['cancel', 0]], 'the cancel reaches the backend')
+  assert.equal((await piece(gap, 1, 9600)).status, 409, 'a piece after the cancel')
+  await until('the cancel removes the partial line', () => events().filter(e => e.id === gap).at(-1)?.kind === 'partial-end')
+  assert.equal((await piece('NOT-AN-ID', 0, 100)).status, 404, 'a bad id')
+  assert.equal(b.channel.length, before + 3, 'a cancelled stream sends nothing to the session')
+  console.log('ok: a failed stream falls back to the whole WAV; a gap is 409; a cancel reaches the backend')
+
+  // The contract says 200 for /stream: another status, also a 2xx, is a failed step.
+  const noText = 'aaaa0000aaaaffff'
+  for (const seq of [0, 1]) assert.equal((await piece(noText, seq, 9600)).status, 204)
+  assert.equal((await piece(noText, 2, 1000, '&last=1')).status, 204)
+  await until('the fallback of the 204 stream is written', () => timingLines().at(-1).stream?.why === 'stream: HTTP 204')
+  assert.deepEqual(await asrCalls(noText), [['stream', 9600]], 'a 204 of /stream is a failed step: no more steps and no finish')
+  console.log('ok: a /stream answer that is not 200 falls back to the whole WAV')
+
+  // An empty guess of the backend reaches the page as empty text: only partial-end removes the line.
+  const blank = 'aaaa0000aaaacccc'
+  for (const seq of [0, 1]) assert.equal((await piece(blank, seq, 9600)).status, 204)
+  assert.equal((await piece(blank, 2, 0, '&cancel=1')).status, 204)
+  await until('the cancel of the blank stream reaches the page', () => events().some(e => e.id === blank && e.kind === 'partial-end'))
+  assert.deepEqual(events().filter(e => e.id === blank).map(e => [e.kind, e.text]), [['partial', 'part1'], ['partial', ''], ['partial-end', undefined]],
+    'an empty guess is sent as empty text')
+  // A stream whose page went away: its own timer drops it, with no other request (WINGMAN_STREAM_IDLE_MS is 2 s for B only).
+  const idle = 'aaaa0000aaaa1111'
+  assert.equal((await piece(idle, 0, 9600)).status, 204)
+  await until('an idle stream is dropped with no other request', () => events().some(e => e.id === idle && e.kind === 'partial-end'), 5000)
+  assert.deepEqual(await asrCalls(idle), [['stream', 9600], ['cancel', 0]], 'the drop of an idle stream reaches the backend')
+  assert.equal((await piece(idle, 1, 9600)).status, 409, 'a piece after the drop')
+  console.log('ok: an empty guess reaches the page; an idle stream is dropped by its own timer')
   const html = (await request(`${base}/${idB}/?t=${tokB}`)).body
+  assert.match(html, /const STREAM=\{"tag":"on","pieceMs":1000\};/, 'the page gets the stream setting, with the default piece length')
   assert.match(html, /<button type=button id=check aria-pressed=true title="[^"]*">CHECK</, 'the page shows the CHECK key, on, when a speaker check is configured')
   const au = https.get(`${base}/${idB}/audio?t=${tokB}`, { ca: CA }).on('error', () => {})
   await until('the audio stream reaches TTS with the session id', async () => (await ttsLog()).audio.includes(idB))
@@ -875,6 +961,20 @@ try {
   await until('the new ASR backend runs and the old one is gone', async () => asrsOf(asrCmd2).length === 1 && !asrs().length && await listening(asrPort))
   assert.equal(await status(`${base}/${idL}/?t=${tokL}`), 200, 'the URL of the session stays valid')
   assert.equal((await request(`${base}/${idL}/utt?t=${tokL}`, { method: 'POST', body: 'RIFF' })).status, 204, '/utt works after the reload')
+  // A reload that turns streaming off: a new piece is refused, but the page can still cancel the stream that runs.
+  // This session has the idle time of 30 s, so only the cancel can end the stream within the test.
+  const evL = sse(`${base}/${idL}/events?t=${tokL}`), runningId = 'cccc0000cccc0000'
+  const pieceL = (seq, more = '') => request(`${base}/${idL}/piece?t=${tokL}&id=${runningId}&seq=${seq}${more}`, { method: 'POST', body: Buffer.alloc(9600) })
+  assert.equal((await pieceL(0)).status, 204, 'a piece while streaming is on')
+  const { stream: _on, ...asrOff } = cfg.asr
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, language: 'Japanese', asr: { ...asrOff, command: asrCmd2 } }))
+  assert.match((await d.call('reload')).content[0].text, /^Nothing restarts: /m, 'asr.stream restarts no backend')
+  assert.ok(!(await d.call('reload', { apply: true })).isError)
+  assert.equal((await pieceL(1)).status, 404, 'streaming is off: a new piece is refused')
+  assert.ok(!evL.data().some(e => e.id === runningId && e.kind === 'partial-end'), 'the stream still runs before the cancel: no idle drop ended it')
+  assert.equal((await pieceL(0, '&cancel=1')).status, 204, 'a cancel still works when streaming is off')
+  await until('the cancel removes the partial line', () => evL.data().some(e => e.id === runningId && e.kind === 'partial-end'))
+  evL.req.destroy()
   const watched2 = asrsOf(asrCmd2)[0]
   process.kill(watched2, 'SIGKILL')
   await until('the daemon watches the new backend: it starts it again with the new command', () => asrsOf(asrCmd2).length === 1 && asrsOf(asrCmd2)[0] !== watched2)
@@ -921,6 +1021,8 @@ try {
   assert.match(badApply.content[0].text, /asr\.url missing\. Nothing was applied\./)
   await sleep(300)
   assert.deepEqual(asrsOf(asrCmd2), asrNow, 'the refused apply stopped nothing')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { ...cfg.asr, stream: null } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: asr\.stream is not an object/, 'null as asr.stream')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, ref_wav: tmp } }))
   assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.ref_wav is not a file\./, 'a directory as ref_wav')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, gain_db: 100 } }))

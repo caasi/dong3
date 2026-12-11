@@ -46,7 +46,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.8.6' },
+  { name: 'wingman', version: '0.9.0' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -75,7 +75,7 @@ const HISTORY_BYTES = 20 * 1024 * 1024  // also a size limit: replies can carry 
 function broadcast(event) {
   if (!running) return
   event.at = Date.now()  // the send time: kept in the history, so a replayed message shows its original time
-  if (event.kind !== 'paste-clear' && event.kind !== 'title') {  // actions on the page, not messages to show again
+  if (!['paste-clear', 'title', 'partial', 'partial-end'].includes(event.kind)) {  // actions and live text on the page, not messages to show again
     const h = running.history
     h.push(event)
     h.bytes = (h.bytes || 0) + JSON.stringify(event).length
@@ -189,7 +189,7 @@ function say(text) {
 // A measurement aid only: a failed write must not lose the utterance, so its error is dropped.
 // endMs is the end wait in the audio as the page reports it (0 for push-to-talk), chars the length of the text
 // (0 for noise), error the reason a failed utterance is lost, check the answer of the speaker backend.
-function logTiming(wavBytes, endMs, chars, ms, error, check, mic) {
+function logTiming(wavBytes, endMs, chars, ms, error, check, mic, more) {
   const line = { at: new Date().toISOString(), session: running.id, audio_s: Math.max(0, (wavBytes - 44) / 32000).toFixed(2) * 1 }
   if (Number.isFinite(endMs)) line.end_ms = endMs
   line.chars = chars
@@ -197,6 +197,7 @@ function logTiming(wavBytes, endMs, chars, ms, error, check, mic) {
   if (error !== undefined) line.error = error
   if (mic) Object.assign(line, mic)  // dev and mic, as the page sends them: to measure if a device id is stable
   if (check) Object.assign(line, { speaker: check.state, ...(check.score != null && { score: check.score }), accept: check.accept })
+  Object.assign(line, more)  // stream: how the audio came (#169)
   fs.appendFile(path.join(DATA, 'timing.jsonl'), JSON.stringify(line) + '\n', () => {})
 }
 
@@ -274,6 +275,7 @@ async function handle(req, res) {
     const page = fs.readFileSync(path.join(HERE, 'page.html'), 'utf8')
       .replaceAll('{{NAME}}', () => escapeHtml(running.name))  // a function: a string would expand $& and $'
       .replaceAll('{{NOSPEAKER}}', running.cfg.speaker?.url ? '' : ' hidden')
+      .replaceAll('{{STREAM}}', JSON.stringify(streamOf(running.cfg)))  // JSON of a fixed shape: no text from outside
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
   } else if (route === 'GET /events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
@@ -315,43 +317,150 @@ async function handle(req, res) {
     dropped.push(file)
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ name: path.basename(file) }))
   } else if (route === 'POST /utt') {  // one spoken utterance as a WAV
-    // Each part ends when its step ends, also when the step fails: a failed utterance is part of the wait too.
-    const ms = {}
-    let t = performance.now(), step = 'recv', text = '', error, check, dropped = false
-    const done = next => { ms[step] = performance.now() - t; t = performance.now(); step = next }
-    const wav = await body(req), ptt = url.searchParams.get('ptt') === '1'
-    const off = url.searchParams.get('check') === '0'  // the page switch for a guest
-    try {
-      done('asr')
-      const r = await fetch(running.cfg.asr.url, { method: 'POST', body: wav })
-      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-      text = (await r.text()).trim()
-      if (text && running.cfg.speaker?.url) {
-        done('speaker')
-        // Off: the backend is not asked at all, so a guest's voice is neither dropped nor learned.
-        check = off ? { state: 'off' } : await speakerCheck(wav, text, ptt)
-      }
-      done('deliver')
-      dropped = check?.accept === false
-      if (dropped) broadcast({ kind: 'drop', score: check.score, text })  // the page keeps the text closed
-      // speaker "off": the owner turned the check off for a guest, so these words can be someone else's.
-      else await deliver(text, 'voice', { ...(ptt && { ptt: 'true' }), ...(check?.state === 'off' && { speaker: 'off' }) })
-      done(null)
-    } catch (e) {
-      error = e.message
-      done(null)
-    }
-    const end = url.searchParams.get('end')
-    const mic = Object.fromEntries(['dev', 'mic'].map(k => [k, url.searchParams.get(k)?.slice(0, 100)]).filter(([, v]) => v))
-    logTiming(wav.length, end === null ? undefined : Number(end), text.length, ms, error, check, mic)
-    // A drop answers 200 "dropped": the page plays its own sound, so a wrong drop is heard with the screen off.
-    if (error === undefined && dropped) { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('dropped'); return }
-    if (error === undefined) { res.writeHead(204).end(); return }
-    broadcast({ kind: 'error', text: `ASR: ${error}` })
-    res.writeHead(502).end()
+    const t0 = performance.now(), wav = await body(req)
+    await utterance(res, url, wav, { recv: performance.now() - t0 }, () => recognize(wav), { stream: { tag: 'whole' } })
+  } else if (route === 'POST /piece') {  // a piece of the utterance that the user speaks now (#169)
+    await piece(req, res, url)
   } else {
     res.writeHead(404).end()
   }
+}
+
+// The whole WAV to the ASR backend: the text, or a throw.
+async function recognize(wav) {
+  const r = await fetch(running.cfg.asr.url, { method: 'POST', body: wav })
+  if (!r.ok) throw new Error(`HTTP ${r.status}`)
+  return (await r.text()).trim()
+}
+
+// One utterance, from its text to the session: the speaker check, the delivery, timing.jsonl and the answer to the page.
+// text(): the ASR step (it throws on a failure). ms holds the time of the steps before it; more goes to timing.jsonl.
+async function utterance(res, url, wav, ms, text, more) {
+  // Each part ends when its step ends, also when the step fails: a failed utterance is part of the wait too.
+  let t = performance.now(), step = 'asr', said = '', error, check, dropped = false
+  const done = next => { ms[step] = performance.now() - t; t = performance.now(); step = next }
+  const ptt = url.searchParams.get('ptt') === '1'
+  const off = url.searchParams.get('check') === '0'  // the page switch for a guest
+  try {
+    said = await text()
+    if (said && running.cfg.speaker?.url) {
+      done('speaker')
+      // Off: the backend is not asked at all, so a guest's voice is neither dropped nor learned.
+      check = off ? { state: 'off' } : await speakerCheck(wav, said, ptt)
+    }
+    done('deliver')
+    dropped = check?.accept === false
+    if (dropped) broadcast({ kind: 'drop', score: check.score, text: said })  // the page keeps the text closed
+    // speaker "off": the owner turned the check off for a guest, so these words can be someone else's.
+    else await deliver(said, 'voice', { ...(ptt && { ptt: 'true' }), ...(check?.state === 'off' && { speaker: 'off' }) })
+    done(null)
+  } catch (e) {
+    error = e.message
+    done(null)
+  }
+  const end = url.searchParams.get('end')
+  const mic = Object.fromEntries(['dev', 'mic'].map(k => [k, url.searchParams.get(k)?.slice(0, 100)]).filter(([, v]) => v))
+  logTiming(wav.length, end === null ? undefined : Number(end), said.length, ms, error, check, mic, more)
+  // A drop answers 200 "dropped": the page plays its own sound, so a wrong drop is heard with the screen off.
+  if (error === undefined && dropped) { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('dropped'); return }
+  if (error === undefined) { res.writeHead(204).end(); return }
+  broadcast({ kind: 'error', text: `ASR: ${error}` })
+  res.writeHead(502).end()
+}
+
+// --- streaming ASR (#169)
+// While the user speaks, the page sends the utterance in pieces of raw 16-bit PCM: POST /piece?id=<id>&seq=<n>, one
+// request at a time, in order (the page waits for each answer). The backend decodes each piece and the page shows the
+// partial text. The last piece (&last=1, the query of /utt) ends the utterance; &cancel=1 drops it.
+// The order rules were checked with TLA+ (tools/wingman/tla/Stream.tla): one request at a time from the page needs no reordering
+// here; the piece count of /finish catches a backend that lost the state. Any failure falls back to the whole WAV.
+// The partial text goes only to the page: the session gets the final text, as from /utt.
+const STREAM_STEP_MS = 10000  // a backend step that takes longer is stuck; the utterance falls back to the whole WAV
+// A stream with no piece for this long is dropped by its own timer: its page went away, and may send nothing more.
+const STREAM_IDLE_MS = Number(process.env.WINGMAN_STREAM_IDLE_MS) || 30000
+// configProblem() refuses null for asr.stream and piece_ms, so a key that is there holds a value.
+const streamOf = cfg => 'stream' in cfg.asr ? { tag: 'on', pieceMs: 'piece_ms' in cfg.asr.stream ? cfg.asr.stream.piece_ms : 1000 } : { tag: 'off' }
+const STREAM_ID = /^[0-9a-f]{8,32}$/
+
+function wavOf(pcm) {
+  const h = Buffer.alloc(44), n = pcm.reduce((a, b) => a + b.length, 0)
+  h.write('RIFF', 0); h.writeUInt32LE(36 + n, 4); h.write('WAVEfmt ', 8); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20)
+  h.writeUInt16LE(1, 22); h.writeUInt32LE(16000, 24); h.writeUInt32LE(32000, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34)
+  h.write('data', 36); h.writeUInt32LE(n, 40)
+  return Buffer.concat([h, ...pcm])
+}
+
+// One request of the streaming contract (backends.md). The backend id holds the session id: all sessions share the backend.
+async function asrStep(what, key, pcm) {
+  const r = await fetch(`${running.cfg.asr.url.replace(/\/$/, '')}/${what}?id=${key}`,
+    { method: 'POST', body: pcm, signal: AbortSignal.timeout(STREAM_STEP_MS) })
+  // The contract gives one status for each path: another one, also a 2xx, is a failed step.
+  if (r.status !== (what === 'cancel' ? 204 : 200)) throw new Error(`${what}: HTTP ${r.status}`)
+  return what === 'finish' ? r.json() : r.text()
+}
+
+// The end of a stream that did not reach the end of its utterance: the partial line goes away, and the backend drops
+// its state. A lost cancel is harmless: the backend drops an idle state by itself.
+function dropStream(key, s) {
+  clearTimeout(s.idle)
+  running.streams.delete(key)
+  broadcast({ kind: 'partial-end', id: s.id })
+  if (s.n) asrStep('cancel', key).catch(() => {})
+}
+
+// Each piece starts the idle timer of its stream again.
+function touch(key, s) {
+  clearTimeout(s.idle)
+  s.idle = setTimeout(() => dropStream(key, s), STREAM_IDLE_MS)
+}
+
+async function piece(req, res, url) {
+  const t0 = performance.now(), pcm = await body(req), recv = performance.now() - t0
+  const id = url.searchParams.get('id') || '', seq = Number(url.searchParams.get('seq'))
+  if (!STREAM_ID.test(id)) { res.writeHead(404).end(); return }
+  const key = `${running.id}-${id}`
+  let s = running.streams.get(key)
+  // A cancel works also after a reload turned streaming off: the stream that runs must end, with its partial line.
+  if (url.searchParams.get('cancel') === '1') { if (s) dropStream(key, s); res.writeHead(204).end(); return }
+  // Off (also after a reload turned it off while the page streams): the page sends the whole WAV.
+  if (streamOf(running.cfg).tag !== 'on') { res.writeHead(404).end(); return }
+  // step: ok while each backend step answered; failed after the first that did not, and the pieces are only kept.
+  if (!s && seq === 0) running.streams.set(key, s = { id, pcm: [], n: 0, step: { tag: 'ok' } })
+  // A piece out of place (an unknown or dropped stream): the page cancels and sends the whole WAV.
+  if (!s || seq !== s.pcm.length) { res.writeHead(409).end(); return }
+  touch(key, s)
+  s.pcm.push(pcm)
+  if (url.searchParams.get('last') === '1') {
+    clearTimeout(s.idle)
+    running.streams.delete(key)
+    const more = {}
+    const text = async () => {
+      if (s.step.tag === 'failed' && s.n) asrStep('cancel', key).catch(() => {})
+      if (s.step.tag === 'ok') {
+        try {
+          const f = await asrStep('finish', key, pcm)  // JSON from the backend: check its shape here
+          if (typeof f?.text !== 'string' || !Number.isInteger(f.pieces)) s.step = { tag: 'failed', why: 'finish: no text and pieces in the answer' }
+          else if (f.pieces !== s.n) s.step = { tag: 'failed', why: `the backend had ${f.pieces} of ${s.n} pieces` }
+          else { more.stream = { tag: 'streamed', pieces: s.n }; return f.text.trim() }
+        } catch (e) { s.step = { tag: 'failed', why: e.name === 'TimeoutError' ? 'finish: no answer' : e.message } }
+      }
+      more.stream = { tag: 'fallback', pieces: s.n, why: s.step.why }
+      return recognize(wavOf(s.pcm))
+    }
+    await utterance(res, url, wavOf(s.pcm), { recv }, text, more)
+    broadcast({ kind: 'partial-end', id })  // after the final text, so the page shows no gap between the two
+    return
+  }
+  // After a failed step the pieces are only kept for the whole WAV: the backend state is no longer complete.
+  if (s.step.tag === 'ok') {
+    try {
+      const text = (await asrStep('stream', key, pcm)).trim()
+      s.n++
+      // Empty text is a guess that the backend took back: the page shows it too.
+      if (running?.streams.get(key) === s) broadcast({ kind: 'partial', id, text })
+    } catch (e) { s.step = { tag: 'failed', why: e.name === 'TimeoutError' ? 'stream: no answer' : e.message } }
+  }
+  res.writeHead(204).end()
 }
 
 // One bad request must not end the process: the page of this session depends on it.
@@ -573,6 +682,7 @@ async function start(on) {
   const token = crypto.randomBytes(16).toString('hex')
   const r = running = {
     id, token, name: await sessionTitle(), also, cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
+    streams: new Map(),  // the streams of utterances that the user speaks now (#169)
   }
   r.titles = setInterval(async () => { const t = await sessionTitle(); if (running === r && t !== r.name) { r.name = t; broadcast({ kind: 'title', title: t }) } }, TITLE_MS)
 
@@ -604,6 +714,7 @@ async function start(on) {
 async function stop() {
   if (!running) return 'wingman is not running.'
   const r = running
+  for (const [k, s] of r.streams) { clearTimeout(s.idle); asrStep('cancel', k).catch(() => {}) }  // before running is null: asrStep reads the URL
   running = null
   clearInterval(r.titles)
   r.speech?.close()
@@ -634,6 +745,11 @@ function configProblem(cfg) {
   if (cfg.tts.ref_wav) {
     try { fs.accessSync(cfg.tts.ref_wav, fs.constants.R_OK) } catch (e) { return `tts.ref_wav cannot be read (${e.code})` }
     if (!fs.statSync(cfg.tts.ref_wav).isFile()) return 'tts.ref_wav is not a file'
+  }
+  const st = cfg.asr.stream
+  if ('stream' in cfg.asr) {
+    if (st === null || typeof st !== 'object' || Array.isArray(st)) return 'asr.stream is not an object (leave it out to send each utterance as one WAV)'
+    if ('piece_ms' in st && !(Number.isInteger(st.piece_ms) && st.piece_ms >= 200 && st.piece_ms <= 5000)) return 'asr.stream.piece_ms is not a whole number of ms from 200 to 5000'
   }
   return gainProblem(cfg.tts.gain_db)
 }

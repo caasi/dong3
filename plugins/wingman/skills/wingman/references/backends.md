@@ -43,6 +43,26 @@ Example:
 curl --data-binary @utterance.wav http://127.0.0.1:52148/
 ```
 
+## Streaming ASR contract (optional)
+
+With `asr.stream` in `config.json`, the page sends each utterance in pieces while you speak. wingman then sends each piece to the ASR backend, and shows the partial text on the page. The backend must then also obey this contract. It adds three paths to `asr.url`, without the last `/` of `asr.url`. `<id>` identifies one utterance. It contains only letters, digits and `-`.
+
+| Request | Body | Response |
+|---|---|---|
+| `POST <asr_url>/stream?id=<id>` | One piece: 16 kHz, mono, 16-bit little-endian PCM, with no WAV header | `200` with the text of the utterance so far, as `text/plain; charset=utf-8` |
+| `POST <asr_url>/finish?id=<id>` | The last piece, in the same format. It can be empty. | `200` with JSON: `{"text": "<final text>", "pieces": <the number of /stream requests of this id>}` |
+| `POST <asr_url>/cancel?id=<id>` | none | `204`. Drop the utterance. |
+
+- wingman sends the requests of one id one at a time, in order. Requests of different ids can come at the same time: all sessions use the same backend.
+- The text of `/stream` is the guess so far. A later guess can change the earlier words. The text can be empty: the page then shows the line with no words.
+- `/finish` ends the utterance. A `/finish` for an id that the backend does not know answers `{"text": "", "pieces": 0}`.
+- The backend must drop an utterance when it gets no request for it for some time. The reference backend waits 30 seconds. When the page goes away, wingman sends `/cancel` after 30 seconds with no piece, but this request can be lost.
+- The backend must still answer `POST <asr_url>` (the ASR contract above). wingman uses it as the fallback.
+
+wingman compares `pieces` with the number of `/stream` requests that got a `200`. If the numbers are not the same, or a request fails, wingman sends the whole utterance as one WAV to `POST <asr_url>`. So a backend that lost the state of an utterance, for example after a restart, does not give a text with words missing. `timing.jsonl` gives the reason (README, Timing).
+
+The page sends the pieces to wingman one request at a time, and each request waits until wingman has the answer of the backend. So the pieces arrive in order without numbers to sort, and wingman sends the final text only after the last partial text. This order was checked with a TLA+ model: `tools/wingman/tla/Stream.tla` in caasi/dong3.
+
 ## Speaker check contract (optional)
 
 The configuration value `speaker.url` is the full URL of the check. Without `speaker`, wingman sends every utterance with text to the session, as before. With it, wingman sends each utterance that the ASR gave text for to this URL, after the ASR. The exception is an utterance that the page sends with `check=0` (the `CHECK` key in `MENU` is off): wingman does not send it, and it reaches the session.
@@ -135,6 +155,27 @@ It keeps a Whisper-family model loaded with Hugging Face Transformers. Install `
 ```bash
 python -I backends/asr.py --model openai/whisper-large-v3 --port 52148 --language en
 ```
+
+## Reference streaming ASR backend: `backends/asr_qwen.py`
+
+It keeps Qwen3-ASR loaded with vLLM, and obeys the ASR contract and the streaming ASR contract. Install `qwen-asr[vllm]`, `soundfile` and `numpy` in a Python environment. Install `opencc` only if you use `--opencc`. It needs a CUDA GPU.
+
+| Argument | Meaning |
+|---|---|
+| `--model` | Model directory or Hugging Face id, for example `Qwen/Qwen3-ASR-1.7B` |
+| `--port` | Port to listen on |
+| `--host` | Address to listen on. Default `127.0.0.1` |
+| `--language` | Qwen3-ASR language name, for example `Chinese`. Without it, the model detects the language, also in an utterance with two languages. |
+| `--opencc` | OpenCC conversion for the text, for example `s2twp`. Qwen3-ASR writes Simplified Chinese. |
+| `--chunk-sec` | The audio for one decode step of a stream, in seconds. Default `1.0`. Give the same length as `asr.stream.piece_ms`. |
+| `--gpu-memory-utilization` | The part of the GPU memory that vLLM takes. Default `0.4` |
+| `--idle-sec` | The backend drops an utterance with no request for this time. Default `30` |
+
+```bash
+python -I backends/asr_qwen.py --model Qwen/Qwen3-ASR-1.7B --port 52148 --opencc s2twp
+```
+
+Each decode step of a stream decodes all the audio of the utterance so far again. So a step takes more time as the utterance gets longer. Measured on an RTX 4060 Ti (16 GB), with 1-second pieces of 5, 10 and 20 seconds of audio: a step took 215 ms on average and 395 ms at most. The process used 6.6 GB of GPU memory, next to 7.4 GB that another process held. vLLM refused to start next to that 7.4 GB with `--gpu-memory-utilization` 0.3 to 0.45 and its default batch settings. The backend therefore sets `max_num_batched_tokens` to 2048 and turns off CUDA graphs (`enforce_eager`). Which of these two settings is necessary was not measured.
 
 ## Reference speaker check: `backends/speaker.py`
 
