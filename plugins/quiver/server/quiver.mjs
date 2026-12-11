@@ -19,7 +19,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import { spawn } from 'node:child_process'
-import { openStore } from './store.mjs'
+import { openStore, drawChange } from './store.mjs'
 import { runCode } from './runtime.mjs'
 import { makeOps, REFERENCE, some, none } from './ops.mjs'
 import { compileTs } from './typecheck.mjs'
@@ -48,8 +48,9 @@ const CONFIG_HELP = `${CONFIG} must give host, port and tls.cert, tls.key and tl
 
 let running = null   // { id, token, app, sock, ctl, version, cfg, url, also }
 let runs = Promise.resolve()  // one run at a time in a session: the store has one connection
-// graph id -> the open pages of the graph: { res, name, sent }. name: the view name that the page follows,
-// or null for a page of one view. sent: the id of the last move of the name that the page has.
+// graph id -> the open pages of the graph: { res, name, sent, view }. name: the view name that the page follows,
+// or null for a page of one view. sent: the id of the last move of the name that the page has. view: the view
+// of that move (null when the name has none), or the one view of the page.
 const listeners = new Map()
 const viewports = new Map()  // graph id -> the last viewport that a page sent: { x, y, zoom, width, height }
 
@@ -61,11 +62,22 @@ function send(graph, event) {
 }
 // A page that follows a name gets a "moved" event with the view, and the version of the move as its id
 // (ViewNames.tla). The browser sends the last id back when it connects again (Last-Event-ID), so a page
-// that was away gets only the newest move.
+// that was away gets only the newest move. The event carries the change from the view of the last event
+// to the new view (ViewDeltas.tla): the page applies it only when it shows "from", and else reads the
+// whole view again.
 function caughtUp(graph, p) {
   const h = reader().nameHead(graph, p.name)
-  if (h && h.moved > p.sent) { write(p.res, { kind: 'moved', view: h.view }, h.moved); p.sent = h.moved }
+  if (!h || h.moved <= p.sent) return
+  const event = { kind: 'moved', view: h.view, id: h.moved, from: p.view }
+  if (p.view != null && h.view != null) event.change = change(p.view, h.view)
+  write(p.res, event, h.moved); p.sent = h.moved; p.view = h.view
 }
+// The change from view a to view b: the nodes that are new or that changed ([id, label, x, y]), the ids
+// of the nodes that went, the edges that are new or that changed ([id, src, tgt, label]), and the ids of
+// the edges that went.
+const change = (a, b) => drawChange(reader().drawView(a), reader().drawView(b))
+// The open pages of a graph in this session, for view.pages.
+const pagesOf = graph => [...listeners.get(graph) ?? []].map(p => ({ name: p.name, view: p.view }))
 
 // The commits after the last one sent, of this session or of another one, can move a name of their
 // graphs. The reader connection sees the commits of every other connection in PRAGMA data_version, also
@@ -156,7 +168,9 @@ async function handle(req, res) {
     const given = req.headers['last-event-id'] ?? url.searchParams.get('since')
     const shown = given == null || given === '' ? NaN : Number(given)
     // With no id, the page is at the head of its name when it connects.
-    const p = { res, name, sent: Number.isInteger(shown) ? shown : name == null ? 0 : reader().nameHead(graph, name)?.moved ?? 0 }
+    const sent = Number.isInteger(shown) ? shown : name == null ? 0 : reader().nameHead(graph, name)?.moved ?? 0
+    // The view of the move that the page has: the next event carries the change from it.
+    const p = { res, name, sent, view: name == null ? view : sent > 0 ? reader().viewOf(graph, name, { version: sent }) : null }
     listeners.get(graph).add(p)
     watchCommits()
     if (name != null) caughtUp(graph, p)
@@ -363,7 +377,7 @@ async function view({ graph, name, view: id, on }) {
     name ??= 'main'
     const w = reader().viewOf(graph, name)
     where = name; about = `graph ${graph}, view name ${name} (the page follows the name)`
-    if (w == null) about += `. No view has this name yet: the page shows nothing until the agent runs view.name`
+    if (w == null) about += `. No view has this name yet: the page shows nothing until the agent runs view.show or view.add on the name`
   }
   // start() sets running before the daemon answers, so a call in that window must wait for the start too.
   let notes = []
@@ -404,7 +418,7 @@ async function run(code, lang) {
   // The open can fail: the file is locked for longer than the busy timeout (the migration waits for the lock), or not a store.
   let s
   try { s = db() } catch (e) { return { text: JSON.stringify(failed(`the store did not open (the run did not start): ${e.message}`), null, 1), error: true } }
-  const ops = makeOps(s, { fly, viewport: graph => viewports.has(graph) ? some(viewports.get(graph)) : none }, { until: Date.now() + RUN_MS })
+  const ops = makeOps(s, { fly, pages: pagesOf, viewport: graph => viewports.has(graph) ? some(viewports.get(graph)) : none }, { until: Date.now() + RUN_MS })
   const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
   const since = s.lastCommit()
   // runCode can throw after the run: QuickJS aborted at dispose when the code changed a built-in prototype.

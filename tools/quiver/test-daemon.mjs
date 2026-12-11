@@ -174,7 +174,7 @@ await test('run builds a graph from CSV and a view named main, and the page gets
       yield g.addGraph('g1')
       yield g.addNodes('g1', [])
       yield io.importCsv('g1', { nodes: { path: ${JSON.stringify(path.join(tmp, 'n.csv'))}, label: 'kind' }, edges: { path: ${JSON.stringify(path.join(tmp, 'e.csv'))} } })
-      const v = yield view.layout(yield view.make('g1'))
+      const v = yield view.layout('g1', yield view.make('g1'))
       yield view.name('g1', 'main', v)
     })
     return [yield g.count('g1'), yield view.of('g1', 'main')]` })
@@ -188,11 +188,13 @@ await test('run builds a graph from CSV and a view named main, and the page gets
   assert.ok(data.moved > 0, 'the data gives the version of the move')
   assert.deepEqual(data.nodes.map(n => n.slice(0, 2)), [['a', 'Person'], ['b', 'Person'], ['c', 'City']])
   assert.ok(data.nodes.every(n => typeof n[2] === 'number' && typeof n[3] === 'number'), 'each node has a position')
-  assert.deepEqual(data.edges, [[0, 1, null], [0, 1, null], [1, 2, null]])
+  assert.deepEqual(data.edges.map(e => e.slice(0, 3)), [[0, 1, null], [0, 1, null], [1, 2, null]])
+  assert.ok(data.edges.every(e => typeof e[3] === 'string'), 'each edge has its id')
   const fly = await a.call('run', { code: `return yield cam.fly('g1', { node: 'c' })` })
   assert.deepEqual(JSON.parse(fly.content[0].text).result, { pages: 1 })
   await sleep(200)
-  assert.deepEqual(ev.all(), [{ kind: 'moved', view: main, id: data.moved }, { kind: 'fly', node: 'c', zoom: null }])
+  // The page connected before the name had a view: the move carries no change, and the page reads the view.
+  assert.deepEqual(ev.all(), [{ kind: 'moved', view: main, id: data.moved, from: null }, { kind: 'fly', node: 'c', zoom: null }])
   ev.req.destroy()
   const one = await a.call('view', { graph: 'g1', view: main })
   assert.ok(!one.isError, one.content[0].text)
@@ -234,12 +236,12 @@ await test('when the last page of a graph closes, the agent reads no viewport', 
 
 await test('a run with lang ts checks the types first: a type error writes nothing', async () => {
   const before = JSON.parse((await a.call('run', { code: `return yield* g.count('g1')` })).content[0].text).result
-  const bad = await a.call('run', { lang: 'ts', code: `yield* task('t', function* () { yield* g.addNodes('g1', [{ id: 'ts1' }]) })\nconst w = yield* view.of('g1', 'main')\nreturn yield* view.get(w)` })
+  const bad = await a.call('run', { lang: 'ts', code: `yield* task('t', function* () { yield* g.addNodes('g1', [{ id: 'ts1' }]) })\nconst w = yield* view.of('g1', 'main')\nreturn yield* view.get('g1', w)` })
   assert.ok(bad.isError)
   assert.match(bad.content[0].text, /type errors \(the run did not start\)[\s\S]*line 3/)
   assert.deepEqual(JSON.parse(bad.content[0].text), { error: JSON.parse(bad.content[0].text).error, committed: [], rolledBack: [], logs: [] }, 'a type error commits nothing, and has the keys of any failed run')
   assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* g.count('g1')` })).content[0].text).result, before, 'no write')
-  const ok = await a.call('run', { lang: 'ts', code: `const w = yield* view.of('g1', 'main')\nif (w.tag === 'none') return 0\nreturn (yield* view.get(w.value)).nodes` })
+  const ok = await a.call('run', { lang: 'ts', code: `const w = yield* view.of('g1', 'main')\nif (w.tag === 'none') return 0\nreturn (yield* view.get('g1', w.value)).nodes` })
   assert.ok(!ok.isError, ok.content[0].text)
   assert.equal(JSON.parse(ok.content[0].text).result, before.nodes)
   // A refused argument of run is a failed run too, with the same keys.
@@ -350,15 +352,63 @@ await test('each move has its version as its id; a page that comes back gets the
   const moves = ev.all().filter(e => e.kind === 'moved')
   assert.deepEqual(moves.map(e => e.view), [fresh, d.view], 'the refresh, then the undo of it')
   assert.ok(d.moved < moves[0].id && moves[0].id < moves[1].id)
+  // The refresh keeps the nodes and the positions, so the change is empty; the undo goes back from the refresh.
+  assert.deepEqual(moves.map(e => [e.from, e.change]), [[d.view, { nodes: [], drop: [], edges: [], cut: [] }], [fresh, { nodes: [], drop: [], edges: [], cut: [] }]])
   ev.req.destroy()
   const back = events(sub(urlA, 'events'), { lastId: d.moved })
   await sleep(300)
-  assert.deepEqual(back.all(), [{ kind: 'moved', view: d.view, id: moves[1].id }], 'only the newest move')
+  assert.deepEqual(back.all(), [{ kind: 'moved', view: d.view, id: moves[1].id, from: d.view, change: { nodes: [], drop: [], edges: [], cut: [] } }], 'only the newest move, as a change from the view of the id that the page sent')
   back.req.destroy()
   const now = events(sub(urlA, 'events'), { lastId: moves[1].id })
   await sleep(300)
   assert.deepEqual(now.all(), [], 'a page that comes back at the head does not read again')
   now.req.destroy()
+})
+
+await test('a write on the name sends the change to the page, and view.pages lists the open pages', async () => {
+  const d = JSON.parse((await request(sub(urlA, 'data'))).body)
+  const ev = events(`${sub(urlA, 'events')}&since=${d.moved}`)
+  await sleep(300)
+  const pages = await a.call('run', { code: `return yield view.pages('g1')` })
+  assert.ok(!pages.isError, pages.content[0].text)
+  assert.deepEqual(JSON.parse(pages.content[0].text).result, [{ name: { tag: 'some', value: 'main' }, view: { tag: 'some', value: d.view } }])
+  // m is in the newest version (the task "more" above), and not in the view of main.
+  const r = await a.call('run', { code: `return yield* task('add', function* () { return yield view.add('g1', 'main', ['m']) })` })
+  assert.ok(!r.isError, r.content[0].text)
+  const w = JSON.parse(r.content[0].text).result
+  await sleep(300)
+  const moves = ev.all().filter(e => e.kind === 'moved')
+  assert.deepEqual(moves.map(({ id, ...e }) => e), [{ kind: 'moved', view: w, from: d.view, change: { nodes: [['m', null, null, null]], drop: [], edges: [], cut: [] } }])
+  ev.req.destroy()
+})
+
+await test('each move sends the nodes and edges that changed, went or came, and a drop sends no change', async () => {
+  const run = async code => { const r = await a.call('run', { code }); assert.ok(!r.isError, r.content[0].text); return JSON.parse(r.content[0].text).result }
+  const ev = events(sub(urlA.replace('/g/g1/main?', '/g/gd/main?'), 'events'))
+  await sleep(300)
+  await run(`yield* task('gd', function* () {
+    yield g.addGraph('gd')
+    yield g.addNodes('gd', [{ id: 'p', labels: ['P'] }, { id: 'q' }, { id: 'r' }])
+    yield g.addEdges('gd', [{ id: 'pq', src: 'p', tgt: 'q', label: 'L' }])
+    yield view.show('gd', 'main', ['p', 'q', 'r'])
+    yield view.place('gd', 'main', [['p', 0, 0], ['q', 1, 0], ['r', 2, 0]])
+  })`)
+  await until('the first event', () => ev.all().length === 1)
+  const moved = () => ev.all().slice(1).map(({ id, view, from, ...e }) => e)
+  // A new edge of the newest version, and a node that moved.
+  await run(`yield* task('edge', function* () { yield g.addEdges('gd', [{ id: 'qr', src: 'q', tgt: 'r' }]); yield view.place('gd', 'main', [['p', 5, 5]]) })`)
+  await until('the edge event', () => moved().length === 1)
+  assert.deepEqual(moved()[0], { kind: 'moved', change: { nodes: [['p', 'P', 5, 5]], drop: [], edges: [['qr', 'q', 'r', null]], cut: [] } })
+  // A node that went, and the edge that it cuts.
+  await run(`yield* task('rm', function* () { yield view.remove('gd', 'main', ['r']) })`)
+  await until('the remove event', () => moved().length === 2)
+  assert.deepEqual(moved()[1], { kind: 'moved', change: { nodes: [], drop: ['r'], edges: [], cut: ['qr'] } })
+  // A drop: the page shows no view, so there is no change to apply.
+  await run(`yield* task('drop', function* () { yield view.drop('gd', 'main') })`)
+  await until('the drop event', () => moved().length === 3)
+  assert.deepEqual(ev.all().at(-1).view, null)
+  assert.deepEqual(moved()[2], { kind: 'moved' })
+  ev.req.destroy()
 })
 
 await test('the CA certificate is served', async () => {

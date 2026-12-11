@@ -16,7 +16,7 @@ const { makeOps, parseCsv, forceLayout, some, none } = ops_module
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
-  const cam = { pages: 0, fly: () => ({ pages: 0 }), viewport: () => cam.pages ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none }
+  const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none }
   const ops = makeOps(s, cam)
   return { dir, s, ops, cam, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
@@ -73,7 +73,7 @@ test('view.layout makes a new view with positions, and keep holds placed nodes',
   const { s, ops, done } = fresh()
   abc(s)
   const v1 = s.task('v', () => ops['view.make']('G', { ids: ['a', 'b'], positions: [['a', 5, 5]] }))
-  const v2 = s.task('layout', () => ops['view.layout'](v1, { keep: true }))
+  const v2 = s.task('layout', () => ops['view.layout']('G', v1, { keep: true }))
   assert.notEqual(v2, v1)
   const pos = s.viewNodes(v2)
   assert.deepEqual(pos[0], ['a', 5, 5])
@@ -87,15 +87,76 @@ test('view.place makes a new view with some positions changed', () => {
   const { s, ops, done } = fresh()
   abc(s)
   const v1 = s.task('v', () => ops['view.make']('G', { positions: [['a', 1, 1], ['b', 2, 2]] }))
-  const v2 = s.task('place', () => ops['view.place'](v1, [['b', 9, 9], ['c', 3, 3]]))
+  const v2 = s.task('place', () => ops['view.place']('G', v1, [['b', 9, 9], ['c', 3, 3]]))
   assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', 9, 9], ['c', 3, 3]])
-  assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['zz', 1, 1]])), /position of node "zz", which is not in the view/)
+  assert.throws(() => s.task('bad', () => ops['view.place']('G', v1, [['zz', 1, 1]])), /position of node "zz", which is not in the view/)
   for (const bad of [[null, 5], [1, NaN], ['1', 2]]) {
     // A position that is not a number is refused by the shape, NaN by the store.
-    assert.throws(() => s.task('bad', () => ops['view.place'](v1, [['a', ...bad]])), /position of node "a" must be two finite numbers|at \[0\]\[[12]\] must be a number/)
+    assert.throws(() => s.task('bad', () => ops['view.place']('G', v1, [['a', ...bad]])), /position of node "a" must be two finite numbers|at \[0\]\[[12]\] must be a number/)
   }
   assert.deepEqual(s.viewNodes(v1)[0], ['a', 1, 1], 'a bad position does not remove the old one')
-  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place'](v1, bad)), /^Error: argument 2 of view\.place( at \[0\])? must be a list/)
+  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place']('G', v1, bad)), /^Error: argument 3 of view\.place( at \[0\])? must be a list/)
+  done()
+})
+
+test('a write on a name makes a view of the newest version and moves the name; a write on an id keeps its version and moves no name', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }]) })
+  const v1 = s.task('show', () => ops['view.show']('G', 'tsai', ['a', 'b', 'a']))
+  assert.equal(typeof v1, 'number')
+  assert.deepEqual(ops['view.of']('G', 'tsai'), some(v1))
+  assert.deepEqual(ops['view.nodes']('G', 'tsai'), [['a', none], ['b', none]])
+  const v2 = s.task('place', () => ops['view.place']('G', 'tsai', [['a', 1, 1]]))
+  const v3 = s.task('add', () => ops['view.add']('G', 'tsai', ['c', 'a']))
+  assert.deepEqual(ops['view.nodes']('G', 'tsai'), [['a', some({ x: 1, y: 1 })], ['b', none], ['c', none]])
+  // The newest version: b is gone, so the next write on the name leaves it out.
+  s.task('rm', () => ops['g.removeNodes']('G', ['b']))
+  // b is gone from the newest version and still in the old view: its removal is not an error.
+  const v4 = s.task('remove', () => ops['view.remove']('G', 'tsai', ['c', 'b']))
+  assert.deepEqual(ops['view.nodes']('G', 'tsai'), [['a', some({ x: 1, y: 1 })]])
+  // Pinned to the head of the graph when the view was made: the version of rm, which g.history lists.
+  assert.equal(ops['view.get']('G', 'tsai').version, s.history('G').find(c => c.name === 'rm').version)
+  // An id: the new view keeps the version of v3 (b is still there) and the name stays on v4.
+  const d = s.task('detached', () => ops['view.place']('G', v3, [['b', 2, 2]]))
+  assert.equal(typeof d, 'number')
+  assert.equal(ops['view.get']('G', d).version, ops['view.get']('G', v3).version)
+  assert.deepEqual(ops['view.nodes']('G', d), [['a', some({ x: 1, y: 1 })], ['b', some({ x: 2, y: 2 })], ['c', none]])
+  assert.deepEqual(ops['view.of']('G', 'tsai'), some(v4))
+  assert.ok(new Set([v1, v2, v3, v4, d]).size === 5)
+  assert.throws(() => s.task('typo', () => ops['view.remove']('G', 'tsai', ['zz'])), /node "zz" is not in the view/)
+  for (const [op, ...a] of [['view.remove', ['a']], ['view.place', [['a', 1, 1]]], ['view.layout'], ['view.refresh'], ['view.get'], ['view.nodes']])
+    assert.throws(() => s.task('none', () => ops[op]('G', 'other', ...a)), /no view named other in graph G/, op)
+  s.task('h', () => ops['g.addGraph']('H'))
+  assert.throws(() => s.task('bad', () => ops['view.add']('H', v1, ['a'])), /view \d+ is a view of graph G, not of H/)
+  assert.throws(() => s.task('bad', () => ops['view.show']('G', 'tsai', ['zz'])), /no node "zz" in graph G/)
+  done()
+})
+
+test('view.drop removes a name, and an undo gives it back; view.names() lists the names of all graphs', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addGraph']('H'); ops['g.addNodes']('G', [{ id: 'a' }]) })
+  const w = s.task('show', () => { ops['view.show']('H', 'main', []); return ops['view.show']('G', 'tsai', ['a']) })
+  const h = ops['view.of']('H', 'main').value
+  assert.deepEqual(ops['view.names'](), [{ graph: 'G', name: 'tsai', view: w }, { graph: 'H', name: 'main', view: h }])
+  s.task('drop', () => ops['view.drop']('G', 'tsai'))
+  assert.deepEqual(ops['view.of']('G', 'tsai'), none)
+  assert.deepEqual(ops['view.names']('G'), [])
+  assert.equal(s.nameHead('G', 'tsai').view, null)
+  assert.deepEqual(ops['view.get']('G', w).nodes, 1, 'the view stays')
+  assert.throws(() => s.task('again', () => ops['view.drop']('G', 'tsai')), /no view named tsai in graph G/)
+  ops['g.undo']('G')
+  assert.deepEqual(ops['view.of']('G', 'tsai'), some(w))
+  // In one task, the moves apply in order: a name that the task made can be removed, and a second removal fails.
+  s.task('made and removed', () => { ops['view.show']('G', 'tmp', ['a']); ops['view.drop']('G', 'tmp') })
+  assert.deepEqual(ops['view.of']('G', 'tmp'), none)
+  s.task('named and removed', () => { ops['view.name']('G', 'tmp', w); ops['view.drop']('G', 'tmp') })
+  assert.deepEqual(ops['view.of']('G', 'tmp'), none)
+  assert.throws(() => s.task('twice', () => { ops['view.name']('G', 'tmp', w); ops['view.drop']('G', 'tmp'); ops['view.drop']('G', 'tmp') }), /no view named tmp in graph G/)
+  // A task that moves a name away and back changes no row, so it makes no version.
+  const w2 = s.task('another', () => ops['view.make']('G'))
+  const head = s.nameHead('G', 'tsai'), versions = s.history('G').length
+  s.task('there and back', () => { ops['view.name']('G', 'tsai', w2); ops['view.name']('G', 'tsai', w) })
+  assert.deepEqual([s.nameHead('G', 'tsai'), s.history('G').length], [head, versions])
   done()
 })
 
@@ -130,11 +191,11 @@ test('the read ops of views', () => {
   const v = s.task('v', () => { const w = ops['view.make']('G'); ops['view.name']('G', 'main', w); return w })
   assert.deepEqual(ops['view.of']('G', 'main'), some(v))
   assert.deepEqual(ops['view.of']('G', 'other'), none)
-  assert.deepEqual(ops['view.names']('G'), [{ name: 'main', view: v }])
-  assert.equal(ops['view.get'](v).nodes, 3)
-  assert.deepEqual(ops['view.nodes'](v, { limit: 1, offset: 1 }), [['b', none]])
-  const w = s.task('p', () => ops['view.place'](v, [['b', 1, 2]]))
-  assert.deepEqual(ops['view.nodes'](w, { limit: 1, offset: 1 }), [['b', some({ x: 1, y: 2 })]])
+  assert.deepEqual(ops['view.names']('G'), [{ graph: 'G', name: 'main', view: v }])
+  assert.equal(ops['view.get']('G', v).nodes, 3)
+  assert.deepEqual(ops['view.nodes']('G', v, { limit: 1, offset: 1 }), [['b', none]])
+  const w = s.task('p', () => ops['view.place']('G', v, [['b', 1, 2]]))
+  assert.deepEqual(ops['view.nodes']('G', w, { limit: 1, offset: 1 }), [['b', some({ x: 1, y: 2 })]])
   done()
 })
 
@@ -144,7 +205,7 @@ test('the layout stops at the deadline of the run, and its task rolls back', () 
   abc(s)
   const v = s.task('v', () => s.makeView('G'))
   // The task writes before the layout throws, so the checks below fail if it does not roll back.
-  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); ops['view.layout'](v, { rounds: 1e9 }) }), /the layout passed the deadline of the run/)
+  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); ops['view.layout']('G', v, { rounds: 1e9 }) }), /the layout passed the deadline of the run/)
   assert.throws(() => s.view(v + 1), /no view/, 'the task rolled back: no new view')
   assert.ok(!s.nodes('G').some(n => n.id === 'z'), 'the task rolled back: no new node')
   done()
@@ -205,7 +266,7 @@ test('the layout makes no view after the deadline of the run, also with no round
   const late = makeOps(s, { fly: () => null, viewport: () => null }, { until: Date.now() - 1 })
   abc(s)
   const v = s.task('v', () => s.makeView('G'))
-  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); late['view.layout'](v, { rounds: 0 }) }), /passed the deadline of the run/)
+  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); late['view.layout']('G', v, { rounds: 0 }) }), /passed the deadline of the run/)
   assert.throws(() => s.view(v + 1), /no view/)
   assert.ok(!s.nodes('G').some(n => n.id === 'z'))
   done()
@@ -269,14 +330,14 @@ test('a prop patch is {set, remove}', () => {
 test('cam.viewport is some viewport, or none when no page shows the graph', () => {
   const { ops, cam, done } = fresh()
   assert.deepEqual(ops['cam.viewport']('G'), none)
-  cam.pages = 1
+  cam.open = 1
   assert.deepEqual(ops['cam.viewport']('G'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
   done()
 })
 
 test('no op gives a null, at any depth of its result', async () => {
   const { dir, s, ops, cam, done } = fresh()
-  cam.pages = 1
+  cam.open = 1
   fs.writeFileSync(path.join(dir, 'n.csv'), 'id,kind\na,\nb,P\n')
   fs.writeFileSync(path.join(dir, 'e.csv'), 'src,tgt,rel\na,b,\nb,a,K\n')
   const nulls = (v, at = '') => v === null ? [at || '(top)'] : typeof v !== 'object' || v === undefined ? [] : Object.entries(v).flatMap(([k, x]) => nulls(x, `${at}[${JSON.stringify(k)}]`))
@@ -292,13 +353,14 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'v', async () => {
     const v = await call('view.make', 'G', { positions: [['a', 1, 2]] }); await call('view.name', 'G', 'main', v)
-    const w = await call('view.place', v, [['b', 3, 4]]); await call('view.layout', w, { rounds: 1 }); await call('view.refresh', 'G', 'main')
+    const w = await call('view.place', 'G', v, [['b', 3, 4]]); await call('view.layout', 'G', w, { rounds: 1 }); await call('view.refresh', 'G', 'main')
+    await call('view.show', 'G', 'tmp', ['a']); await call('view.add', 'G', 'tmp', ['b']); await call('view.remove', 'G', 'tmp', ['b']); await call('view.drop', 'G', 'tmp')
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'],
-    ['view.get', 1], ['view.nodes', 1], ['view.names', 'G'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', { x: 0, y: 0 }], ['cam.viewport', 'G'], ['cam.viewport', 'none'],
+    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', { x: 0, y: 0 }], ['cam.viewport', 'G'], ['cam.viewport', 'none'],
     ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
-  cam.pages = 0
+  cam.open = 0
   await call('cam.viewport', 'G')
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
   done()
@@ -351,7 +413,7 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['g.setNodeProps']('G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
     [() => ops['cam.fly']('G', { node: 'a', x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node or zoom$/],
     [() => ops['cam.fly']('G', { x: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
-    [() => ops['view.place'](1, [['a', 1]]), /at \[0\] must be a list of 3$/],
+    [() => ops['view.place']('G', 1, [['a', 1]]), /at \[0\] must be a list of 3$/],
     [() => ops['g.undo']({ hom: 1 }), /^Error: argument 1 of g\.undo at \.hom must be a string$/],
     [() => ops['g.undo'](3), /^Error: argument 1 of g\.undo must be a string or an object$/],
   ]
@@ -504,7 +566,7 @@ test('a paged read with no limit refuses more than 1000 rows, and a read with a 
   assert.throws(() => ops['g.nodes']('G'), msg('g.nodes', '; g.count gives the number of nodes of the graph'))
   assert.throws(() => ops['g.edges']('G', {}), msg('g.edges', '; g.count gives the number of edges of the graph'))
   assert.throws(() => ops['g.neighbors']('G', 'hub'), msg('g.neighbors'))
-  assert.throws(() => ops['view.nodes'](v), msg('view.nodes', '; view.get(view).nodes gives the number of nodes of the view'))
+  assert.throws(() => ops['view.nodes']('G', v), msg('view.nodes', '; view.get(graph, ref).nodes gives the number of nodes of the view'))
   assert.equal(ops['g.nodes']('G', { limit: 2000 }).length, 1002)
   assert.equal(ops['g.nodes']('G', { offset: 1000, limit: 1000 }).length, 2)
   assert.equal(ops['g.nodes']('G', { label: 'none' }).length, 0, 'a filter that gives few rows needs no limit')

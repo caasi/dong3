@@ -81,10 +81,15 @@ function colorOf(label) {
 // Until the first fit, the human sees no graph: the page sends no viewport, and cam.viewport gives none
 // (or the viewport of another page).
 let hasFit = false
+// The camera fits the next view on the first draw, and when the page shows no node, so that the nodes that
+// come are on the screen. A full read and a change in place use the same rule.
+const fitNext = () => !hasFit || !G.ids.length
 // shownId: the id of the move of the name that the page shows (0 for a page of one view). Two moves start
 // two loads, and their answers can come back in either order: an answer is drawn only when its id is newer
 // than shownId, so an older view never replaces a newer one (tools/quiver/tla/ViewNames.tla).
 let shownId = -1, shownView = null
+// What the page shows, by id: the base of the change that a "moved" event carries (ViewDeltas.tla).
+let D = null
 // The browser counts an event as seen when it arrives, not when its read succeeds. A read that failed
 // leaves the page behind the id that the browser sends back: the page is stale, and reads the head of its
 // name (or its view) again when the stream opens, and after a pause while the stream stays open. Only a read
@@ -115,7 +120,7 @@ async function show(url, id) {
   shownId = at
   if (d.view === shownView && G.ids.length) return
   shownView = d.view
-  draw(d, !hasFit || !G.ids.length)
+  draw(d, fitNext())
 }
 function draw(d, fit) {
   const n = d.nodes.length
@@ -137,6 +142,7 @@ function draw(d, fit) {
   for (let i = 0; i < n; i++) { b[0] = Math.min(b[0], x[i]); b[1] = Math.min(b[1], y[i]); b[2] = Math.max(b[2], x[i]); b[3] = Math.max(b[3], y[i]) }
   if (!n) b = [-1, -1, 1, 1]
   G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), x, y, edges: m / 2, bounds: b, placed }
+  D = byId(d)
   drawMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
@@ -293,7 +299,12 @@ function listen() {
     const ev = JSON.parse(m.data)
     if (ev.kind === 'moved') {
       const id = Number(m.lastEventId)
-      if (id > shownId) show(ev.view == null ? null : viewData(ev.view), id)
+      if (id <= shownId) return
+      // The change applies only to the view that it starts from. Else (a missed event, a load in flight)
+      // the page reads the whole view.
+      // A page that showed no node fits the camera to the new nodes, as a full read does.
+      if (ev.change && D && ev.from === shownView) { shownId = id; shownView = ev.view; draw(applied(ev.change), fitNext()) }
+      else show(ev.view == null ? null : viewData(ev.view), id)
     } else if (ev.kind === 'fly') {
       let to = ev
       if (ev.node != null) {
@@ -304,6 +315,21 @@ function listen() {
       flying = { t0: performance.now(), from: { ...cam }, to: { x: to.x, y: to.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty()
     }
   }
+}
+// The view that the page shows, by id: the base of a change.
+function byId(d) {
+  return { nodes: new Map(d.nodes.map(v => [v[0], v])), edges: new Map(d.edges.map(([a, b, label, id]) => [id, [id, d.nodes[a][0], d.nodes[b][0], label]])) }
+}
+// The view that a change gives, in the shape of /data: nodes by id, edges as two node indexes.
+function applied(c) {
+  const nodes = new Map(D.nodes), edges = new Map(D.edges)
+  for (const id of c.drop) nodes.delete(id)
+  for (const n of c.nodes) nodes.set(n[0], n)
+  for (const id of c.cut) edges.delete(id)
+  for (const e of c.edges) edges.set(e[0], e)
+  const rows = [...nodes.values()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+  const index = new Map(rows.map((n, i) => [n[0], i]))
+  return { nodes: rows, edges: [...edges.values()].map(([id, src, tgt, label]) => [index.get(src), index.get(tgt), label, id]) }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (NAME || stale)) again() })
 again().finally(listen)

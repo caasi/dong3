@@ -18,6 +18,7 @@ type Patch = { set?: Props; remove?: string[] }
 type Target = string | { hom: string }  // a graph id, or a hom
 type Ends = { graph: string; version: Version; head: Version }
 type Position = [id: string, x: number, y: number]
+type Ref = string | ViewId  // a view name, or a view id
 declare namespace g {
   function addGraph(id: string): Op<void>
   function graphs(): Op<{ id: string }[]>
@@ -41,15 +42,22 @@ declare namespace g {
   function history(target?: Target): Op<{ version: Version; name: string; undo: Option<Version>; undone: boolean }[]>
 }
 declare namespace view {
+  // ref: a view name, or a view id. A write on a name makes a view of the newest version and moves the name to it;
+  // a write on an id keeps its version (view.refresh: the newest) and moves no name. Each write gives the id of the new view.
   function make(graph: string, o?: { ids?: string[]; from?: ViewId; version?: Version; positions?: Position[] }): Op<ViewId>
-  function place(view: ViewId, rows: Position[]): Op<ViewId>
-  function layout(view: ViewId, o?: { rounds?: number; keep?: boolean; seed?: number }): Op<ViewId>  // rounds: 200
+  function show(graph: string, ref: Ref, ids: string[]): Op<ViewId>
+  function add(graph: string, ref: Ref, ids: string[]): Op<ViewId>
+  function remove(graph: string, ref: Ref, ids: string[]): Op<ViewId>
+  function place(graph: string, ref: Ref, rows: Position[]): Op<ViewId>
+  function layout(graph: string, ref: Ref, o?: { rounds?: number; keep?: boolean; seed?: number }): Op<ViewId>  // rounds: 200
+  function refresh(graph: string, ref: Ref): Op<ViewId>
   function name(graph: string, name: string, view: ViewId): Op<void>
-  function refresh(graph: string, name: string): Op<ViewId>
+  function drop(graph: string, name: string): Op<void>
   function of(graph: string, name: string, o?: { version?: Version }): Op<Option<ViewId>>
-  function names(graph: string): Op<{ name: string; view: ViewId }[]>
-  function get(view: ViewId): Op<{ id: ViewId; graph: string; version: Version; made: Version; nodes: number }>
-  function nodes(view: ViewId, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
+  function names(graph?: string): Op<{ graph: string; name: string; view: ViewId }[]>
+  function get(graph: string, ref: Ref): Op<{ id: ViewId; graph: string; version: Version; made: Version; nodes: number }>
+  function nodes(graph: string, ref: Ref, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
+  function pages(graph: string): Op<{ name: Option<string>; view: Option<ViewId> }[]>  // the open pages of this session
 }
 declare namespace io {
   function readCsv(path: string, o?: Page & { ragged?: boolean }): Op<{ [column: string]: string }[]>  // no limit: every row
