@@ -19,6 +19,10 @@ type Target = string | { hom: string }  // a graph id, or a hom
 type Ends = { graph: string; version: Version; head: Version }
 type Position = [id: string, x: number, y: number]
 type Ref = string | ViewId  // a view name, or a view id
+type Color = string  // a hex color: #rgb, #rrggbb or #rrggbbaa
+// The look of a node or an edge in a view. A field that you leave out keeps its value; none removes it, and the page uses its default.
+type NodeLook = { id: string; radius?: number | None; color?: Color | None; title?: string | None }  // radius: in the units of the view
+type EdgeLook = { id: string; width?: number | None; color?: Color | None; title?: string | None }  // width: in the units of the view
 declare namespace g {
   function addGraph(id: string): Op<void>
   function graphs(): Op<{ id: string }[]>
@@ -44,9 +48,10 @@ declare namespace g {
 declare namespace view {
   // ref: a view name, or a view id. A write on a name makes a view of the newest version and moves the name to it;
   // a write on an id keeps its version (view.refresh: the newest) and moves no name. Each write gives the id of the new view.
-  function make(graph: string, o?: { ids?: string[]; from?: ViewId; version?: Version; positions?: Position[] }): Op<ViewId>
-  function show(graph: string, ref: Ref, ids: string[]): Op<ViewId>
-  function add(graph: string, ref: Ref, ids: string[]): Op<ViewId>
+  function make(graph: string, o?: { ids?: (string | NodeLook)[]; from?: ViewId; version?: Version; positions?: Position[]; edges?: EdgeLook[] }): Op<ViewId>
+  function show(graph: string, ref: Ref, ids: (string | NodeLook)[], o?: { edges?: EdgeLook[] }): Op<ViewId>
+  function add(graph: string, ref: Ref, ids: (string | NodeLook)[], o?: { edges?: EdgeLook[] }): Op<ViewId>
+  function look(graph: string, ref: Ref, o: { nodes?: NodeLook[]; edges?: EdgeLook[] }): Op<ViewId>
   function remove(graph: string, ref: Ref, ids: string[]): Op<ViewId>
   function place(graph: string, ref: Ref, rows: Position[]): Op<ViewId>
   function layout(graph: string, ref: Ref, o?: { rounds?: number; keep?: boolean; seed?: number }): Op<ViewId>  // rounds: 200
@@ -57,6 +62,8 @@ declare namespace view {
   function names(graph?: string): Op<{ graph: string; name: string; view: ViewId }[]>
   function get(graph: string, ref: Ref): Op<{ id: ViewId; graph: string; version: Version; made: Version; nodes: number }>
   function nodes(graph: string, ref: Ref, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
+  function nodeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { radius: number | None; color: Color | None; title: string | None }][]>  // the nodes that have a look; a field has the shape of NodeLook, so {id, ...look} writes it back
+  function edgeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { width: number | None; color: Color | None; title: string | None }][]>  // the edges that have a look; a field has the shape of EdgeLook
   function pages(graph: string): Op<{ name: Option<string>; view: Option<ViewId> }[]>  // the open pages of this session
 }
 declare namespace io {

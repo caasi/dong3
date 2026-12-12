@@ -17,6 +17,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const PLUGIN = path.join(REPO, 'plugins/quiver')
@@ -378,7 +379,7 @@ await test('a write on the name sends the change to the page, and view.pages lis
   const w = JSON.parse(r.content[0].text).result
   await sleep(300)
   const moves = ev.all().filter(e => e.kind === 'moved')
-  assert.deepEqual(moves.map(({ id, ...e }) => e), [{ kind: 'moved', view: w, from: d.view, change: { nodes: [['m', null, null, null]], drop: [], edges: [], cut: [] } }])
+  assert.deepEqual(moves.map(({ id, ...e }) => e), [{ kind: 'moved', view: w, from: d.view, change: { nodes: [['m', null, null, null, []]], drop: [], edges: [], cut: [] } }])
   ev.req.destroy()
 })
 
@@ -398,7 +399,7 @@ await test('each move sends the nodes and edges that changed, went or came, and 
   // A new edge of the newest version, and a node that moved.
   await run(`yield* task('edge', function* () { yield g.addEdges('gd', [{ id: 'qr', src: 'q', tgt: 'r' }]); yield view.place('gd', 'main', [['p', 5, 5]]) })`)
   await until('the edge event', () => moved().length === 1)
-  assert.deepEqual(moved()[0], { kind: 'moved', change: { nodes: [['p', 'P', 5, 5]], drop: [], edges: [['qr', 'q', 'r', null]], cut: [] } })
+  assert.deepEqual(moved()[0], { kind: 'moved', change: { nodes: [['p', 'P', 5, 5, []]], drop: [], edges: [['qr', 'q', 'r', null, []]], cut: [] } })
   // A node that went, and the edge that it cuts.
   await run(`yield* task('rm', function* () { yield view.remove('gd', 'main', ['r']) })`)
   await until('the remove event', () => moved().length === 2)
@@ -409,6 +410,35 @@ await test('each move sends the nodes and edges that changed, went or came, and 
   assert.deepEqual(ev.all().at(-1).view, null)
   assert.deepEqual(moved()[2], { kind: 'moved' })
   ev.req.destroy()
+})
+
+await test('a read of a view that does not match its graph gives the data and warnings, in the run result and to the page', async () => {
+  const run = async code => JSON.parse((await a.call('run', { code })).content[0].text)
+  await run(`yield* task('gw', function* () {
+    yield g.addGraph('gw'); yield g.addNodes('gw', [{ id: 'a' }, { id: 'b' }]); yield g.addEdges('gw', [{ id: 'ab', src: 'a', tgt: 'b' }])
+    yield view.show('gw', 'main', ['a', 'b'], { edges: [{ id: 'ab', width: 2 }] })
+  })`)
+  const clean = await run(`return yield* view.edgeLooks('gw', 'main')`)
+  assert.deepEqual(Object.keys(clean), ['result', 'logs'], 'no problem: no warnings key')
+  // Only a change from outside the store code can break a view: here, SQL on the file of the store.
+  const db = new DatabaseSync(path.join(DATA, 'quiver-2.db'))
+  db.exec("DELETE FROM edge WHERE graph = 'gw' AND id = 'ab'")
+  db.close()
+  const ok = await run(`return yield* view.edgeLooks('gw', 'main')`)
+  assert.deepEqual(Object.keys(ok), ['warnings', 'result', 'logs'])
+  assert.deepEqual(ok.result.map(r => r[0]), ['ab'], 'the read gives what it can')
+  assert.equal(ok.warnings.length, 1)
+  assert.match(ok.warnings[0], /^view \d+ does not match version \d+ of graph gw: it has looks of edges that the version does not have: "ab"$/)
+  // A long result is cut at its end: the warnings come before it, so the cut keeps them.
+  const long = (await a.call('run', { code: `yield* view.nodes('gw', 'main'); return 'x'.repeat(30000)` })).content[0].text
+  assert.match(long, /cut at 20000 characters/)
+  assert.match(long, /"warnings": \[\n  "view \d+ does not match version \d+ of graph gw: it has looks of edges that the version does not have: \\"ab\\""/)
+  const bad = await run(`yield* view.nodes('gw', 'main'); throw new Error('stop')`)
+  assert.deepEqual(Object.keys(bad), ['error', 'committed', 'rolledBack', 'warnings', 'logs'], 'a failed run has its warnings too, before logs')
+  const page = urlOf(await a.call('view', { graph: 'gw' }))
+  const d = JSON.parse((await request(sub(page, 'data'))).body)
+  assert.deepEqual(d.warnings, ok.warnings, 'the page gets the same warnings')
+  assert.deepEqual(d.edges, [], 'and draws what it can')
 })
 
 await test('the CA certificate is served', async () => {

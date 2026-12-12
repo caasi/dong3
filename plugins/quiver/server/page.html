@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>quiver: {{GRAPH}}</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e0f12; color: #cfd3da; font: 12px system-ui, sans-serif; }
+  html, body { margin: 0; height: 100%; overflow: hidden; color: #cfd3da; font: 12px system-ui, sans-serif; }
   #gl, #text { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
   #text { pointer-events: none; }
   #hud { position: fixed; left: 8px; top: 8px; padding: 4px 8px; background: #0009; border-radius: 4px; white-space: pre; pointer-events: none; }
+  #warn { color: #ffb020; font-weight: bold; margin-right: 6px; }
   #mini { position: fixed; right: 8px; bottom: 8px; width: 180px; height: 180px; background: #000a; border: 1px solid #333; border-radius: 4px; touch-action: none; }
 </style>
 </head>
@@ -16,7 +17,7 @@
 <canvas id="gl"></canvas>
 <canvas id="text"></canvas>
 <canvas id="mini"></canvas>
-<div id="hud">quiver: {{GRAPH}}</div>
+<div id="hud"><span id="warn" role="img" aria-label="This view does not match its graph. Ask the agent for the details." hidden>!</span><span id="hudText">quiver: {{GRAPH}}</span></div>
 <script>
 'use strict'
 // The page shows a view of a graph: the view that a name points to (NAME, and the page follows the name),
@@ -30,9 +31,12 @@ const api = sub => `${location.pathname.replace(/\/$/, '')}/${sub}${q}`
 // The daemon strips the session prefix, so the page finds the root of the graph in its own path.
 const viewData = id => `${location.pathname.slice(0, location.pathname.indexOf('/g/'))}/g/${GRAPH}/v/${id}/data${q}`
 const title = () => NAME ? `${GRAPH} / ${NAME}${shownView ? ` (view ${shownView})` : ''}` : `${GRAPH} / view ${VIEW}`
-const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hud')
+const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hudText'), warnEl = document.getElementById('warn')
 const gl = cv.getContext('webgl2', { antialias: true })
 const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
+// The background: the page, the clear of the GL canvas and the halo of the labels and marks use this one color.
+const BG = '#0e0f12'
+document.documentElement.style.background = BG
 
 const VS = `#version 300 es
 layout(location=0) in vec2 p; layout(location=1) in vec4 col;
@@ -41,6 +45,131 @@ void main(){ gl_Position = vec4(p * scale + off, 0., 1.); gl_PointSize = size; v
 const FS = `#version 300 es
 precision mediump float; in vec4 vc; uniform bool round; uniform float alpha; out vec4 o;
 void main(){ if (round) { vec2 d = gl_PointCoord - .5; if (dot(d, d) > .25) discard; } o = vec4(vc.rgb, vc.a * alpha); }`
+// World or screen. A size that describes the graph is in world units and grows with the zoom: a position, the
+// radius of a node, the width of an edge, and what follows from them (a rim, the room of a width in a group of
+// parallel edges). A size that only helps the eye is a screen effect in CSS px, the same at any zoom: the gap
+// before a rim, the step between parallel edges, the smallest loop, the smallest stroke (1 CSS px wide) and disc (a
+// radius of 1 CSS px, 2 CSS px across), the shortest edge that shows, the mark of a hidden edge, the halo and the
+// offsets of the names. A drawn length is a world term plus a screen term. A screen term is added at draw time and
+// never stored: the functions below (gapPx, bendStepPx, loopReachPx, edgeHidden) take screen lengths only, and the
+// caller adds the world term. A screen term must not change how the graph looks when the view is far: a gap and a
+// step are capped by the free span between the two rims of the edge. A smallest size, which keeps a thing
+// visible, has no cap. The points are a world diameter between two px bounds: see pointSize.
+const BEND = 14, LOOP = 18, GAP = 5, STEPS = 32
+// The shortest drawn part of a curved edge: a shorter edge hides, and its pair of nodes gets a mark of length MARK
+// and width MARK_W across the line between them. HALO: the width of the line in the background color around a
+// label, and what it adds to the mark.
+const MIN_EDGE = 6, MARK = 8, MARK_W = 2, HALO = 3
+// Caps, as parts of the free span on the screen between the two rims of an edge: each gap, and the whole spread
+// of a group of parallel edges.
+const GAP_CAP = 0.2, BEND_CAP = 0.5
+// The reach of a loop past the rim of its node, as a part of the radius of the node.
+const LOOP_SIZE = 0.5
+// The screen terms, in CSS px. CURVE_VS has the same functions in device px, except edgeHidden: change both. Only the
+// CPU decides whether an edge hides (marks), and the curve pass reads that as instance data.
+function gapPx(free) { return Math.min(GAP, GAP_CAP * free) }
+function bendStepPx(free, n) { return n > 1 ? Math.min(BEND, BEND_CAP * free / (n - 1)) : 0 }
+function loopReachPx(r) { return Math.max(LOOP, LOOP_SIZE * r) }
+function edgeHidden(drawn) { return drawn < MIN_EDGE }
+function bez(p, t) { const u = 1 - t, w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t]; return [0, 1].map(j => p.reduce((s, q, i) => s + w[i] * q[j], 0)) }
+// The curve of an edge between two nodes, as CURVE_VS draws it, in px: its points p, the cut t0 and t1 a gap off
+// each rim, and whether its drawn part is too short to show. A, B: the centers; ra, rb: the radii on the screen;
+// room: the room of the widths before it in its group, in px. The tangent at each end gives the cut.
+function trimmed(A, B, ra, rb, slot, n, room) {
+  const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy), nv = len > 0 ? [-dy / len, dx / len] : [0, 1]
+  const free = Math.max(0, len - ra - rb), gap = gapPx(free), o = (slot * bendStepPx(free, n) + room) / 0.75
+  const p = [A, [A[0] + dx / 3 + nv[0] * o, A[1] + dy / 3 + nv[1] * o], [A[0] + 2 * dx / 3 + nv[0] * o, A[1] + 2 * dy / 3 + nv[1] * o], B]
+  const t0 = (ra + gap) / Math.max(3 * Math.hypot(p[1][0] - A[0], p[1][1] - A[1]), 1e-3)
+  const t1 = 1 - (rb + gap) / Math.max(3 * Math.hypot(B[0] - p[2][0], B[1] - p[2][1]), 1e-3)
+  const e0 = bez(p, t0), e1 = bez(p, t1)
+  return { p, t0, t1, hidden: t1 <= t0 || edgeHidden(Math.hypot(e1[0] - e0[0], e1[1] - e0[1])) }
+}
+// The mark of a pair of nodes whose edges hide: at the contact of the two rims on the straight line between the
+// centers (the middle of the overlap, or of a short free span), across that line. Two nodes at one position: at the
+// center, horizontal. Gives [x, y, dx, dy]: the middle and the direction of the mark. markAt of TICK_VS is the same
+// math: change both.
+function markAt(A, B, ra, rb) {
+  const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy)
+  if (!(len > 0)) return [A[0], A[1], 1, 0]
+  const s = (ra + len - rb) / 2 / len
+  return [A[0] + dx * s, A[1] + dy * s, -dy / len, dx / len]
+}
+// A node with a radius is a disc: one quad for each, from instance data. A curved edge is a strip along a
+// cubic Bézier curve, also from instance data. Not a point or a line of that size: gl.lineWidth draws 1 px on
+// most systems, a point has a size limit that differs per device, and a point whose center leaves the screen
+// can vanish whole. k: device px per world unit, px: the clip size of one device px. A size of 0 draws 1 CSS px:
+// a stroke 1 CSS px wide, or a disc of radius 1 CSS px (2 CSS px across).
+// A plain edge between two points stays a GL line of 1 device px: gl.lineWidth cannot make it wider.
+const DISC_VS = `#version 300 es
+layout(location=0) in vec2 corner; layout(location=1) in vec3 c; layout(location=2) in vec4 col;
+uniform vec2 scale, off, px; uniform float k, dpr; out vec4 vc; out vec2 uv;
+void main(){ float r = max(c.z * k, dpr); gl_Position = vec4(c.xy * scale + off + corner * r * px, 0., 1.); vc = col; uv = corner; }`
+const DISC_FS = `#version 300 es
+precision mediump float; in vec4 vc; in vec2 uv; out vec4 o;
+void main(){ if (dot(uv, uv) > 1.) discard; o = vc; }`
+// The curve of an edge, in device px with y up. curveAt in this file is the same curve, for the titles: change both.
+// shape.x: the slot of the edge in its group of parallel edges, from -(n - 1) / 2 to (n - 1) / 2. shape.y: n.
+// shape.z: the room of the widths before it in the group, in world units. shape.w: the direction of a loop, in
+// radians (-1: not a loop). rr: the radius of the node at each end, in world units (-1: a point, of radius pr in
+// device px). An edge between two nodes ends a gap off the rim of each: t0 and t1 cut the curve there, from its
+// speed at each end. hide: 1 for an edge that marks() hid, because its drawn part is shorter than MIN_EDGE; TICK_VS
+// draws a mark for its pair of nodes. The shader does not decide it again: in float32 and after the camera offset
+// its answer could differ near MIN_EDGE, and an edge could be neither drawn nor marked. A loop never hides.
+// trimmed in this file is the same math: change both.
+// A loop is the shape of a drop out of the center of its node, and it grows with the node: it reaches loopReachPx
+// past the rim. The middle of a cubic curve with both ends at the center and its control points at +-30 degrees
+// is 0.65 of the way to them. Its part inside the rim and the gap is cut off, as for an edge: the cut is found by
+// bisection, because the drop turns too fast near its ends for the speed at an end to give it.
+const CURVE_VS = `#version 300 es
+layout(location=0) in vec2 ts; layout(location=1) in vec4 ab; layout(location=2) in vec4 shape; layout(location=3) in vec2 rr; layout(location=4) in float w; layout(location=5) in vec4 col; layout(location=6) in float hide;
+uniform vec2 scale, off, px; uniform float k, dpr, pr; out vec4 vc;
+float gapPx(float free) { return min(${GAP.toFixed(2)} * dpr, ${GAP_CAP.toFixed(2)} * free); }
+float bendStepPx(float free, float n) { return n > 1. ? min(${BEND.toFixed(2)} * dpr, ${BEND_CAP.toFixed(2)} * free / (n - 1.)) : 0.; }
+float loopReachPx(float r) { return max(${LOOP.toFixed(2)} * dpr, ${LOOP_SIZE.toFixed(2)} * r); }
+vec2 bez(vec2 p0, vec2 p1, vec2 p2, vec2 p3, float t) { float u = 1. - t; return u*u*u*p0 + 3.*u*u*t*p1 + 3.*u*t*t*p2 + t*t*t*p3; }
+vec2 tan3(vec2 p0, vec2 p1, vec2 p2, vec2 p3, float t) { float u = 1. - t; return 3.*u*u*(p1 - p0) + 6.*u*t*(p2 - p1) + 3.*t*t*(p3 - p2); }
+void main(){
+  if (hide > .5) { gl_Position = vec4(2., 2., 2., 1.); return; }
+  vec2 a = (ab.xy * scale + off) / px, b = (ab.zw * scale + off) / px, p1, p2;
+  float ra = rr.x < 0. ? pr : rr.x * k, rb = rr.y < 0. ? pr : rr.y * k, t0 = 0., t1 = 1.;
+  if (shape.w < 0.) {
+    vec2 d = b - a; float len = length(d); vec2 n = len > 0. ? vec2(-d.y, d.x) / len : vec2(0., 1.);
+    float free = max(0., len - ra - rb), gap = gapPx(free);
+    vec2 o = n * (shape.x * bendStepPx(free, shape.y) + shape.z * k) / .75;
+    p1 = mix(a, b, 1. / 3.) + o; p2 = mix(a, b, 2. / 3.) + o;
+    t0 = (ra + gap) / max(3. * length(p1 - a), 1e-3); t1 = 1. - (rb + gap) / max(3. * length(b - p2), 1e-3);
+  } else {
+    float reach = (ra + loopReachPx(ra)) / .65, cut = ra + ${GAP.toFixed(2)} * dpr, lo = 0., hi = .5;
+    p1 = a + reach * vec2(cos(shape.w - .5236), sin(shape.w - .5236)); p2 = a + reach * vec2(cos(shape.w + .5236), sin(shape.w + .5236));
+    for (int i = 0; i < 12; i++) { float m = (lo + hi) * .5; if (length(bez(a, p1, p2, b, m) - a) < cut) lo = m; else hi = m; }
+    t0 = hi; t1 = 1. - hi;
+  }
+  float t = mix(t0, t1, ts.x);
+  vec2 p = bez(a, p1, p2, b, t), tg = tan3(a, p1, p2, b, t);
+  float tl = length(tg); vec2 n = tl > 0. ? vec2(-tg.y, tg.x) / tl : vec2(0., 1.);
+  gl_Position = vec4((p + n * max(w * k, dpr) * .5 * ts.y) * px, 0., 1.); vc = col; }`
+// The mark of a pair of nodes with hidden edges, in device px. over: a color for all marks (the halo pass, with grow),
+// or alpha 0 for the color of each mark. Its markAt is markAt of this file, with floats and parts of vectors only, so
+// that test-views.mjs can run it as JavaScript and compare the two: change both.
+const TICK_VS = `#version 300 es
+layout(location=0) in vec2 corner; layout(location=1) in vec4 ab; layout(location=2) in vec2 rr; layout(location=3) in vec4 col;
+uniform vec2 scale, off, px; uniform float k, dpr, pr, grow; uniform vec4 over; out vec4 vc;
+vec4 markAt(vec2 a, vec2 b, float ra, float rb) {
+  float dx = b.x - a.x, dy = b.y - a.y, len = sqrt(dx * dx + dy * dy);
+  if (!(len > 0.)) return vec4(a.x, a.y, 1., 0.);
+  float s = (ra + len - rb) / 2. / len;
+  return vec4(a.x + dx * s, a.y + dy * s, -dy / len, dx / len);
+}
+void main(){
+  vec2 a = (ab.xy * scale + off) / px, b = (ab.zw * scale + off) / px;
+  float ra = rr.x < 0. ? pr : rr.x * k, rb = rr.y < 0. ? pr : rr.y * k;
+  vec4 m = markAt(a, b, ra, rb);
+  vec2 c = m.xy, along = m.zw, across = vec2(-along.y, along.x);
+  vec2 q = c + along * corner.x * (${MARK.toFixed(2)} * dpr + grow) * .5 + across * corner.y * (${MARK_W.toFixed(2)} * dpr + grow) * .5;
+  gl_Position = vec4(q * px, 0., 1.); vc = over.a > 0. ? over : col; }`
+const CURVE_FS = `#version 300 es
+precision mediump float; in vec4 vc; out vec4 o;
+void main(){ o = vc; }`
 function shader(type, src) {
   const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s)
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s))
@@ -48,18 +177,43 @@ function shader(type, src) {
 }
 // The browser can drop the WebGL context (iOS Safari does it to a page in the background). Every GL
 // object dies with it, so setupGL makes them again when the context comes back, and show() fills the buffers.
-let U, posBuf, colBuf, idxBuf, vao
+let P, U, posBuf, colBuf, idxBuf, ptBuf, vao, DP, DU, discBuf, discCol, discVao, CP, CU, curveBuf, curveShape, curveR, curveW, curveCol, curveHide, curveVao, TP, TU, tickAb, tickR, tickCol, tickVao
+// The marks that the tick buffers hold, the hide flag of each curve, and the zoom, the dpr and the graph that they were
+// made for (see marks).
+let marked = null
+function program(vs, fs, names) {
+  const p = gl.createProgram()
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p)
+  return [p, Object.fromEntries(names.map(n => [n, gl.getUniformLocation(p, n)]))]
+}
+// An attribute of each instance: size floats (or bytes, for a color) for each disc or curve.
+function perInstance(loc, buf, size, type = gl.FLOAT) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc)
+  gl.vertexAttribPointer(loc, size, type, type !== gl.FLOAT, 0, 0); gl.vertexAttribDivisor(loc, 1)
+}
 function setupGL() {
-  const P = gl.createProgram()
-  gl.attachShader(P, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(P, shader(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(P)
-  U = Object.fromEntries(['scale', 'off', 'size', 'round', 'alpha'].map(n => [n, gl.getUniformLocation(P, n)]))
-  gl.useProgram(P); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
-  posBuf = gl.createBuffer(); colBuf = gl.createBuffer(); idxBuf = gl.createBuffer(); vao = gl.createVertexArray()
+  ;[P, U] = program(VS, FS, ['scale', 'off', 'size', 'round', 'alpha'])
+  ;[DP, DU] = program(DISC_VS, DISC_FS, ['scale', 'off', 'px', 'k', 'dpr'])
+  ;[CP, CU] = program(CURVE_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr'])
+  ;[TP, TU] = program(TICK_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr', 'grow', 'over'])
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+  posBuf = gl.createBuffer(); colBuf = gl.createBuffer(); idxBuf = gl.createBuffer(); ptBuf = gl.createBuffer(); vao = gl.createVertexArray()
   gl.bindVertexArray(vao)
   gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
   gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
   gl.bindVertexArray(null)
+  // The corners of a quad as a strip, (-1, -1) to (1, 1), for a disc; for a curve, [t, side] at STEPS + 1 points along it.
+  const quad = (corners) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0) }
+  discBuf = gl.createBuffer(); discCol = gl.createBuffer(); discVao = gl.createVertexArray()
+  gl.bindVertexArray(discVao); quad([-1, -1, 1, -1, -1, 1, 1, 1]); perInstance(1, discBuf, 3); perInstance(2, discCol, 4, gl.UNSIGNED_BYTE)
+  curveBuf = gl.createBuffer(); curveShape = gl.createBuffer(); curveR = gl.createBuffer(); curveW = gl.createBuffer(); curveCol = gl.createBuffer(); curveHide = gl.createBuffer(); curveVao = gl.createVertexArray()
+  const strip = []; for (let i = 0; i <= STEPS; i++) strip.push(i / STEPS, -1, i / STEPS, 1)
+  gl.bindVertexArray(curveVao); quad(strip); perInstance(1, curveBuf, 4); perInstance(2, curveShape, 4); perInstance(3, curveR, 2); perInstance(4, curveW, 1); perInstance(5, curveCol, 4, gl.UNSIGNED_BYTE); perInstance(6, curveHide, 1)
+  tickAb = gl.createBuffer(); tickR = gl.createBuffer(); tickCol = gl.createBuffer(); tickVao = gl.createVertexArray()
+  gl.bindVertexArray(tickVao); quad([-1, -1, 1, -1, -1, 1, 1, 1]); perInstance(1, tickAb, 4); perInstance(2, tickR, 2); perInstance(3, tickCol, 4, gl.UNSIGNED_BYTE)
+  gl.bindVertexArray(null)
+  marked = null
 }
 setupGL()
 // Without preventDefault the browser never gives the context back.
@@ -67,7 +221,67 @@ cv.addEventListener('webglcontextlost', e => e.preventDefault())
 cv.addEventListener('webglcontextrestored', () => { setupGL(); shownId = -1; shownView = null; again() })
 
 // --- the graph
-let G = { ids: [], labels: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, bounds: [-1, -1, 1, 1], placed: 0 }
+let G = { ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
+// The shape of each edge, from its two ends and its width in world units [[a, b, width]] (node indexes, below
+// nodes): [slot, room of the widths before it in world units, the number of edges that share its two ends]. The
+// edges between two nodes, in both directions, are one group, side by side: each takes its width and one step
+// (bendStepPx), and the group is centered on the straight way. The side is the left of the way from the lower index
+// to the higher one, so a -> b and b -> a do not cover each other. A loop has slot 0 and room 0: loopAngles turns it.
+// The key of a group is exact up to 2^53, about 9e7 nodes.
+function bends(ends, nodes) {
+  const groups = new Map(), n = ends.length, out = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const [a, b] = ends[i], key = Math.min(a, b) * nodes + Math.max(a, b)
+    const g = groups.get(key); if (g) g.push(i); else groups.set(key, [i])
+  }
+  for (const g of groups.values()) {
+    const total = g.reduce((s, i) => s + ends[i][2], 0); let before = 0
+    g.forEach((i, j) => {
+      const [a, b, w] = ends[i], slot = j - (g.length - 1) / 2, world = before + w / 2 - total / 2
+      before += w
+      out[i] = a === b ? [0, 0, g.length] : a < b ? [slot, world, g.length] : [-slot || 0, -world || 0, g.length]
+    })
+  }
+  return out
+}
+// The direction of each loop, in radians from 0 to 2π, with y up (-1: not a loop). Each loop of a node goes to the
+// middle of the widest free angle between the other edges and loops of that node, so it does not cover an edge.
+// A node with nothing else takes its first loop at π/4, up and to the right. Only the nodes that have a loop collect
+// the directions of their edges: one loop in a large view must not cost an angle for each edge.
+function loopAngles(ends, x, y) {
+  const TAU = 2 * Math.PI, around = new Map(), out = new Array(ends.length).fill(-1)
+  for (const [a, b] of ends) if (a === b) around.set(a, [])
+  for (const [a, b] of ends) if (a !== b && (x[a] !== x[b] || y[a] !== y[b])) {
+    around.get(a)?.push((Math.atan2(y[b] - y[a], x[b] - x[a]) + TAU) % TAU)
+    around.get(b)?.push((Math.atan2(y[a] - y[b], x[a] - x[b]) + TAU) % TAU)
+  }
+  ends.forEach(([a, b], i) => {
+    if (a !== b) return
+    const dirs = around.get(a).sort((p, q) => p - q)
+    let best = Math.PI / 4, gap = -1
+    dirs.forEach((d, j) => {
+      const next = j + 1 < dirs.length ? dirs[j + 1] : dirs[0] + TAU
+      if (next - d > gap) { gap = next - d; best = (d + gap / 2) % TAU }
+    })
+    out[i] = best; dirs.push(best)
+  })
+  return out
+}
+// The alpha of a plain GL line, which multiplies the alpha of its vertices: a large view dims its lines.
+function lineAlpha(edges) { return edges > 50000 ? 0.25 : 0.5 }
+// The color of an edge with no color look, from the color of its node: a curve gets the final alpha of a line.
+function plainEdge(color, edges) { return [color[0], color[1], color[2], Math.round(color[3] * lineAlpha(edges))] }
+// A look from the server: [field, value] pairs of the fields that the agent set (store.mjs, LOOK).
+const lookMap = pairs => new Map(pairs ?? [])
+// The look of an item with no look: one empty map for all of them, so a large view builds no map for each.
+const NO_LOOK = new Map()
+// A color of a look: #rgb, #rrggbb or #rrggbbaa (the host checked it), as 4 bytes.
+function hex(c) {
+  let h = c.slice(1)
+  if (h.length === 3) h = [...h].map(d => d + d).join('')
+  const n = h.length === 8 ? h : h + 'ff'
+  return [0, 2, 4, 6].map(i => parseInt(n.slice(i, i + 2), 16))
+}
 const palette = new Map()
 function colorOf(label) {
   if (!palette.has(label)) {
@@ -116,32 +330,85 @@ async function show(url, id) {
   }
   if (id == null && failures === seen) stale = false
   const at = id ?? d.moved
-  if (at <= shownId) return
+  if (at < shownId) return
+  // A read of the move that the page shows draws nothing new, but it still updates the "!": another program can
+  // break the view after the first read. An answer of an older move changes nothing.
+  warn(d.warnings)
+  if (at === shownId) return
   shownId = at
   if (d.view === shownView && G.ids.length) return
   shownView = d.view
   draw(d, fitNext())
 }
+// The warnings of the drawn view: the view does not match its graph (store.mjs, mismatch), and the page draws what
+// it can. The screen shows only a "!": the agent has the details in the result of its run, and DevTools has them here.
+function warn(list = []) {
+  warnEl.hidden = !list.length
+  for (const w of list) console.warn(`quiver: ${w}`)
+}
 function draw(d, fit) {
   const n = d.nodes.length
   const x = new Float32Array(n), y = new Float32Array(n), col = new Uint8Array(n * 4), pos = new Float32Array(n * 2)
-  let placed = 0
+  // radius: -1 for a node with no radius, a point. It fills rr of CURVE_VS, a GPU buffer, which holds numbers only.
+  const radius = new Float32Array(n).fill(-1), names = new Array(n), colors = new Array(n)
+  const pts = new Uint32Array(n), disc = [], discC = []
+  let placed = 0, np = 0
   for (let i = 0; i < n; i++) {
-    let [, label, px, py] = d.nodes[i]
+    let [id, label, px, py, look] = d.nodes[i]
     // A node with no position goes on a spiral, so that it shows before view.layout runs.
     if (px == null || py == null) { const a = i * 2.39996, rr = 10 * Math.sqrt(i); px = rr * Math.cos(a); py = rr * Math.sin(a) } else placed++
     x[i] = px; y[i] = py; pos[2 * i] = px; pos[2 * i + 1] = py
-    const c = colorOf(label); col.set([c[0], c[1], c[2], 230], 4 * i)
+    const l = lookMap(look)
+    const c = l.has('color') ? hex(l.get('color')) : [...colorOf(label), 230]
+    col.set(c, 4 * i); colors[i] = c
+    names[i] = l.has('title') ? l.get('title') : id
+    if (l.has('radius')) { radius[i] = l.get('radius'); disc.push(px, py, radius[i]); discC.push(...c) } else pts[np++] = i
   }
-  const idx = new Uint32Array(d.edges.length * 2); let m = 0
-  for (const [a, b] of d.edges) if (a != null && b != null) { idx[m++] = a; idx[m++] = b }
+  // A plain edge alone between two points is a line in the colors of its two ends: a large view stays fast, and
+  // the points cover the ends of the line. An edge with a look, an edge that shares its two ends with another, a
+  // loop, and an edge to a disc are curves, which end off the rim of each node.
+  const ends = d.edges.filter(([a, b]) => a != null && b != null)
+  const looks = ends.map(e => e[4]?.length ? lookMap(e[4]) : NO_LOOK)
+  const shape = bends(ends.map(([a, b], i) => [a, b, Math.max(0, looks[i].get('width') ?? 0)]), n)
+  // The free angles of the loops need all edges of each node: skip that work in a view with no loop.
+  const loops = ends.some(([a, b]) => a === b) ? loopAngles(ends, x, y) : null
+  const idx = new Uint32Array(ends.length * 2), curve = [], curveS = [], curveRs = [], curveWs = [], curveC = [], titles = []; let m = 0
+  // The pairs of nodes with a curved edge between them, in both directions, for the marks of hidden edges (marks).
+  const pairs = new Map(), plain = v => plainEdge(colors[v], ends.length)
+  ends.forEach(([a, b, , , look], i) => {
+    const l = looks[i], [slot, room, n] = shape[i], loop = loops ? loops[i] : -1
+    if (!look?.length && n === 1 && a !== b && radius[a] < 0 && radius[b] < 0) { idx[m++] = a; idx[m++] = b; return }
+    // GPU buffers hold numbers only: loop (shape.w) is -1 for an edge that is not a loop, and rr is -1 for a point.
+    curve.push(x[a], y[a], x[b], y[b]); curveS.push(slot, n, room, loop); curveRs.push(radius[a], radius[b])
+    curveWs.push(l.has('width') ? l.get('width') : 0)
+    const c = l.has('color') ? hex(l.get('color')) : plain(a)
+    curveC.push(...c)
+    const ci = curveWs.length - 1
+    if (l.has('title')) titles.push([a, b, slot, n, room, loop, curveWs.at(-1), l.get('title'), ci])
+    if (a === b) return
+    const lo = Math.min(a, b), hi = Math.max(a, b), key = `${lo} ${hi}`
+    let pair = pairs.get(key); if (!pair) pairs.set(key, pair = { a: lo, b: hi, color: plain(lo), links: [] })
+    pair.links.push({ a, b, slot, n, room, color: c, look: l, ci })
+  })
   gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx.subarray(0, m), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ptBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, pts.subarray(0, np), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, discBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(disc), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, discCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(discC), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, curveBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(curve), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, curveShape); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(curveS), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, curveR); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(curveRs), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, curveW); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(curveWs), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, curveCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(curveC), gl.STATIC_DRAW)
   let b = [Infinity, Infinity, -Infinity, -Infinity]
-  for (let i = 0; i < n; i++) { b[0] = Math.min(b[0], x[i]); b[1] = Math.min(b[1], y[i]); b[2] = Math.max(b[2], x[i]); b[3] = Math.max(b[3], y[i]) }
+  // The bounds hold each disc whole, so a fit shows it.
+  for (let i = 0; i < n; i++) {
+    const r = Math.max(0, radius[i])
+    b[0] = Math.min(b[0], x[i] - r); b[1] = Math.min(b[1], y[i] - r); b[2] = Math.max(b[2], x[i] + r); b[3] = Math.max(b[3], y[i] + r)
+  }
   if (!n) b = [-1, -1, 1, 1]
-  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), x, y, edges: m / 2, bounds: b, placed }
+  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: m / 2 + curveWs.length, lines: m / 2, points: np, discs: disc.length / 3, curves: curveWs.length, bounds: b, placed }
   D = byId(d)
   drawMini()
   if (fit) { fitView(); hasFit = true; moved() }
@@ -164,6 +431,10 @@ const toScreen = (wx, wy) => [innerWidth / 2 + (wx - cam.x) * cam.k, innerHeight
 function human() { flying = null; moved() }
 
 // --- drawing
+// The size of a point in CSS px: it grows with the zoom, from 2 to 14.
+const pointSize = () => Math.max(2, Math.min(14, 0.6 * cam.k))
+// The radius of node v on the screen, in CSS px: a point has half its size.
+const rim = v => G.radius[v] < 0 ? pointSize() / 2 : G.radius[v] * cam.k
 let pending = false, frames = 0, fpsT = performance.now(), fps = 0
 function dirty() { if (!pending) { pending = true; requestAnimationFrame(frame) } }
 function frame(t) {
@@ -177,21 +448,79 @@ function frame(t) {
   }
   const dpr = devicePixelRatio, W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr)
   for (const c of [cv, tc]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H }
-  gl.viewport(0, 0, W, H); gl.clearColor(0.055, 0.06, 0.07, 1); gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.viewport(0, 0, W, H); gl.clearColor(...hex(BG).map(c => c / 255)); gl.clear(gl.COLOR_BUFFER_BIT)
   const sx = 2 * cam.k / innerWidth, sy = 2 * cam.k / innerHeight
-  gl.uniform2f(U.scale, sx, sy); gl.uniform2f(U.off, -cam.x * sx, -cam.y * sy)
+  // In order: lines, curves, discs, points, marks. A disc can be large, so a point on top of it stays visible, and
+  // a mark goes on top of the discs that overlap.
+  const size = pointSize() * dpr
+  const quads = (p, u, v, vertices, count) => {
+    if (!count) return
+    gl.useProgram(p); gl.uniform2f(u.scale, sx, sy); gl.uniform2f(u.off, -cam.x * sx, -cam.y * sy)
+    gl.uniform2f(u.px, 2 / W, 2 / H); gl.uniform1f(u.k, cam.k * dpr)
+    gl.uniform1f(u.dpr, dpr); if (u.pr) gl.uniform1f(u.pr, size / 2)
+    gl.bindVertexArray(v); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, vertices, count)
+  }
+  gl.useProgram(P); gl.uniform2f(U.scale, sx, sy); gl.uniform2f(U.off, -cam.x * sx, -cam.y * sy)
   gl.bindVertexArray(vao)
-  gl.uniform1i(U.round, 0); gl.uniform1f(U.alpha, G.edges > 50000 ? 0.25 : 0.5); gl.uniform1f(U.size, 1)
-  gl.drawElements(gl.LINES, G.edges * 2, gl.UNSIGNED_INT, 0)
-  const size = Math.max(2, Math.min(14, 0.6 * cam.k)) * dpr
+  gl.uniform1i(U.round, 0); gl.uniform1f(U.alpha, lineAlpha(G.edges)); gl.uniform1f(U.size, 1)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.drawElements(gl.LINES, G.lines * 2, gl.UNSIGNED_INT, 0)
+  // marks() fills the hide flags that the curve pass reads, so it runs first.
+  const ticks = marks()
+  quads(CP, CU, curveVao, 2 * (STEPS + 1), G.curves)
+  quads(DP, DU, discVao, 4, G.discs)
+  gl.useProgram(P); gl.bindVertexArray(vao)
   gl.uniform1i(U.round, size > 3 ? 1 : 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.size, size)
-  gl.drawArrays(gl.POINTS, 0, G.ids.length)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ptBuf); gl.drawElements(gl.POINTS, G.points, gl.UNSIGNED_INT, 0)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
+  // Each mark twice: wider in the background color (its halo), then in its own color.
+  gl.useProgram(TP); gl.uniform1f(TU.grow, HALO * dpr); gl.uniform4f(TU.over, ...hex(BG).map(c => c / 255)); quads(TP, TU, tickVao, 4, ticks)
+  gl.useProgram(TP); gl.uniform1f(TU.grow, 0); gl.uniform4f(TU.over, 0, 0, 0, 0); quads(TP, TU, tickVao, 4, ticks)
   gl.bindVertexArray(null)
   drawLabels(dpr)
   drawViewRect()
   frames++
   if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
   hudEl.textContent = `quiver: ${title()}${NAME && shownView == null ? '  (the name has no view)' : ''}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+}
+
+// The pairs of nodes that have hidden edges, each with those edges, in marked.list, their marks in the tick buffers,
+// and the hide flag of each curve in curveHide. Only this pass decides whether an edge hides, so at every moment an
+// edge is drawn or marked. It depends on the zoom and on the data, not on a pan (trimmed gets the centers in world
+// units times the zoom), so it runs again only when the zoom, the dpr or the data changes. It runs for each curved
+// edge, so its cost grows with the view: when the last pass took more than MARKS_FRAME_MS, a zoom keeps the last
+// result, and the pass runs again when the zoom has stopped for ZOOM_REST_MS. Until then, an edge can show short or a
+// mark can stay (plan 024, known limits).
+const MARKS_FRAME_MS = 4, ZOOM_REST_MS = 150
+let marksMs = 0, restK = null, restTimer = null, rested = false
+function marks() {
+  const dpr = devicePixelRatio
+  // The key is G, cam.k and dpr. The rim of a point uses pointSize(), so the key is right only while pointSize() depends on cam.k alone.
+  if (marked && marked.G === G && marked.dpr === dpr) {
+    if (marked.k === cam.k) return marked.list.length
+    if (marksMs > MARKS_FRAME_MS && !rested) {
+      // A frame of a pan has the same zoom: it does not move the end of the rest.
+      if (cam.k !== restK) { restK = cam.k; clearTimeout(restTimer); restTimer = setTimeout(() => { rested = true; dirty() }, ZOOM_REST_MS) }
+      return marked.list.length
+    }
+  }
+  clearTimeout(restTimer); restK = null; rested = false
+  const t0 = performance.now()
+  const list = [], ab = [], rr = [], col = [], hide = new Float32Array(G.curves), at = v => [G.x[v] * cam.k, G.y[v] * cam.k]
+  for (const p of G.pairs) {
+    const hidden = p.links.filter(e => trimmed(at(e.a), at(e.b), rim(e.a), rim(e.b), e.slot, e.n, e.room * cam.k).hidden)
+    if (!hidden.length) continue
+    for (const e of hidden) hide[e.ci] = 1
+    list.push({ p, hidden })
+    ab.push(G.x[p.a], G.y[p.a], G.x[p.b], G.y[p.b]); rr.push(G.radius[p.a], G.radius[p.b])
+    col.push(...(hidden.length === 1 ? hidden[0].color : p.color))
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, tickAb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ab), gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, tickR); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rr), gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, tickCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(col), gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, curveHide); gl.bufferData(gl.ARRAY_BUFFER, hide, gl.DYNAMIC_DRAW)
+  marked = { G, k: cam.k, dpr, list, hide }
+  marksMs = performance.now() - t0
+  return list.length
 }
 
 // Names when the view is close: all of them, when the view holds at most LABELS nodes.
@@ -208,7 +537,60 @@ function drawLabels(dpr) {
   }
   if (visible.length > 3 * LABELS) return
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
-  for (let k = 0; k < visible.length; k += 3) ctx.fillText(G.ids[visible[k]], visible[k + 1] + 6, visible[k + 2])
+  // Each label has a halo: a stroke in the background color under the text, so a light node or an edge under it
+  // does not hide it.
+  ctx.strokeStyle = BG; ctx.lineWidth = HALO; ctx.lineJoin = 'round'
+  const say = (text, x, y) => { ctx.strokeText(text, x, y); ctx.fillText(text, x, y) }
+  // A name goes right of its disc. The title of a node replaces its id.
+  for (let k = 0; k < visible.length; k += 3) {
+    const i = visible[k]
+    say(G.names[i], visible[k + 1] + Math.max(6, G.radius[i] * cam.k + 4), visible[k + 2])
+  }
+  // The title of an edge, at the middle of its curve, under the same rule as the names. A hidden edge (the flag of
+  // marks) has no curve: its title goes with the mark of its pair (below).
+  ctx.textAlign = 'center'
+  for (const [a, b, slot, n, room, loop, width, text, ci] of G.titles) {
+    if (marked?.hide[ci]) continue
+    let [px, py] = curveAt(a, b, slot, n, room, loop)
+    if (loop >= 0) {
+      // The middle of a loop is on its far side: the box of the title goes out past the stroke, by its own size
+      // along the direction of the loop.
+      const [nx, ny] = toScreen(G.x[a], G.y[a]), dx = px - nx, dy = py - ny, len = Math.hypot(dx, dy) || 1
+      const ux = dx / len, uy = dy / len, out = width * cam.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * 7
+      px += ux * out; py += uy * out
+    }
+    ctx.textBaseline = loop >= 0 ? 'middle' : 'alphabetic'
+    if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) say(text, px, py)
+  }
+  // Next to each mark: +N, the number of hidden edges between its two nodes in both directions, or the title of
+  // the edge when one edge hides and it has a title. The text goes past the upper end of the mark; for two nodes at
+  // one position, where the mark is horizontal, above it.
+  ctx.textBaseline = 'middle'
+  for (const { p, hidden } of marked?.list ?? []) {
+    const text = hidden.length === 1 && hidden[0].look.has('title') ? hidden[0].look.get('title') : `+${hidden.length}`
+    let [x, y, ux, uy] = markAt(toScreen(G.x[p.a], G.y[p.a]), toScreen(G.x[p.b], G.y[p.b]), rim(p.a), rim(p.b))
+    if (G.x[p.a] === G.x[p.b] && G.y[p.a] === G.y[p.b]) { ux = 0; uy = -1 } else if (uy > 0 || (uy === 0 && ux < 0)) { ux = -ux; uy = -uy }
+    const out = MARK / 2 + HALO + 2 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * 7
+    x += ux * out; y += uy * out
+    if (x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight) say(text, x, y)
+  }
+  ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic'
+}
+// The middle of the part of the curve of an edge that the page draws, in CSS px of the screen: the curve of CURVE_VS
+// (trimmed), in CSS px.
+function curveAt(a, b, slot, n, room, loop) {
+  const [ax, ay] = toScreen(G.x[a], G.y[a]), [bx, by] = toScreen(G.x[b], G.y[b])
+  // CURVE_VS has y up: the same math on -y, then back.
+  const A = [ax, -ay], B = [bx, -by]
+  if (loop < 0) {
+    const { p, t0, t1 } = trimmed(A, B, rim(a), rim(b), slot, n, room * cam.k)
+    const [x, y] = bez(p, (t0 + t1) / 2)
+    return [x, -y]
+  }
+  const r = rim(a), reach = (r + loopReachPx(r)) / 0.65
+  const at = q => [A[0] + reach * Math.cos(q), A[1] + reach * Math.sin(q)]
+  const [x, y] = bez([A, at(loop - Math.PI / 6), at(loop + Math.PI / 6), B], 0.5)
+  return [x, -y]
 }
 
 // --- minimap: the whole graph once per load, and the viewport rectangle each frame
@@ -223,7 +605,7 @@ function drawMini() {
   mctx.setTransform(dpr, 0, 0, dpr, 0, 0); mctx.clearRect(0, 0, MS, MS)
   const step = Math.max(1, Math.floor(G.ids.length / 50000))
   for (let i = 0; i < G.ids.length; i += step) {
-    const [mx, my] = miniXY(G.x[i], G.y[i]), c = colorOf(G.labels[i])
+    const [mx, my] = miniXY(G.x[i], G.y[i]), c = G.colors[i]
     mctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`; mctx.fillRect(mx, my, 1, 1)
   }
   miniImg = mctx.getImageData(0, 0, mc.width, mc.height)
@@ -303,7 +685,7 @@ function listen() {
       // The change applies only to the view that it starts from. Else (a missed event, a load in flight)
       // the page reads the whole view.
       // A page that showed no node fits the camera to the new nodes, as a full read does.
-      if (ev.change && D && ev.from === shownView) { shownId = id; shownView = ev.view; draw(applied(ev.change), fitNext()) }
+      if (ev.change && D && ev.from === shownView) { shownId = id; shownView = ev.view; warn(ev.warnings); draw(applied(ev.change), fitNext()) }
       else show(ev.view == null ? null : viewData(ev.view), id)
     } else if (ev.kind === 'fly') {
       let to = ev
@@ -318,7 +700,7 @@ function listen() {
 }
 // The view that the page shows, by id: the base of a change.
 function byId(d) {
-  return { nodes: new Map(d.nodes.map(v => [v[0], v])), edges: new Map(d.edges.map(([a, b, label, id]) => [id, [id, d.nodes[a][0], d.nodes[b][0], label]])) }
+  return { nodes: new Map(d.nodes.map(v => [v[0], v])), edges: new Map(d.edges.map(([a, b, label, id, look]) => [id, [id, d.nodes[a][0], d.nodes[b][0], label, look]])) }
 }
 // The view that a change gives, in the shape of /data: nodes by id, edges as two node indexes.
 function applied(c) {
@@ -329,7 +711,7 @@ function applied(c) {
   for (const e of c.edges) edges.set(e[0], e)
   const rows = [...nodes.values()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
   const index = new Map(rows.map((n, i) => [n[0], i]))
-  return { nodes: rows, edges: [...edges.values()].map(([id, src, tgt, label]) => [index.get(src), index.get(tgt), label, id]) }
+  return { nodes: rows, edges: [...edges.values()].map(([id, src, tgt, label, look]) => [index.get(src), index.get(tgt), label, id, look]) }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (NAME || stale)) again() })
 again().finally(listen)

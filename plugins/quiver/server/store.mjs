@@ -78,6 +78,8 @@ CREATE INDEX IF NOT EXISTS hom_edge_v1 ON hom_edge(hom, v1);
 -- A view: made by the commit "made", pinned to version "at" of its graph. Its rows never change.
 CREATE TABLE IF NOT EXISTS view (id INTEGER PRIMARY KEY AUTOINCREMENT, graph TEXT NOT NULL, at INTEGER NOT NULL, made INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS view_node (view INTEGER NOT NULL REFERENCES view(id), id TEXT NOT NULL, x REAL, y REAL, PRIMARY KEY (view, id)) WITHOUT ROWID;
+-- The look of an edge of a view (0.7). An edge of a view comes from its version, so only an edge with a look has a row.
+CREATE TABLE IF NOT EXISTS view_edge (view INTEGER NOT NULL REFERENCES view(id), id TEXT NOT NULL, look TEXT NOT NULL, PRIMARY KEY (view, id)) WITHOUT ROWID;
 -- A view name of a graph, with a validity interval as a node row.
 CREATE TABLE IF NOT EXISTS vname (
   graph TEXT NOT NULL, name TEXT NOT NULL, view INTEGER NOT NULL REFERENCES view(id), v0 INTEGER NOT NULL, v1 INTEGER,
@@ -194,12 +196,28 @@ function nullPropsRemoved(db, owner) {
   } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e }
 }
 
+// A look: the fields of the look of a node or an edge that the agent set, as [field, value] pairs in the
+// order of LOOK. A field with no pair uses the default of the page. A look with no pair is stored as no look.
+// Pairs and not an object with optional keys: no missing key means "no value" (dong3 CLAUDE.md).
+export const LOOK = { node: ['radius', 'color', 'title'], edge: ['width', 'color', 'title'] }
+const lookText = pairs => pairs.length ? JSON.stringify(pairs) : null
+const lookRows = text => text == null ? [] : JSON.parse(text)
+
+// 0.7 adds the look of a node to view_node. CREATE TABLE IF NOT EXISTS does not add a column to a table
+// of 0.6, so each open adds it once. Two opens can race: the second ALTER fails with a duplicate column.
+// It runs before the migrate branch of openStore, so also on a connection that only reads (a page): it writes only
+// on a store of 0.6, and the page connection opens after the session connection, which has added the column then.
+function lookColumn(db) {
+  if (db.prepare("SELECT 1 FROM pragma_table_info('view_node') WHERE name = 'look'").get()) return
+  try { db.exec('ALTER TABLE view_node ADD COLUMN look TEXT') } catch (e) { if (!/duplicate column/.test(e.message)) throw e }
+}
+
 // The change from one drawn view to another, for a page that shows the first ({nodes, edges} of drawView):
 // the nodes that are new or changed and the ids of the nodes that went; the same for the edges, as
-// [id, src, tgt, label]. The page applies it in place (page.html, applied).
+// [id, src, tgt, label, look]. A change of a look only is a change. The page applies it in place (page.html, applied).
 export function drawChange(da, db) {
   const nodeKey = n => JSON.stringify(n)
-  const edgeRows = d => new Map(d.edges.map(([i, j, label, id]) => [id, [id, d.nodes[i][0], d.nodes[j][0], label]]))
+  const edgeRows = d => new Map(d.edges.map(([i, j, label, id, look]) => [id, [id, d.nodes[i][0], d.nodes[j][0], label, look]]))
   const na = new Map(da.nodes.map(n => [n[0], nodeKey(n)])), nb = new Set(db.nodes.map(n => n[0]))
   const ea = edgeRows(da), eb = edgeRows(db)
   return {
@@ -221,6 +239,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     // A task of another session holds the write lock of the file: wait for it, up to the timeout.
     db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;')
     db.exec(SCHEMA)
+    lookColumn(db)
     if (migrate) {
       if (from) copyOld(db, from, owner)
       viewsFromPositions(db, owner)
@@ -478,6 +497,15 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       const gone = q(`SELECT vn.id FROM view_node vn JOIN view w ON w.id = vn.view WHERE vn.view = ? AND w.at = ?
         AND NOT EXISTS (SELECT 1 FROM node n WHERE n.graph = w.graph AND n.id = vn.id AND n.v1 IS NULL) ORDER BY 1 LIMIT 5`).all(w, v).map(r => JSON.stringify(r.id))
       if (gone.length) errors.push(`view ${w} has nodes that its version does not have: ${gone.join(', ')}`)
+      // The same for an edge look: a look whose edge is gone is listed by view.edgeLooks and drawn by no page.
+      const lost = q(`SELECT ve.id FROM view_edge ve JOIN view w ON w.id = ve.view WHERE ve.view = ? AND w.at = ?
+        AND NOT EXISTS (SELECT 1 FROM edge e WHERE e.graph = w.graph AND e.id = ve.id AND e.v1 IS NULL) ORDER BY 1 LIMIT 5`).all(w, v).map(r => JSON.stringify(r.id))
+      if (lost.length) errors.push(`view ${w} has looks of edges that its version does not have: ${lost.join(', ')}`)
+      // A later write can also replace the edge with one of the same id and an end outside the view.
+      const out = q(`SELECT ve.id FROM view_edge ve JOIN view w ON w.id = ve.view JOIN edge e ON e.graph = w.graph AND e.id = ve.id AND e.v1 IS NULL
+        WHERE ve.view = ? AND w.at = ? AND (NOT EXISTS (SELECT 1 FROM view_node m WHERE m.view = ve.view AND m.id = e.src) OR NOT EXISTS (SELECT 1 FROM view_node m WHERE m.view = ve.view AND m.id = e.tgt))
+        ORDER BY 1 LIMIT 5`).all(w, v).map(r => JSON.stringify(r.id))
+      if (out.length) errors.push(`view ${w} has looks of edges with an end outside the view: ${out.join(', ')}`)
     }
     if (errors.length) {
       rollback()
@@ -657,8 +685,11 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     dropName(graph, nm) { writing(name('a graph id', graph)); keep('nameView', graph, [[viewName(nm), null]]) },
     // ids: the nodes of the view (all nodes of the version when left out). version: the version to pin to;
     // with none, the view is pinned to the newest version of the graph. positions: [[id, x, y]].
+    // looks: [[node id, look]]. edges: [[edge id, look]], each an edge of the version with its two ends in
+    // the view, else an error. carried: [[edge id, look]] from an older view: an edge that is not in this
+    // view loses its look with no error, as a node that the newest version removed leaves a view.
     // A view claims nothing: no other session can change it.
-    makeView(graph, { ids, version, positions = [] } = {}) {
+    makeView(graph, { ids, version, positions = [], looks = [], edges = [], carried = [] } = {}) {
       name('a graph id', graph)
       if (!open.length) throw new Error('a write must run in a task')
       if (version != null && (!Number.isInteger(version) || version < 1 || version > v)) throw new Error(`version must be an earlier version: ${JSON.stringify(version)}`)
@@ -681,15 +712,58 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`position of node ${JSON.stringify(id)} must be two finite numbers`)
         pos.set(id, [x, y])
       }
+      const look = new Map()
+      for (const [id, l] of looks) {
+        if (!inView.has(id)) throw new Error(`look of node ${JSON.stringify(id)}, which is not in the view`)
+        look.set(id, l)
+      }
+      // An edge of the view: an edge of its version whose two ends are in the view (temp.ids holds the ids).
+      const [we, ae] = at(version ?? null, 'e.')
+      const among = q(`SELECT 1 FROM edge e WHERE e.graph = ? AND e.id = ? AND ${we} AND e.src IN (SELECT id FROM temp.ids) AND e.tgt IN (SELECT id FROM temp.ids)`)
+      const edgeLook = new Map()
+      for (const [id, l] of carried) if (among.get(graph, key('an edge id', id), ...ae)) edgeLook.set(id, l)
+      for (const [id, l] of edges) {
+        if (!among.get(graph, key('an edge id', id), ...ae)) throw new Error(`look of edge ${JSON.stringify(id)}, which is not in the view: the view shows an edge of its version whose two ends are in it`)
+        edgeLook.set(id, l)
+      }
       // As a hom: a task that did not write the graph yet pins the view to the head of the graph, a version
       // that g.history(graph) lists. The content is the same as at the version of this task.
       const pin = version ?? (written.has(graph) ? v : headOf(graph))
       const id = Number(q('INSERT INTO view (graph, at, made) VALUES (?, ?, ?)').run(graph, pin, v).lastInsertRowid)
-      const ins = q('INSERT OR IGNORE INTO view_node (view, id, x, y) VALUES (?, ?, ?, ?)')
-      for (const n of ids) { const p = pos.get(n); ins.run(id, n, p?.[0] ?? null, p?.[1] ?? null) }
+      const ins = q('INSERT OR IGNORE INTO view_node (view, id, x, y, look) VALUES (?, ?, ?, ?, ?)')
+      for (const n of ids) { const p = pos.get(n); ins.run(id, n, p?.[0] ?? null, p?.[1] ?? null, lookText(look.get(n) ?? [])) }
+      const insEdge = q('INSERT INTO view_edge (view, id, look) VALUES (?, ?, ?)')
+      for (const [e, l] of edgeLook) if (l.length) insEdge.run(id, e, lookText(l))
       views.add(id)
       return id
     },
+  }
+
+  // The ways in which a view does not match its version: [] when it matches. The writes keep the rules (commit),
+  // so a mismatch comes from a store that an older version or another program wrote. A read gives a warning,
+  // not an error, so that the agent and the user can decide what to do. A row of an id at a version has no
+  // index: a NOT EXISTS on it scanned the graph for each node of the view (spike, 2026-12-12). So each id is
+  // first looked up in the head (node_head, edge_head), and only the ids that the head does not give are looked
+  // for in the rows that ended after the version (node_v1, edge_v1): a view of the newest version reads no history.
+  function mismatch(w) {
+    const { graph: g, at } = viewRow(w)
+    const say = (what, ids) => ids.length ? [`view ${w} does not match version ${at} of graph ${g}: it has ${what}: ${ids.slice(0, 5).map(i => JSON.stringify(i)).join(', ')}`] : []
+    const endedOf = (table, cols, inView) => new Map(q(`SELECT ${cols} FROM ${table} WHERE graph = ? AND v1 > ? AND v0 <= ? AND id IN (SELECT id FROM ${inView} WHERE view = ?)`).all(g, at, at, w).map(r => [r.id, r]))
+    let nodes = q(`SELECT vn.id FROM view_node vn WHERE vn.view = ?
+      AND NOT EXISTS (SELECT 1 FROM node n WHERE n.graph = ? AND n.id = vn.id AND n.v1 IS NULL AND n.v0 <= ?) ORDER BY 1`).all(w, g, at).map(r => r.id)
+    if (nodes.length) { const ended = endedOf('node', 'id', 'view_node'); nodes = nodes.filter(id => !ended.has(id)) }
+    const looked = q('SELECT ve.id, e.src, e.tgt FROM view_edge ve LEFT JOIN edge e ON e.graph = ? AND e.id = ve.id AND e.v1 IS NULL AND e.v0 <= ? WHERE ve.view = ? ORDER BY ve.id').all(g, at, w)
+    const ended = looked.some(r => r.src == null) ? endedOf('edge', 'id, src, tgt', 'view_edge') : new Map()
+    // One read of the ids, not one lookup for each look: 100k lookups took about 1 s.
+    const inView = looked.length ? new Set(q('SELECT id FROM view_node WHERE view = ?').all(w).map(r => r.id)) : null
+    const gone = [], out = []
+    for (const r of looked) {
+      const e = r.src != null ? r : ended.get(r.id)
+      if (!e) gone.push(r.id)
+      else if (!inView.has(e.src) || !inView.has(e.tgt)) out.push(r.id)
+    }
+    return [...say('nodes that the version does not have', nodes), ...say('looks of edges that the version does not have', gone),
+      ...say('looks of edges with an end outside the view', out)]
   }
 
   return {
@@ -738,6 +812,18 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       viewId(w); flush(); viewRow(w)
       return q('SELECT id, x, y FROM view_node WHERE view = ? ORDER BY id LIMIT ? OFFSET ?').all(w, ...page(opts)).map(r => [r.id, r.x, r.y])
     },
+    // The nodes of a view that have a look: [[id, look]].
+    viewNodeLooks(w, opts) {
+      viewId(w); flush(); viewRow(w)
+      return q('SELECT id, look FROM view_node WHERE view = ? AND look IS NOT NULL ORDER BY id LIMIT ? OFFSET ?').all(w, ...page(opts)).map(r => [r.id, lookRows(r.look)])
+    },
+    // The edges of a view that have a look: [[id, look]].
+    viewEdgeLooks(w, opts) {
+      viewId(w); flush(); viewRow(w)
+      return q('SELECT id, look FROM view_edge WHERE view = ? ORDER BY id LIMIT ? OFFSET ?').all(w, ...page(opts)).map(r => [r.id, lookRows(r.look)])
+    },
+    // The warnings of a view that does not match its version (mismatch): [] when it matches.
+    viewProblems(w) { viewId(w); flush(); return mismatch(w) },
     // The view that a name points to, or null. version: an older version of the graph.
     viewOf(graph, nm, opts = {}) {
       name('a graph id', graph); viewName(nm); flush()
@@ -752,25 +838,32 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       const r = q('SELECT view, v0, v1 FROM vname WHERE graph = ? AND name = ? ORDER BY v0 DESC LIMIT 1').get(name('a graph id', graph), viewName(nm))
       return !r ? null : r.v1 == null ? { view: r.view, moved: r.v0 } : { view: null, moved: r.v1 }
     },
-    // For the page: the nodes of a view with their first label and position, and the edges of its version
-    // whose two ends are in the view, as two node indexes. One read transaction for the three reads.
-    drawView(w) {
+    // For the page: the nodes of a view with their first label, position and look, and the edges of its version
+    // whose two ends are in the view, as two node indexes, with their looks. One read transaction for the reads.
+    // warnings: the mismatch of the view and its version. The page draws what it can and shows the warnings.
+    // check: false skips mismatch, and gives no warnings key: for a view that is drawn only to compare, as the
+    // old view of a change. Do not cache the warnings of a view: another program can break it later.
+    drawView(w, { check = true } = {}) {
       viewId(w); flush()
       const own = !db.isTransaction
       if (own) db.exec('BEGIN')
-      let row, nodes, edges
+      let row, nodes, edges, warnings
       try {
+        if (check) warnings = mismatch(w)
         row = viewRow(w)
         const [wn, an] = at(row.at, 'n.'), [we, ae] = at(row.at, 'e.')
-        nodes = q(`SELECT vn.id, n.labels, vn.x, vn.y FROM view_node vn JOIN node n ON n.graph = ? AND n.id = vn.id AND ${wn} WHERE vn.view = ? ORDER BY vn.id`).all(row.graph, ...an, w)
-        edges = q(`SELECT e.id, e.src, e.tgt, e.label FROM edge e WHERE e.graph = ? AND ${we}
-          AND e.src IN (SELECT id FROM view_node WHERE view = ?) AND e.tgt IN (SELECT id FROM view_node WHERE view = ?) ORDER BY e.id`).all(row.graph, ...ae, w, w)
+        nodes = q(`SELECT vn.id, n.labels, vn.x, vn.y, vn.look FROM view_node vn JOIN node n ON n.graph = ? AND n.id = vn.id AND ${wn} WHERE vn.view = ? ORDER BY vn.id`).all(row.graph, ...an, w)
+        edges = q(`SELECT e.id, e.src, e.tgt, e.label, ve.look FROM edge e LEFT JOIN view_edge ve ON ve.view = ? AND ve.id = e.id WHERE e.graph = ? AND ${we}
+          AND e.src IN (SELECT id FROM view_node WHERE view = ?) AND e.tgt IN (SELECT id FROM view_node WHERE view = ?) ORDER BY e.id`).all(w, row.graph, ...ae, w, w)
       } finally { if (own) db.exec('COMMIT') }
       const index = new Map(nodes.map((n, i) => [n.id, i]))
       return {
         view: row.id, graph: row.graph, version: row.at,
-        nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y]),
-        edges: edges.map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id]),
+        nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y, lookRows(n.look)]),
+        // An end in view_node that the version does not have is not drawn, so its edge is not either. mismatch
+        // names that node in warnings. Else the page and drawChange read a node that is not there.
+        edges: edges.filter(e => index.has(e.src) && index.has(e.tgt)).map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id, lookRows(e.look)]),
+        ...check ? { warnings } : {},
       }
     },
     homs: read(() => q('SELECT id, dom, cod FROM hom WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id, dom: r.dom, cod: r.cod }))),

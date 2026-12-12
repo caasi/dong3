@@ -69,13 +69,18 @@ function caughtUp(graph, p) {
   const h = reader().nameHead(graph, p.name)
   if (!h || h.moved <= p.sent) return
   const event = { kind: 'moved', view: h.view, id: h.moved, from: p.view }
-  if (p.view != null && h.view != null) event.change = change(p.view, h.view)
+  if (p.view != null && h.view != null) {
+    const [c, warnings] = change(p.view, h.view)
+    event.change = c
+    if (warnings.length) event.warnings = warnings
+  }
   write(p.res, event, h.moved); p.sent = h.moved; p.view = h.view
 }
 // The change from view a to view b: the nodes that are new or that changed ([id, label, x, y]), the ids
 // of the nodes that went, the edges that are new or that changed ([id, src, tgt, label]), and the ids of
-// the edges that went.
-const change = (a, b) => drawChange(reader().drawView(a), reader().drawView(b))
+// the edges that went. With the change, the warnings of view b (store.mjs, drawView). View a is drawn only to
+// compare, so its check is skipped: the check reads the whole view (plan 024 gives the cost).
+const change = (a, b) => { const to = reader().drawView(b); return [drawChange(reader().drawView(a, { check: false }), to), to.warnings] }
 // The open pages of a graph in this session, for view.pages.
 const pagesOf = graph => [...listeners.get(graph) ?? []].map(p => ({ name: p.name, view: p.view }))
 
@@ -157,7 +162,7 @@ async function handle(req, res) {
     if (view != null) d = { ...reader().drawView(view), moved: 0 }
     else {
       const h = reader().nameHead(graph, name)
-      d = h?.view != null ? { ...reader().drawView(h.view), moved: h.moved } : { view: null, graph, nodes: [], edges: [], moved: h?.moved ?? 0 }
+      d = h?.view != null ? { ...reader().drawView(h.view), moved: h.moved } : { view: null, graph, nodes: [], edges: [], warnings: [], moved: h?.moved ?? 0 }
     }
     res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(d))
   } else if (route === 'GET /events') {
@@ -406,10 +411,13 @@ const RESULT_MAX = 20000
 const RUN_MS = 120000  // the deadline of a run: the sandbox and the host ops that loop (view.layout)
 
 // A failed run has the same keys each time. They come before logs, because a long result is cut at its end.
+// warnings: only when a read found a view that does not match its graph (ops.mjs, checkView). They come before
+// logs, and in a successful run also before result: the run that reads a large broken view has a long result.
 // The error is cut before the JSON: a long error (a long key, a long id) must not push committed out of the cut.
 const ERROR_MAX = 2000
 const cut = e => e.length > ERROR_MAX ? `${e.slice(0, ERROR_MAX)} ... (cut at ${ERROR_MAX} characters)` : e
-const failed = (error, committed = [], rolledBack = [], logs = []) => ({ error: cut(error), committed, rolledBack, logs })
+const warned = warnings => warnings.length ? { warnings } : {}
+const failed = (error, committed = [], rolledBack = [], logs = [], warnings = []) => ({ error: cut(error), committed, rolledBack, ...warned(warnings), logs })
 
 async function run(code, lang) {
   // The type check comes before the store: a type error must leave no trace.
@@ -418,7 +426,8 @@ async function run(code, lang) {
   // The open can fail: the file is locked for longer than the busy timeout (the migration waits for the lock), or not a store.
   let s
   try { s = db() } catch (e) { return { text: JSON.stringify(failed(`the store did not open (the run did not start): ${e.message}`), null, 1), error: true } }
-  const ops = makeOps(s, { fly, pages: pagesOf, viewport: graph => viewports.has(graph) ? some(viewports.get(graph)) : none }, { until: Date.now() + RUN_MS })
+  const warnings = []
+  const ops = makeOps(s, { fly, pages: pagesOf, viewport: graph => viewports.has(graph) ? some(viewports.get(graph)) : none }, { until: Date.now() + RUN_MS, warn: w => warnings.push(w) })
   const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
   const since = s.lastCommit()
   // runCode can throw after the run: QuickJS aborted at dispose when the code changed a built-in prototype.
@@ -426,7 +435,7 @@ async function run(code, lang) {
   try { ran = await runCode(js ?? code, ops, abort, { totalMs: RUN_MS, wrapped: js !== undefined }) }
   catch (e) { ran = { error: `the sandbox failed: ${e.message}`, logs: [], rolledBack: abort() } }
   // A task that committed before the error stays: say so, or a run again writes it twice.
-  const out = 'error' in ran ? failed(ran.error, s.commitsSince(since), ran.rolledBack, ran.logs) : ran
+  const out = 'error' in ran ? failed(ran.error, s.commitsSince(since), ran.rolledBack, ran.logs, warnings) : { ...warned(warnings), result: ran.result, logs: ran.logs }
   notify()
   let text = JSON.stringify(out, null, 1)
   if (text.length > RESULT_MAX) text = `${text.slice(0, RESULT_MAX)}\n... (cut at ${RESULT_MAX} characters: read less, with limit and offset)`
