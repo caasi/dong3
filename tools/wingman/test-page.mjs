@@ -12,6 +12,10 @@
 // - the PTT key: a tap switches push-to-talk on and off, a hold in push-to-talk talks, and Space and the key do not end
 //   the utterance of the other;
 // - the log puts the newest message at the bottom; the meter lights its bars from the levels.
+// - the lamps of the ASR and the TTS backend (#176): the class and the label of each lamp follow the ready event; the
+//   display shows the id and each message in turn while a lamp is not up, and a new message at once; the meter dims
+//   while the ASR is not up, and an utterance still starts (also with PTT); the DONE cue plays only when the ASR
+//   becomes up after it was not.
 // The page runs with &debug, so the small lines of a loss and a recovery show. The test does not check that a page
 // without &debug hides them.
 // The time constants of the page are made shorter here, so the test runs in about 2 s.
@@ -27,7 +31,10 @@ let src = /<script>\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'))[1]
 // The server puts the stream setting in the page (#169). Pieces of 100 ms keep the test short.
 assert.match(src, /const STREAM=\{\{STREAM\}\};/, 'page.html takes the stream setting from the server')
 src = src.replace('{{STREAM}}', '{"tag":"on","pieceMs":100}')
-for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80], ['PIECE_WAIT_MS', 150]]) {
+// The server also puts the ready state of the backends in the page (#176). Here both are up.
+assert.match(src, /const READY=\{\{READY\}\};/, 'page.html takes the ready state from the server')
+src = src.replace('{{READY}}', '{"asr":{"tag":"up"},"tts":{"tag":"up"}}')
+for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80], ['PIECE_WAIT_MS', 150], ['SID_MS', 120], ['SCROLL_MS', 30]]) {
   const re = new RegExp(`\\b${name}=\\d+`)
   assert.match(src, re, `page.html defines ${name}`)
   src = src.replace(re, `${name}=${ms}`)
@@ -121,7 +128,7 @@ const audioContexts = []
 let es
 const ctx = {
   log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(),
-  talk: Object.assign(target(false), { parentNode: keyRow }), check: target(true), half: target(false), meter: Object.assign(el(), { before: x => beforeMeter.push(x) }), awake: target(false), sid: el(), sname: el(),
+  talk: Object.assign(target(false), { parentNode: keyRow }), check: target(true), half: target(false), meter: Object.assign(el(), { before: x => beforeMeter.push(x) }), awake: target(false), sid: el(), sname: el(), lampasr: target(), lamptts: target(),
   menu: Object.assign(target(), { hidden: true }), menukey: target(false), pastekey: target(false), dropbox: Object.assign(target(), { hidden: true }),
   left: target(false), right: target(false), newest: Object.assign(target(), { hidden: true }),
   document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
@@ -374,6 +381,69 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   ctx.streamFeed(new Array(10).fill(0)); await sleep(50)
   assert.equal(sent.filter(r => r.p.get('cancel')).length, 1, 'a dropped utterance with no piece sends no cancel')
   console.log('ok: a short utterance sends a WAV only, and a dropped utterance cancels its stream')
+
+  // The lamps and the display (#176). The page starts from the state that the server put in it: both up.
+  const run = code => vm.runInContext(code, ctx), pageBody = ctx.document.body
+  const shows = text => ctx.sid.innerHTML === [...text].map(ctx.digit).join('')
+  cues.length = 0
+  assert.ok(ctx.lampasr.className === 'lamp up' && ctx.lamptts.className === 'lamp up', 'the lamps show the state in the page')
+  assert.equal(run('pttStart("test")'), true, 'the ASR is up in the page: push-to-talk starts an utterance')
+  run('utt=null')
+  send({ kind: 'ready', asr: { tag: 'off' }, tts: { tag: 'starting' } })
+  assert.equal(ctx.lampasr.className, 'lamp off')
+  assert.equal(ctx.lamptts.className, 'lamp starting')
+  assert.equal(ctx.lampasr.getAttribute('aria-label'), 'Speech recognition: waiting to start')
+  assert.equal(ctx.lamptts.getAttribute('aria-label'), 'Speech output: loading')
+  assert.ok(pageBody.classList.contains('asrwait'), 'the meter dims while the ASR is not up')
+  // The lamp informs and does not block: an utterance before the ASR is up goes to the server, which answers with
+  // an error line and ALERT. A probe that is wrong then costs a wrong lamp, not lost words.
+  assert.equal(run('pttStart("test")'), true, 'push-to-talk starts an utterance while the ASR is not up')
+  run('utt=null; status("")')
+  assert.ok(shows('ttS LoAd'), 'a new message shows at once, not at the next turn of the display')
+  // The display: each message and the id in turn, every SID_MS.
+  const seen = new Set()
+  for (const end = Date.now() + 1200; Date.now() < end; await sleep(20)) for (const t of ['ttS LoAd', 'ASr LoAd']) if (shows(t)) seen.add(t)
+  assert.ok(seen.has('ttS LoAd') && seen.has('ASr LoAd'), `the display shows both messages in turn: ${[...seen]}`)
+  send({ kind: 'ready', asr: { tag: 'failed' }, tts: { tag: 'failed' } })
+  assert.equal(ctx.lampasr.className, 'lamp failed')
+  assert.ok(shows('ttS FAIL'), 'the changed message shows at once')
+  const failed = new Set()
+  for (const end = Date.now() + 1200; Date.now() < end; await sleep(20)) for (const t of ['ttS FAIL', 'ASr FAIL', 'C04EED29']) if (shows(t)) failed.add(t)
+  assert.deepEqual([...failed].sort(), ['ASr FAIL', 'C04EED29', 'ttS FAIL'], 'the display shows the id and the two FAIL messages')
+  assert.deepEqual(cues, [], 'no DONE cue while the ASR is not up')
+  // The ASR comes up after the page showed it not up: DONE once, the meter is bright, utterances start.
+  send({ kind: 'ready', asr: { tag: 'up' }, tts: { tag: 'up' } })
+  assert.deepEqual(cues, ['DONE'], 'the ASR becomes up: DONE plays once')
+  assert.ok(!pageBody.classList.contains('asrwait'))
+  assert.equal(ctx.lampasr.className, 'lamp up')
+  assert.ok(shows('C04EED29'), 'both up: the display shows the id')
+  await sleep(300)
+  assert.ok(shows('C04EED29'), 'both up: the id stays still')
+  assert.equal(run('pttStart("test")'), true, 'the ASR is up: push-to-talk starts an utterance')
+  run('utt=null; status("")')
+  send({ kind: 'ready', asr: { tag: 'up' }, tts: { tag: 'up' } })
+  assert.deepEqual(cues, ['DONE'], 'a message that keeps the ASR up plays no cue')
+  // Only the TTS is not up: the display shows its message, and an utterance starts.
+  send({ kind: 'ready', asr: { tag: 'up' }, tts: { tag: 'starting' } })
+  assert.equal(run('pttStart("test")'), true, 'a TTS that is not up does not block the utterance')
+  run('utt=null; status("")')
+  // A message longer than the 8 digits scrolls one time, as on a pager: its first 8 letters, one step left at a time
+  // to its last 8 letters, then the next message. The test makes one message longer; every frame drawn is recorded.
+  run("SID_MESSAGES.tts.failed='ttS FAILEd'")
+  const frames = [], drawn = Object.getOwnPropertyDescriptor(ctx.sid, 'innerHTML') ?? { value: ctx.sid.innerHTML }
+  let html = drawn.value
+  Object.defineProperty(ctx.sid, 'innerHTML', { get: () => html, set: v => { html = v; frames.push(v) }, configurable: true })
+  const text = h => ['ttS FAIL', 'tS FAILE', 'S FAILEd', 'ASr FAIL', 'C04EED29'].find(t => h === [...t].map(ctx.digit).join('')) ?? '?'
+  send({ kind: 'ready', asr: { tag: 'failed' }, tts: { tag: 'failed' } })
+  await sleep(120 * 5 + 30 * 2 + 200)
+  const order = frames.map(text).filter((t, i, a) => t !== a[i - 1])
+  assert.deepEqual(order.slice(0, 5), ['ttS FAIL', 'tS FAILE', 'S FAILEd', 'ASr FAIL', 'C04EED29'],
+    `a long message scrolls one time, then the next message shows: ${order}`)
+  assert.equal(order[5], 'ttS FAIL', `the next turn starts the long message from its first 8 letters: ${order}`)
+  send({ kind: 'ready', asr: { tag: 'up' }, tts: { tag: 'up' } })
+  run("SID_MESSAGES.tts.failed='ttS FAIL'")
+  cues.length = 0
+  console.log('ok: the lamps follow the ready event; the display rotates, and a long message scrolls one time; an utterance starts while the ASR is not up; DONE only on the change to up')
 
   // The PTT key (#115): one key with two modes. A tap switches push-to-talk on and off; in push-to-talk, a hold talks.
   // A phone has no Space key, so the key is how a phone uses push-to-talk (#120).
@@ -813,6 +883,7 @@ globalThis.__api={pump,bargeIn,unmute(){muted=false}};`, A)
   assert.equal(burstLines().length, 4, 'the barge-in line, then one line for the audio dropped while muted')
   assert.match(burstLines()[3], /dropped while muted 1\.00 s, gaps 0 \[\]/, 'audio in flight after a barge-in gives no false gap')
   console.log('ok: the &debug burst line reports a stall and a barge-in, and nothing for a burst that plays to its end')
+
 }
 process.exit(0)  // the page tries to connect forever
 

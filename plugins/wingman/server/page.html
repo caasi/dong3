@@ -45,6 +45,17 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
     max(calc(var(--s3) + env(safe-area-inset-left,0px)),(100% - 32em)/2)}
 #sname{flex:none;font-size:.7rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   text-align:right;padding-inline:var(--s1);margin-top:calc(var(--s1) - var(--s2))}  /* the name under the id, its frequency: one block, right edges level, nearer the meter than the keys */
+/* The lamps of the two backends, left of the session name: the whole icon is the lamp. off is dark, starting breathes
+   amber (the opacity never goes below .45: a darker icon would read as off), failed is red, up is lit with its glow. */
+#srow{flex:none;display:flex;align-items:center;gap:var(--s2);margin-top:calc(var(--s1) - var(--s2));padding-inline:var(--s1)}
+#srow #sname{flex:1;min-width:0;margin:0;padding:0}
+.lamp{flex:none;display:inline-flex;font-size:.7rem;forced-color-adjust:none}  /* the state is the colour: keep it in forced colours */
+.lamp svg{width:1em;height:1em;fill:none;stroke:var(--led-off);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.lamp.starting svg{stroke:var(--amber);filter:drop-shadow(0 0 3px rgb(255 182 39/.6));animation:breathe 1.6s ease-in-out infinite alternate}
+.lamp.failed svg{stroke:var(--error);filter:drop-shadow(0 0 3px rgb(255 107 94/.6))}
+.lamp.up svg{stroke:var(--hud);filter:drop-shadow(0 0 3px var(--hud))}
+@keyframes breathe{from{opacity:1}to{opacity:.45}}
+@media (prefers-reduced-motion:reduce){.lamp.starting svg{animation:none}}
 /* The meter: horizontal bars stacked from the bottom; their right edges make one curve, so a level is a ramp that grows
    upward. The owner's level is bright and in front, the agent's level (the TTS output) dim and behind. JS sets the class
    of each bar (a b element) and the shape of its i element.
@@ -79,7 +90,7 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
 #tapmsg{display:none;font-size:min(74cqi / 12 / .65,40cqb);letter-spacing:.08em;animation:blink 1s steps(1,end) infinite}
 body.asleep #tapmsg{display:block}
 body.asleep #sid{display:none}
-body.asleep #meter>b{opacity:.35}
+body.asleep #meter>b,body.asrwait #meter>b{opacity:.35}
 /* The first touch only wakes the page: a layer over all of it takes the touch, so the touch does not also press a key.
    Some browsers send no pointer event for a touch on a disabled key. */
 #waker{display:none;position:fixed;inset:0;z-index:9;background:transparent;border:0;min-height:0;padding:0}
@@ -263,7 +274,11 @@ hr{border:0;border-top:1px solid var(--line)}
 </main>
 <footer id=codec aria-labelledby=sname>
 <div id=meter><span id=st role=status></span><span id=sid></span><span id=tapmsg aria-hidden=true>TAP TO START</span></div>
+<div id=srow>
+<span class=lamp id=lampasr role=img><svg viewBox="0 0 24 24" aria-hidden=true><rect x=9 y=3 width=6 height=11 rx=3 /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg></span>
+<span class=lamp id=lamptts role=img><svg viewBox="0 0 24 24" aria-hidden=true><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg></span>
 <div id=sname>{{NAME}}</div>
+</div>
 <div class=keys>
 <button type=button id=talk aria-pressed=false title="Tap: push-to-talk on or off. In push-to-talk, hold to talk (or hold Space).">PTT</button>
 <button type=button id=awake aria-pressed=false title="Keep the screen on, for a phone in a bag. Hold for 1.5 s to end.">LOCK<small>HOLD TO END</small><span class=fill aria-hidden=true>LOCK<small>HOLD TO END</small></span></button>
@@ -383,6 +398,7 @@ function partialEnd(m){ if(partials.has(m.id)) partials.get(m.id).line.remove();
 es.onmessage=e=>{const m=JSON.parse(e.data);
   if(m.kind==='end'){ ended(); return }
   if(m.kind==='title'){ document.title=m.title+' - wingman'; sname.textContent=m.title; return }
+  if(m.kind==='ready'){ setReady(m); return }
   if(m.kind==='partial'){ partial(m); return }
   if(m.kind==='partial-end'){ partialEnd(m); return }
   if(m.kind==='paste-clear'){ if(paste.value===m.text) paste.value='';
@@ -628,7 +644,9 @@ function drawMeter(you,agent,gate){ const u=toBars(you), a=toBars(agent), g=gate
 // A segment is a hexagon with pointed ends, W thick, in a 10 x 16 box, with a dark gap between two segments that meet.
 const SEGS={a:[1,1,9,1],b:[9,1,9,8],c:[9,8,9,15],d:[1,15,9,15],e:[1,8,1,15],f:[1,1,1,8],g:[1,8,9,8]},
   DIGITS={0:'abcdef',1:'bc',2:'abdeg',3:'abcdg',4:'bcfg',5:'acdfg',6:'acdefg',7:'abc',8:'abcdefg',9:'abcdfg',
-    A:'abcefg',B:'cdefg',C:'adef',D:'bcdeg',E:'adefg',F:'aefg'};
+    A:'abcefg',B:'cdefg',C:'adef',D:'bcdeg',E:'adefg',F:'aefg',
+    // letters for the status messages of the display, and a blank (see SID_MESSAGES)
+    L:'def',o:'cdeg',r:'eg',t:'defg',S:'acdfg',d:'bcdeg',I:'ef',' ':''};
 function segment([x1,y1,x2,y2],W=1.7,gap=.35){ const h=W/2;
   if(y1===y2){ x1+=gap; x2-=gap; return `${x1},${y1} ${x1+h},${y1-h} ${x2-h},${y1-h} ${x2},${y1} ${x2-h},${y1+h} ${x1+h},${y1+h}` }
   y1+=gap; y2-=gap; return `${x1},${y1} ${x1+h},${y1+h} ${x1+h},${y2-h} ${x1},${y2} ${x1-h},${y2-h} ${x1-h},${y1+h}` }
@@ -640,6 +658,35 @@ function digit(ch){ const layer=(cls,keys,seg)=>`<svg class=${cls} viewBox="0 0 
 const sessionId=(location.pathname||'').split('/').filter(Boolean)[0]||'', shortId=sessionId.slice(0,8).toUpperCase();
 sid.innerHTML=[...shortId].map(digit).join(''); sid.setAttribute('role','img'); sid.setAttribute('aria-label',shortId);
 sid.title='session '+sessionId;
+// The readiness of the ASR and the TTS backend (#176): the daemon sends the state of both in each message, a tagged union
+// {tag: off | starting | up | failed}. The server puts the state of now in the page, and the ready events follow.
+// While a lamp is not up, the display shows the id and each message in turn, with letters that DIGITS can show. A message
+// longer than the 8 digits scrolls one time, as on a pager: SID_MS on its first 8 letters, one letter left each
+// SCROLL_MS, SID_MS on its last 8 letters, then the next message.
+const SID_MS=2000, SCROLL_MS=350, LAMPS={asr:[lampasr,'Speech recognition'],tts:[lamptts,'Speech output']},
+  SID_MESSAGES={tts:{off:'ttS LoAd',starting:'ttS LoAd',failed:'ttS FAIL'},asr:{off:'ASr LoAd',starting:'ASr LoAd',failed:'ASr FAIL'}},
+  WORDS={off:'waiting to start',starting:'loading',up:'ready',failed:'failed'};
+const READY={{READY}};
+let ready=READY, sidMsgs=[], sidAt=0, sidPos=0, sidTimer={tag:'idle'};  // or {tag:'running',t: the timer}
+const sidText=()=>{ const i=sidAt%(sidMsgs.length+1); return i?sidMsgs[i-1]:shortId }, sidEnd=()=>Math.max(0,sidText().length-8);
+const sidShow=()=>{ sid.innerHTML=[...sidText().slice(sidPos,sidPos+8)].map(digit).join('') };
+const sidStart=()=>{ const ms=sidPos>0&&sidPos<sidEnd()?SCROLL_MS:SID_MS;
+  sidTimer=over?{tag:'idle'}:{tag:'running',t:later(sidTick,ms)} };  // later() starts no timer after the stop
+function sidTick(){ if(sidPos<sidEnd()) sidPos++; else { sidAt++; sidPos=0 } sidShow(); sidStart() }
+function setReady(m){
+  const was=ready; ready={asr:m.asr,tts:m.tts};
+  for(const [name,[lamp,label]] of Object.entries(LAMPS)){
+    const {tag}=ready[name]; lamp.className='lamp '+tag; lamp.setAttribute('aria-label',`${label}: ${WORDS[tag]}`) }
+  document.body.classList[ready.asr.tag==='up'?'remove':'add']('asrwait');  // a dim meter; an utterance still goes, and an error answers it
+  // The DONE cue is heard with LOCK on, when the screen cannot be seen. None when the page opened with the ASR up.
+  if(was.asr.tag!=='up'&&ready.asr.tag==='up') playCue('DONE');
+  const msgs=['tts','asr'].filter(n=>ready[n].tag!=='up').map(n=>SID_MESSAGES[n][ready[n].tag]), changed=msgs.join()!==sidMsgs.join();
+  sidMsgs=msgs;
+  if(!changed) return;
+  if(sidTimer.tag==='running') cancel(sidTimer.t);
+  sidTimer={tag:'idle'}; sidAt=sidMsgs.length?1:0; sidPos=0; sidShow();  // a change is news: its first message shows at once
+  if(sidMsgs.length) sidStart() }
+setReady(READY);  // no cue: the state did not change
 // A hidden page lets go of its lock, so a release event of the old lock that comes late (after the page is visible
 // again) does not count as a lost lock.
 document.addEventListener('visibilitychange',()=>{ if(!visible()){ dropLock(); return } if(!over&&awakeOn) takeLock(true) });

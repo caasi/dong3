@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 11
+const DAEMON_VERSION = 12
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -32,6 +32,8 @@ const SOCK = path.join(DATA, 'daemon.sock'), SESSIONS = path.join(DATA, 'session
 const GRACE_MS = Number(process.env.WINGMAN_GRACE_MS) || 10000  // rule 5: much longer than the 100 ms connect retry of a session
 const STOP_MS = 5000  // a backend that ignores SIGTERM this long gets SIGKILL, so the port does not stay held
 // A backend that ends by itself starts again after these waits; after RESTARTS in RESTART_WINDOW_MS the daemon gives up.
+const READY_MS = Number(process.env.WINGMAN_READY_MS) || 2000  // the time between two checks of the ready state
+const READY_UP_MS = Number(process.env.WINGMAN_READY_UP_MS) || 30000  // the same, while both backends are up
 const BACKOFF_MS = (process.env.WINGMAN_BACKOFF_MS || '2000,10000,30000').split(',').map(Number)
 const RESTARTS = 5, RESTART_WINDOW_MS = 5 * 60000
 // The longest time that the ASR backend waits for the TTS backend to answer (see ttsFirst).
@@ -189,16 +191,23 @@ let inflight = 0, settledWaiters = []
 const settled = () => inflight ? new Promise(r => settledWaiters.push(r)) : Promise.resolve()
 async function counted(name, owner) {
   inflight++
-  try { return await ensureNow(name, owner) } finally { if (!--inflight) for (const w of settledWaiters.splice(0)) w() }
+  try { return await waits(name, () => ensureNow(name, owner)) } finally { if (!--inflight) for (const w of settledWaiters.splice(0)) w() }
 }
-async function ensure(name) {
+// The ensures of each backend that run now, with the wait for the TTS backend: the ready state of such a backend
+// is off, not failed (see stateOf).
+const waiting = { asr: 0, tts: 0, speaker: 0 }
+async function waits(name, f) {
+  waiting[name]++
+  try { return await f() } finally { waiting[name]-- }
+}
+const ensure = name => waits(name, async () => {
   for (;;) {
     if (name === 'asr') await ttsFirst()  // before rule 14: a reload must not wait for the load of the TTS model
     if (!reloading) return counted(name)
     // Rule 14. Then the TTS check again: the reload can have started another TTS backend that does not answer yet.
     while (reloading) await reloading
   }
-}
+})
 
 // The ASR backend starts after the TTS backend answers. A vLLM backend measures the free GPU memory while it
 // starts, and stops when a TTS backend that loads on the same GPU takes that memory (measured with asr_qwen.py and
@@ -223,11 +232,12 @@ async function ttsFirst() {
 
 // A start waits for the TTS backend in the background, so a session does not wait for the load of a model.
 // now: how to start the ASR backend at once (inside a reload, counted, because ensure would wait for the reload).
-async function ensureAsr(now) {
+// waits: a check during waitsForTts() shows the ASR as off, not as failed.
+const ensureAsr = now => waits('asr', async () => {
   if (!await waitsForTts()) return now('asr')
   ensure('asr').then(n => n && log(n), e => log(`asr: ${e.message}`))
   return `asr: starts when the TTS backend answers. Log: ${path.join(DATA, 'daemon.log')}`
-}
+})
 
 // Everything after the await is synchronous, and spawn() returns only after the exec of the
 // child (measured: ps shows the new command line at once). So two sessions that register together
@@ -280,6 +290,7 @@ async function stopBackends(want = BACKENDS.map(commandLine).filter(Boolean)) {
 
 // A watched backend that ended by itself starts again after a wait. Never in the exit: the exit stops them (rule 12).
 function restart(name, w) {
+  recheckFresh()  // the page shows the end at once; a check in flight can have seen the backend up
   w.restarts = w.restarts.filter(t => Date.now() - t < RESTART_WINDOW_MS)
   if (w.restarts.length >= RESTARTS) {
     delete watched[name]
@@ -310,6 +321,56 @@ setInterval(() => {
   if (exiting) return
   for (const [name, w] of Object.entries(watched)) if (!w.pending && !alive(w.pgid)) restart(name, w)
 }, 1000)
+
+// --- ready state (#176): the page shows whether the ASR and the TTS backend answer.
+// Each message gives the full state of both, never a change, so the newest message is always right.
+// up: its URL answers. starting: the daemon started or adopted it (watched), and its URL does not answer yet.
+// off: an ensure of it runs now (also the wait for the TTS backend), or a reload runs, which starts it.
+// failed: none of these: the daemon gave up, the command did not start, or a backend that is not ours ended.
+// Both backends have a URL: the session refuses a config without one.
+let ready = { asr: { tag: 'off' }, tts: { tag: 'off' } }  // before the first check, nothing is started yet
+let checking = { tag: 'idle' }  // or { tag: 'running', done: <promise of the state> }
+async function stateOf(name) {
+  const url = cfg[name].url
+  const up = await answers(url)
+  if (cfg[name].url !== url) return stateOf(name)  // a reload changed the URL during the probe: the answer is old
+  if (up) return { tag: 'up' }
+  if (watched[name]) return { tag: 'starting' }
+  if (waiting[name] || reloading) return { tag: 'off' }
+  return { tag: 'failed' }
+}
+function check() {
+  if (checking.tag === 'running') return checking.done
+  const done = (async () => {
+    const [asr, tts] = await Promise.all([stateOf('asr'), stateOf('tts')])
+    const next = { asr, tts }
+    if (JSON.stringify(next) !== JSON.stringify(ready)) {
+      ready = next
+      for (const c of conns) if (c.registered) c.write(line({ ready }))
+    }
+    return ready
+  })().finally(() => { checking = { tag: 'idle' }; schedule() })  // the next check follows the state that this one saw
+  checking = { tag: 'running', done }
+  return done
+}
+// A check that starts after this call: a check in flight can have read the state before the caller changed it.
+async function freshCheck() {
+  if (checking.tag === 'running') await checking.done.catch(() => {})
+  return check()
+}
+const recheck = () => { if (!exiting) check().catch(e => log(`ready: ${e.message}`)) }
+const recheckFresh = () => { if (!exiting) freshCheck().catch(e => log(`ready: ${e.message}`)) }
+// Every READY_MS while a backend is not up, every READY_UP_MS while both are. A check is a GET, and a backend can log
+// each one (the access log of vLLM): at 2 s that is about 43,000 lines a day. The end of a watched backend shows at
+// once (restart() and reload() check); a backend that is not ours shows its end after up to READY_UP_MS.
+// Each check sets the next one from its own result, so a check that sees a backend go down brings the next one forward.
+let nextCheck = setTimeout(recheck, READY_MS)  // not at once: the config and the state of the exit are set later in this file
+function schedule() {
+  clearTimeout(nextCheck)
+  if (exiting) return
+  const allUp = ready.asr.tag === 'up' && ready.tts.tag === 'up'
+  nextCheck = setTimeout(recheck, allUp ? READY_UP_MS : READY_MS)
+}
 
 // --- reload (#125): apply a changed config.json while the sessions run
 
@@ -352,8 +413,10 @@ async function reload(apply) {
       delete watched[name]  // its end is not a crash
       const old = commandLine(name)
       if (old) await attempt(`${name}: stop`, () => stopBackends([old]))
+      recheckFresh()  // its lamp goes off now, not after the stops of the other backends (each can take STOP_MS)
     }
     cfg = next
+    recheckFresh()  // a changed URL; a check in flight can have seen the old one
     for (const c of conns) if (c.registered) c.write(line({ cfg }))  // each session follows the new config
     // Every backend, not only the restarted ones: a backend that did not start before starts now, also with no change.
     for (const name of BACKENDS) { const n = await attempt(name, () => name === 'asr' ? ensureAsr(counted) : counted(name)); if (n) notes.push(n) }
@@ -362,6 +425,7 @@ async function reload(apply) {
   } finally {
     reloading = null
     done()
+    recheckFresh()  // off was the state of the reload: now starting, up or failed
   }
 }
 
@@ -437,10 +501,13 @@ function connection(c) {
     const { also } = m.register, alsoErr = also ? await serveAlso(id, also) : null
     const notes = [...(alsoErr ? [alsoErr] : []), ...await ensureAll()]
     // cert: the certificate that this daemon serves; the file can be newer (init ran while the daemon runs)
-    if (!c.destroyed) c.write(line({ ok: true, version: DAEMON_VERSION, cfg, cert: cert.toString(), notes, also: also ? served(id, also) : null }))
+    if (!c.destroyed) c.write(line({ ok: true, version: DAEMON_VERSION, cfg, cert: cert.toString(), notes, ready, also: also ? served(id, also) : null }))
     // Only after the reply: the session reads the first line after its register as the reply. A config of a reload
     // or a note that came first would refuse the session. ensureAll waits while a reload runs (rule 14).
     c.registered = true
+    // The reply has the last state, so a start never waits for a probe (a URL that does not answer takes 2 s). A check
+    // that starts now sees what ensureAll started, and a change reaches this session as a ready message.
+    freshCheck().catch(e => log(`ready: ${e.message}`))
   })
   c.on('close', () => {
     conns.delete(c)
