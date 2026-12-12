@@ -120,6 +120,8 @@ body.asleep #waker{display:block}
 .keys{display:flex;gap:var(--s1)}
 .keys button{flex:1}
 #talk{flex:2}
+/* a touch screen: PTT is a row of its own above the meter (the script moves it there), the largest key */
+@media (pointer:coarse){#talk{flex:none;min-height:4rem;font-size:1rem}}
 /* keys: plates with a short label and an indicator light on top; lit = on */
 button{position:relative;font:inherit;font-size:.8rem;font-weight:700;letter-spacing:.12em;color:var(--hud);text-shadow:inherit;
   background:var(--plate);border:0;padding:.45rem .4rem .2rem;min-height:2.75rem;  /* 44 px: the Apple minimum for a touch target */
@@ -188,8 +190,8 @@ body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
   #dropbox{padding-right:var(--s3);padding-bottom:calc(var(--s2) + env(safe-area-inset-bottom,0px))}
   body.left #codec{order:-1;padding-left:calc(var(--s3) + env(safe-area-inset-left,0px));padding-right:var(--s3)}
   body.left :is(#log,#dropbox){padding-left:var(--s3);padding-right:calc(var(--s3) + env(safe-area-inset-right,0px))}
-  /* LOCK alone, then PASTE and MENU, then PTT, the largest (taller, so not only its place tells it from LOCK), nearest the thumb */
-  .keys{flex-wrap:wrap}.keys button{flex:1 1 40%}#awake,#talk{flex:1 1 100%}#talk{order:9;min-height:4rem}
+  /* LOCK alone, then PASTE and MENU; PTT is above the meter */
+  .keys{flex-wrap:wrap}.keys button{flex:1 1 40%}#awake{flex:1 1 100%}
   #menu{left:auto;right:calc(100% + var(--s1));bottom:calc(var(--s3) + env(safe-area-inset-bottom,0px));width:18rem}
   body.left #menu{right:auto;left:calc(100% + var(--s1))}
   #menu .grp.side{display:grid}
@@ -748,6 +750,11 @@ let pttOn=false, txKey=false, txSpace=false, skip=false, bargeTimer=0;  // txKey
 // because a noisy room, which keeps the VAD recording, is when the user wants push-to-talk.
 const setPtt=on=>{ pttOn=on; localStorage.ptt=on?'1':'0'; setOn(talk,on); utt=null; voiced=0; status(''); txKey=false; txSpace=false; talk.classList.remove('tx') };
 setPtt(localStorage.ptt==='1');
+// A touch screen: PTT is a row of its own above the meter, wide for a thumb. A mouse: PTT stays first in the row of keys.
+const coarse=matchMedia('(pointer:coarse)'), keyRow=talk.parentNode;
+const placeTalk=()=>{ if(coarse.matches) meter.before(talk); else keyRow.prepend(talk) };
+if(coarse.matches) placeTalk();
+coarse.addEventListener('change',placeTalk);
 // A Space in the paste box is text, and a Space on a key belongs to that key. Under TAP TO START, a Space only wakes the page.
 const pttKey=e=>!over&&!awakeOn&&!document.body.classList.contains('asleep')&&e.code==='Space'&&pttOn&&!['BUTTON','INPUT','TEXTAREA'].includes(e.target?.tagName);
 // A pointer press leaves the focus on its key or on the THR slider, so the next Space goes to that control and does not
