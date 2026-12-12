@@ -136,9 +136,10 @@ function stream(url) {
 }
 function sse(url) {
   // complete events only: the part after the last blank line can still be arriving
-  // data(): the history and live events; a page also gets the session title at connect and on each change: titles()
+  // data(): the history and live events; a page also gets the session title at connect and on each change: titles(),
+  // and the ready state of the backends: readies()
   const all = () => ev.text.split('\n\n').slice(0, -1).filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)))
-  const ev = { text: '', data: () => all().filter(e => e.kind !== 'title'), titles: () => all().filter(e => e.kind === 'title').map(e => e.title) }
+  const ev = { text: '', data: () => all().filter(e => e.kind !== 'title' && e.kind !== 'ready'), readies: () => all().filter(e => e.kind === 'ready'), titles: () => all().filter(e => e.kind === 'title').map(e => e.title) }
   ev.req = https.get(url, { ca: CA }, res => res.on('data', c => ev.text += c))
   ev.req.on('error', () => {})
   return ev
@@ -455,6 +456,7 @@ try {
   console.log('ok: an empty guess reaches the page; an idle stream is dropped by its own timer')
   const html = (await request(`${base}/${idB}/?t=${tokB}`)).body
   assert.match(html, /const STREAM=\{"tag":"on","pieceMs":1000\};/, 'the page gets the stream setting, with the default piece length')
+  assert.match(html, /const READY=\{"asr":\{"tag":"(off|starting|up|failed)"\},"tts":\{"tag":"(off|starting|up|failed)"\}\};/, 'the page gets the ready state of now (#176)')
   assert.match(html, /<button type=button id=check aria-pressed=true title="[^"]*">CHECK</, 'the page shows the CHECK key, on, when a speaker check is configured')
   const au = https.get(`${base}/${idB}/audio?t=${tokB}`, { ca: CA }).on('error', () => {})
   await until('the audio stream reaches TTS with the session id', async () => (await ttsLog()).audio.includes(idB))
@@ -875,6 +877,89 @@ try {
   await daemonGone('after the TTS-first start')
   console.log('ok: the ASR backend starts after the TTS backend answers, at a start and at a reload, and neither waits for it; not when it runs or has no command; at the limit when the TTS backend never answers')
 
+  // The ready state (#176): the daemon sends the full state of the ASR and the TTS backend, and the session gives it to
+  // the page as the SSE event ready. Not in the history: a new /events connection gets the state of now, one event.
+  const [asrPortR, ttsPortR, asrPortG, asrPortF] = [await freePort(), await freePort(), await freePort(), await freePort()]
+  const urlOf = p => `http://127.0.0.1:${p}`
+  const READY_ENV = { WINGMAN_READY_MS: '500', WINGMAN_READY_UP_MS: '1000' }  // the defaults are 2 s and 30 s
+  const readyOf = ev => ev.readies()
+  const tagsOf = (ev, name) => readyOf(ev).map(e => e[name]?.tag).filter((t, i, all) => t !== all[i - 1])
+  const withCfg = (asr, tts) => fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr, tts }))
+  withCfg({ url: urlOf(asrPortR), command: backend('asr', asrPortR, '2500') }, { url: urlOf(ttsPortR), command: backend('tts', ttsPortR, '1500') })
+  // A long interval while both are up: a lamp that changes back within it comes from a check that a change started.
+  const r1 = session(path.join(tmp, 'proj-rho'), undefined, undefined, { ...READY_ENV, WINGMAN_READY_UP_MS: '60000' })
+  all.push(r1)
+  await r1.init()
+  const [, idR1, tokR1] = URL_RE.exec((await r1.call('start')).content[0].text)
+  const evR1 = sse(`${base}/${idR1}/events?t=${tokR1}`)
+  await until('both backends are up in the ready event', () => readyOf(evR1).at(-1)?.asr?.tag === 'up' && readyOf(evR1).at(-1)?.tts?.tag === 'up', 15000)
+  assert.deepEqual(readyOf(evR1)[0].asr, { tag: 'off' }, 'the register reply gives the state: the ASR waits for the TTS backend')
+  assert.deepEqual(tagsOf(evR1, 'asr'), ['off', 'starting', 'up'], 'the ASR goes off, starting, up')
+  assert.ok(tagsOf(evR1, 'tts').at(-1) === 'up' && !tagsOf(evR1, 'tts').includes('failed'), `the TTS backend goes starting, up: ${tagsOf(evR1, 'tts')}`)
+  const evR2 = sse(`${base}/${idR1}/events?t=${tokR1}`)
+  await until('a new connection gets the ready event', () => readyOf(evR2).length >= 1)
+  await sleep(300)
+  assert.deepEqual(readyOf(evR2).map(({ kind, asr, tts }) => ({ kind, asr, tts })), [{ kind: 'ready', asr: { tag: 'up' }, tts: { tag: 'up' } }], 'one event with the state of now, not the history of states')
+  evR2.req.destroy()
+  // A watched backend ends while both are up: the end shows, and the restarted backend shows up again before the next
+  // slow check. The check that sees the end sets the next one to the short interval.
+  const fromE = readyOf(evR1).length
+  process.kill(procs().find(p => p.args === backend('asr', asrPortR, '2500').join(' ')).pid, 'SIGKILL')
+  await until('the restarted ASR is up again', () => readyOf(evR1).length > fromE + 1 && readyOf(evR1).at(-1).asr.tag === 'up', 20000)
+  assert.ok(readyOf(evR1).slice(fromE).some(e => e.asr.tag === 'starting'), `the end of the ASR shows: ${tagsOf(evR1, 'asr')}`)
+  // A reload that restarts the TTS backend: its lamp leaves up at once, and comes back.
+  const fromT = readyOf(evR1).length
+  withCfg({ url: urlOf(asrPortR), command: backend('asr', asrPortR, '2500') }, { url: urlOf(ttsPortR), command: backend('tts', ttsPortR, '1600') })
+  assert.ok(!(await r1.call('reload', { apply: true })).isError)
+  await until('the restarted TTS backend leaves up', () => readyOf(evR1).slice(fromT).some(e => e.tts.tag !== 'up'), 3000)
+  await until('the restarted TTS backend is up again', () => readyOf(evR1).at(-1).tts.tag === 'up', 20000)
+  // A backend that the daemon did not start or adopt (another command line) answers, then ends. Nothing restarts it: failed.
+  const foreignAsr = spawn(process.execPath, backend('asr', asrPortF, '0', 'foreign').slice(1), { stdio: 'ignore', detached: true })
+  await until('the foreign ASR backend listens', () => listening(asrPortF))
+  assert.ok(!(await r1.call('stop')).isError)
+  evR1.req.destroy()
+  await daemonGone('before the foreign backend')
+  withCfg({ url: urlOf(asrPortF), command: backend('asr', asrPortF, '0') }, { url: urlOf(ttsPort) })
+  const r2 = session(path.join(tmp, 'proj-sigma'), undefined, undefined, READY_ENV)
+  all.push(r2)
+  await r2.init()
+  const [, idR2, tokR2] = URL_RE.exec((await r2.call('start')).content[0].text)
+  const evF = sse(`${base}/${idR2}/events?t=${tokR2}`)
+  await until('the foreign backend is up', () => readyOf(evF).at(-1)?.asr?.tag === 'up')
+  assert.deepEqual(asrs(), [], 'the daemon did not start or adopt it')
+  process.kill(-foreignAsr.pid, 'SIGKILL')
+  await until('the ended backend that nobody restarts is failed', () => readyOf(evF).at(-1)?.asr?.tag === 'failed', 8000)
+  assert.equal(readyOf(evF).at(-1).tts.tag, 'up', 'the other backend is still up')
+  assert.ok(!(await r2.call('stop')).isError)
+  evF.req.destroy()
+  await daemonGone('after the foreign backend')
+  // The give-up: a backend that ends at once, over and over. After the restarts the state is failed, not starting.
+  withCfg({ url: urlOf(asrPortG), command: [process.execPath, '-e', 'setTimeout(() => process.exit(1), 100)', tmp] }, { url: urlOf(ttsPort) })
+  const r3 = session(path.join(tmp, 'proj-phi'), undefined, undefined, READY_ENV)
+  all.push(r3)
+  await r3.init()
+  const [, idR3, tokR3] = URL_RE.exec((await r3.call('start')).content[0].text)
+  const evG = sse(`${base}/${idR3}/events?t=${tokR3}`)
+  await until('the ASR is failed after the give-up', () => readyOf(evG).at(-1)?.asr?.tag === 'failed', 15000)
+  assert.ok(tagsOf(evG, 'asr').includes('starting') || tagsOf(evG, 'asr')[0] === 'failed', `the ASR was starting before it failed: ${tagsOf(evG, 'asr')}`)
+  assert.match(daemonLog(), /asr: the backend ended again after 5 restarts/)
+  assert.ok(!(await r3.call('stop')).isError)
+  evG.req.destroy()
+  await daemonGone('after the give-up')
+  // A command that does not start: failed, not off.
+  withCfg({ url: urlOf(asrPortG), command: [path.join(tmp, 'no-such-command')] }, { url: urlOf(ttsPort) })
+  const r4 = session(path.join(tmp, 'proj-chi'), undefined, undefined, READY_ENV)
+  all.push(r4)
+  await r4.init()
+  const [, idR4, tokR4] = URL_RE.exec((await r4.call('start')).content[0].text)
+  const evN = sse(`${base}/${idR4}/events?t=${tokR4}`)
+  await until('the ASR is failed when its command does not start', () => readyOf(evN).at(-1)?.asr?.tag === 'failed', 5000)
+  assert.ok(!(await r4.call('stop')).isError)
+  evN.req.destroy()
+  fs.writeFileSync(cfgPath, cfgText)
+  await daemonGone('after the ready tests')
+  console.log('ok: the ready state: in the register reply and in /events of a new page, off to starting to up, back to up soon after an end or a reload, failed for a backend that nobody restarts, failed after the give-up, failed for a command that does not start')
+
   // Rule 15, the register race (Restart.tla with Regs = 1): a session that registers during the await of answers() in
   // the ensure of a restart timer. The ASR URL here goes to a server that accepts each connection and never answers,
   // so each answers() takes its 2 s timeout. The first timer fires 3 s after its log line, at T. The second session
@@ -943,6 +1028,7 @@ try {
   const speechReqs = []
   const speechServer = http.createServer((req, res) => {
     if (req.url === '/v1/audio/voices') { res.end(JSON.stringify({ voices: ['default'], uploaded_voices: [{ name: 'up1' }] })); return }
+    if (req.method !== 'POST') { res.writeHead(404).end(); return }  // the daemon checks the URL of the TTS backend with a GET (#176)
     let raw = ''
     req.on('data', c => raw += c).on('end', () => {
       const rec = { path: req.url, body: JSON.parse(raw), closed: false }

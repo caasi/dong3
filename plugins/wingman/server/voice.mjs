@@ -75,7 +75,7 @@ const HISTORY_BYTES = 20 * 1024 * 1024  // also a size limit: replies can carry 
 function broadcast(event) {
   if (!running) return
   event.at = Date.now()  // the send time: kept in the history, so a replayed message shows its original time
-  if (!['paste-clear', 'title', 'partial', 'partial-end'].includes(event.kind)) {  // actions and live text on the page, not messages to show again
+  if (!['paste-clear', 'title', 'ready', 'partial', 'partial-end'].includes(event.kind)) {  // actions and live text on the page, not messages to show again
     const h = running.history
     h.push(event)
     h.bytes = (h.bytes || 0) + JSON.stringify(event).length
@@ -276,12 +276,14 @@ async function handle(req, res) {
       .replaceAll('{{NAME}}', () => escapeHtml(running.name))  // a function: a string would expand $& and $'
       .replaceAll('{{NOSPEAKER}}', running.cfg.speaker?.url ? '' : ' hidden')
       .replaceAll('{{STREAM}}', JSON.stringify(streamOf(running.cfg)))  // JSON of a fixed shape: no text from outside
+      .replaceAll('{{READY}}', JSON.stringify(running.ready))  // the same: the page starts from the state of now
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page)
   } else if (route === 'GET /events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
     res.write(': open\n\n')
     for (const event of running.history) res.write(sse({ ...event, replay: true }))  // the page plays no cue for these
     res.write(sse({ kind: 'title', title: running.name }))  // it can have changed while the page was away
+    res.write(sse({ kind: 'ready', ...running.ready }))  // the state now, not the history of states
     running.listeners.add(res)
     const ping = setInterval(() => res.write(': ping\n\n'), 15000)
     req.on('close', () => { clearInterval(ping); running?.listeners.delete(res) })
@@ -512,18 +514,28 @@ function spawnDaemon() {
 }
 
 // One connect: the socket, a reader of its next line, and the hello of the daemon. null when no daemon answers.
+// listen(f) gives f each later line, and first the lines that came with the reply: one read can hold several lines.
 function dial() {
   return new Promise(resolve => {
     const c = net.connect(DAEMON_SOCK), lines = readline.createInterface({ input: c }), queue = [], waiters = []
     lines.on('error', () => {})  // readline repeats the socket error; the socket handler below takes it
-    lines.on('line', l => { const w = waiters.shift(); if (w) w.resolve(l); else queue.push(l) })
+    let take = l => { const w = waiters.shift(); if (w) w.resolve(l); else queue.push(l) }
+    lines.on('line', l => take(l))
     c.on('close', () => { for (const w of waiters.splice(0)) w.reject(new Error('the daemon closed the connection')) })
     c.on('error', () => resolve(null))
     const next = () => queue.length ? Promise.resolve(queue.shift())
       : c.destroyed ? Promise.reject(new Error('the daemon closed the connection'))
       : new Promise((res, rej) => waiters.push({ resolve: res, reject: rej }))
-    next().then(l => resolve({ c, lines, next: () => next().then(JSON.parse), hello: JSON.parse(l) }), () => resolve(null))
+    const listen = f => { take = f; for (const l of queue.splice(0)) f(l) }
+    next().then(l => resolve({ c, next: () => next().then(JSON.parse), listen, hello: JSON.parse(l) }), () => resolve(null))
   })
+}
+
+// The daemon sends the full state of the ASR and the TTS backend ({asr, tts}, each {tag}) each time it changes (#176).
+// The session keeps the last one: a page that connects later gets it from /events.
+function setReady(r, ready) {
+  r.ready = ready
+  if (running === r) broadcast({ kind: 'ready', ...ready })
 }
 
 // Rule 4: connect in a loop, start a daemon when none answers, and register. Returns the reply
@@ -542,11 +554,13 @@ async function link(r) {
       const reply = await d.next().catch(() => null)
       if (running !== r) { d.c.destroy(); throw new Error('wingman was stopped while it started.') }
       if (reply?.ok) {
+        setReady(r, reply.ready)
         r.ctl = d.c  // only now: a serve message (serveMore) before the register reply would be read as that reply
         d.c.on('close', () => { if (running === r) relink(r) })
         // a backend that the daemon gave up on: the page shows it
-        d.lines.on('line', l => {
+        d.listen(l => {
           const m = JSON.parse(l)
+          if (m.ready) setReady(r, m.ready)
           if (m.note && running === r) broadcast({ kind: 'error', text: m.note })
           if (m.cfg && running === r) follow(r, m.cfg)  // a reload, from this session or another one
           if ('reload' in m) r.onReload?.(m.reload)  // the answer to a reload message
@@ -682,6 +696,7 @@ async function start(on) {
   const token = crypto.randomBytes(16).toString('hex')
   const r = running = {
     id, token, name: await sessionTitle(), also, cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
+    ready: { asr: { tag: 'off' }, tts: { tag: 'off' } },  // the last state from the daemon (#176); the register reply sets it before a page can open
     streams: new Map(),  // the streams of utterances that the user speaks now (#169)
   }
   r.titles = setInterval(async () => { const t = await sessionTitle(); if (running === r && t !== r.name) { r.name = t; broadcast({ kind: 'title', title: t }) } }, TITLE_MS)
