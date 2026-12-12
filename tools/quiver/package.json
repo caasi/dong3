@@ -1,0 +1,10 @@
+{
+  "name": "quiver-dev-tools",
+  "private": true,
+  "description": "Dev tests of the quiver plugin that need packages: the property-based test of view deltas",
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "fast-check": "^4.11.0"
+  }
+}
