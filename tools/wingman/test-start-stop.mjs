@@ -194,6 +194,12 @@ const hello = () => new Promise(resolve => {
   let t = ''
   c.on('data', d => { t += d; if (t.includes('\n')) { c.destroy(); resolve(JSON.parse(t.split('\n')[0])) } }).on('error', () => resolve(null))
 })
+// hello() counts a session when the daemon adds its route. The session can send a reload only after the daemon answered its
+// register, and that answer waits for the start of the backends (ensureAll). A reload before it gets "starting again" (#149).
+const registered = (...ss) => until('each session has the answer to its register', async () => {
+  for (const s of ss) if (/starting again/.test((await s.call('reload')).content[0].text)) return false
+  return true
+})
 const daemonGone = what => until(`${what}: the daemon exits`, async () => !daemons().length && !(await hello()), GRACE + 8000)
 // The last session ended without the stop tool: the same cleanup as stop, then exit 0; the daemon follows after the grace.
 async function endsClean(s, what) {
@@ -811,6 +817,64 @@ try {
   await daemonGone('after the restart chain')
   console.log('ok: a restart timer whose backend a reload started again starts nothing: one restart chain')
 
+  // The ASR backend starts after the TTS backend answers (ttsFirst in daemon.mjs): a vLLM ASR backend that measures the
+  // free GPU memory while a TTS model loads stops. The start does not wait for it; a reload that starts both does the same.
+  const [asrPortT, ttsPortT] = [await freePort(), await freePort()]
+  const asrCmdT = backend('asr', asrPortT), ttsCmdT = backend('tts', ttsPortT, '3000')
+  const procsOf = cmd => procs().filter(p => p.args === cmd.join(' ')).map(p => p.pid)
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { url: `http://127.0.0.1:${asrPortT}/`, command: asrCmdT }, tts: { url: `http://127.0.0.1:${ttsPortT}`, command: ttsCmdT } }))
+  const t = session(path.join(tmp, 'proj-tau'), undefined, undefined, { WINGMAN_TTS_FIRST_MS: '6000' })
+  all.push(t)
+  await t.init()
+  const tStart = await t.call('start')
+  assert.ok(!tStart.isError, tStart.content[0].text)
+  assert.match(tStart.content[0].text, /tts: started/, 'the start starts the TTS backend')
+  assert.match(tStart.content[0].text, /asr: starts when the TTS backend answers/, 'the start does not wait for the TTS model')
+  assert.deepEqual(procsOf(asrCmdT), [], 'no ASR backend while the TTS backend loads')
+  await until('the ASR backend starts', () => procsOf(asrCmdT).length === 1, 10000)
+  assert.ok(await listening(ttsPortT), 'the ASR backend starts after the TTS backend answers')
+  // A reload that starts both: the new TTS backend loads for 3 s, and the reload answers before it.
+  const ttsCmdT2 = backend('tts', ttsPortT, '3000', 'second'), asrCmdT2 = backend('asr', asrPortT, '0', 'second')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { url: `http://127.0.0.1:${asrPortT}/`, command: asrCmdT2 }, tts: { url: `http://127.0.0.1:${ttsPortT}`, command: ttsCmdT2 } }))
+  const tReload = await t.call('reload', { apply: true })
+  assert.ok(!tReload.isError, tReload.content[0].text)
+  assert.match(tReload.content[0].text, /asr: starts when the TTS backend answers/, 'the reload does not wait for the TTS model')
+  assert.deepEqual(procsOf(asrCmdT2), [], 'no new ASR backend while the new TTS backend loads')
+  await until('the new ASR backend starts', () => procsOf(asrCmdT2).length === 1, 15000)
+  assert.ok(await listening(ttsPortT), 'the new ASR backend starts after the new TTS backend answers')
+  // A reload that changes only the TTS backend: the ASR backend runs, so no note says that it starts later.
+  const ttsCmdT3 = backend('tts', ttsPortT, '3000', 'third'), withTts = tts => JSON.stringify({ ...cfg, asr: { url: `http://127.0.0.1:${asrPortT}/`, command: asrCmdT2 }, tts: { url: `http://127.0.0.1:${ttsPortT}`, command: tts } })
+  fs.writeFileSync(cfgPath, withTts(ttsCmdT3))
+  const onlyTts = await t.call('reload', { apply: true })
+  assert.ok(!onlyTts.isError, onlyTts.content[0].text)
+  assert.doesNotMatch(onlyTts.content[0].text, /asr: starts when/, 'the ASR backend runs: no note that it starts later')
+  assert.equal(procsOf(asrCmdT2).length, 1, 'the ASR backend keeps running')
+  // A TTS backend that never answers: the ASR backend starts at the limit of the wait (WINGMAN_TTS_FIRST_MS, 6 s here).
+  const ttsNever = backend('tts', ttsPortT, '600000', 'never'), asrCmdT3 = backend('asr', asrPortT, '0', 'third')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { url: `http://127.0.0.1:${asrPortT}/`, command: asrCmdT3 }, tts: { url: `http://127.0.0.1:${ttsPortT}`, command: ttsNever } }))
+  const neverFrom = daemonLog().length, never = await t.call('reload', { apply: true })
+  assert.match(never.content[0].text, /asr: starts when the TTS backend answers/, never.content[0].text)
+  const tNever = Date.now()
+  await until('the ASR backend starts at the limit of the wait', () => procsOf(asrCmdT3).length === 1, 15000)
+  assert.ok(Date.now() - tNever > 3000, `the ASR backend waited ${Date.now() - tNever} ms, not the limit`)
+  assert.match(daemonLog().slice(neverFrom), /asr: the TTS backend did not answer in 6 s/)
+  // No ASR command (an ASR server of its own): a start does not wait for the TTS backend. The TTS backend never
+  // answers, so a start that waits writes "did not answer" before it answers: no timing in this check.
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, asr: { url: `http://127.0.0.1:${asrPortT}/` }, tts: { url: `http://127.0.0.1:${ttsPortT}`, command: backend('tts', ttsPortT, '600000', 'fifth') } }))
+  assert.ok(!(await t.call('reload', { apply: true })).isError)
+  const u = session(path.join(tmp, 'proj-upsilon'))
+  all.push(u)
+  await u.init()
+  const uFrom = daemonLog().length, uStart = await u.call('start')
+  assert.ok(!uStart.isError, uStart.content[0].text)
+  assert.doesNotMatch(daemonLog().slice(uFrom), /the TTS backend did not answer/, 'a start with no ASR command does not wait for the TTS backend')
+  assert.doesNotMatch(uStart.content[0].text, /asr: starts when/, uStart.content[0].text)
+  assert.ok(!(await u.call('stop')).isError)
+  fs.writeFileSync(cfgPath, cfgText)
+  assert.ok(!(await t.call('stop')).isError)
+  await daemonGone('after the TTS-first start')
+  console.log('ok: the ASR backend starts after the TTS backend answers, at a start and at a reload, and neither waits for it; not when it runs or has no command; at the limit when the TTS backend never answers')
+
   // Rule 15, the register race (Restart.tla with Regs = 1): a session that registers during the await of answers() in
   // the ensure of a restart timer. The ASR URL here goes to a server that accepts each connection and never answers,
   // so each answers() takes its 2 s timeout. The first timer fires 3 s after its log line, at T. The second session
@@ -1074,6 +1138,7 @@ try {
   assert.ok(Date.now() - tK < 10000, `a reload during a daemon restart took ${Date.now() - tK} ms`)
   if (during.isError) assert.match(during.content[0].text, /starting again\. Try the reload again/)
   await until('the sessions register again', async () => daemons().length === 1 && (await hello())?.sessions === 4)
+  await registered(d, g)
   console.log('ok: a reload while the daemon starts again answers at once')
 
   // A full restart whose next daemon does not come back: the result says so, not a URL that does not work.
@@ -1099,6 +1164,7 @@ try {
   fs.writeFileSync(cfgPath, cfgText)
   blocker.close()
   await until('the sessions register again on the port of the config', async () => daemons().length === 1 && (await hello())?.sessions === 3, 20000)
+  await registered(d)
   console.log('ok: a full restart that does not come back says so')
 
   // host, port or tls: a full restart. The id and the token stay; the URL changes to the new port.

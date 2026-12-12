@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 10
+const DAEMON_VERSION = 11
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -34,6 +34,8 @@ const STOP_MS = 5000  // a backend that ignores SIGTERM this long gets SIGKILL, 
 // A backend that ends by itself starts again after these waits; after RESTARTS in RESTART_WINDOW_MS the daemon gives up.
 const BACKOFF_MS = (process.env.WINGMAN_BACKOFF_MS || '2000,10000,30000').split(',').map(Number)
 const RESTARTS = 5, RESTART_WINDOW_MS = 5 * 60000
+// The longest time that the ASR backend waits for the TTS backend to answer (see ttsFirst).
+const TTS_FIRST_MS = Number(process.env.WINGMAN_TTS_FIRST_MS) || 120000
 
 const log = (...a) => console.log(new Date().toISOString(), `[${process.pid}]`, ...a)
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -190,8 +192,41 @@ async function counted(name, owner) {
   try { return await ensureNow(name, owner) } finally { if (!--inflight) for (const w of settledWaiters.splice(0)) w() }
 }
 async function ensure(name) {
-  while (reloading) await reloading  // rule 14
-  return counted(name)
+  for (;;) {
+    if (name === 'asr') await ttsFirst()  // before rule 14: a reload must not wait for the load of the TTS model
+    if (!reloading) return counted(name)
+    // Rule 14. Then the TTS check again: the reload can have started another TTS backend that does not answer yet.
+    while (reloading) await reloading
+  }
+}
+
+// The ASR backend starts after the TTS backend answers. A vLLM backend measures the free GPU memory while it
+// starts, and stops when a TTS backend that loads on the same GPU takes that memory (measured with asr_qwen.py and
+// a TTS backend on vLLM: two failed starts each time). A TTS backend that answers has its model in memory. Its first
+// request takes about 0.8 GB more; the ASR backend started three times with that request at the same moment.
+// Not for a restart timer: a backend that ended by itself starts again at once (rule 15 is unchanged).
+// The ASR backend waits only when the daemon would start it now, and the TTS backend has a command but does not
+// answer. A TTS server of its own is not ours to wait for, and an ASR backend that runs has nothing to start.
+async function waitsForTts() {
+  const asr = commandLine('asr')
+  if (!asr || !commandLine('tts')) return false
+  if (procs().some(p => p.args === asr) || await answers(cfg.tts.url)) return false
+  return !await answers(cfg.asr.url)  // last: an ASR URL that does not answer takes the timeout of answers()
+}
+async function ttsFirst() {
+  const end = Date.now() + TTS_FIRST_MS
+  while (!exiting && await waitsForTts()) {
+    if (Date.now() >= end) { log(`asr: the TTS backend did not answer in ${TTS_FIRST_MS / 1000} s; the ASR backend starts now`); return }
+    await sleep(1000)
+  }
+}
+
+// A start waits for the TTS backend in the background, so a session does not wait for the load of a model.
+// now: how to start the ASR backend at once (inside a reload, counted, because ensure would wait for the reload).
+async function ensureAsr(now) {
+  if (!await waitsForTts()) return now('asr')
+  ensure('asr').then(n => n && log(n), e => log(`asr: ${e.message}`))
+  return `asr: starts when the TTS backend answers. Log: ${path.join(DATA, 'daemon.log')}`
 }
 
 // Everything after the await is synchronous, and spawn() returns only after the exec of the
@@ -225,8 +260,8 @@ async function ensureNow(name, owner) {
   return `${name}: started (pid ${child.pid}). A model can take a minute to load. Log: ${logPath}`
 }
 
-const BACKENDS = ['asr', 'tts', 'speaker']  // speaker is optional: no command, nothing to start
-const ensureAll = () => Promise.all(BACKENDS.map(ensure)).then(n => n.filter(Boolean), e => [`backends: ${e.message}`])
+const BACKENDS = ['tts', 'speaker', 'asr']  // speaker is optional: no command, nothing to start. tts before asr (ttsFirst)
+const ensureAll = () => Promise.all(BACKENDS.map(n => n === 'asr' ? ensureAsr(ensure) : ensure(n))).then(n => n.filter(Boolean), e => [`backends: ${e.message}`])
 
 const alive = pgid => { try { process.kill(-pgid, 0); return true } catch { return false } }
 
@@ -321,7 +356,7 @@ async function reload(apply) {
     cfg = next
     for (const c of conns) if (c.registered) c.write(line({ cfg }))  // each session follows the new config
     // Every backend, not only the restarted ones: a backend that did not start before starts now, also with no change.
-    for (const name of BACKENDS) { const n = await attempt(name, () => counted(name)); if (n) notes.push(n) }
+    for (const name of BACKENDS) { const n = await attempt(name, () => name === 'asr' ? ensureAsr(counted) : counted(name)); if (n) notes.push(n) }
     if (p.changed.length) log(`reload: ${p.changed.join(', ')}${p.restart.length ? `; restarted ${p.restart.join(', ')}` : ''}`)
     return { ...p, applied: true, notes }
   } finally {
