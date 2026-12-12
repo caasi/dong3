@@ -47,9 +47,10 @@ const el = () => {
 // atAppend: the classes and parts of a line when it enters the log, and the text of each part then; the log scrolls to
 // the line at that height
 const log = { append: d => { d.atAppend = { classes: [...d.classes], children: [...d.children], texts: d.children.map(c => c.textContent) }; items.push(d) }, querySelectorAll: () => items.filter(d => d.dataset.from === 'server'),
-  scrollHeight: 1000, clientHeight: 400, clientWidth: 390, top: 600, on: {},
+  scrollHeight: 1000, clientHeight: 400, clientWidth: 390, top: 600, on: {}, style: {},
   get scrollTop() { return this.top }, set scrollTop(v) { this.top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)) },
-  addEventListener(type, f) { (this.on[type] ??= []).push(f) }, scroll() { this.on.scroll?.forEach(f => f()) } }
+  addEventListener(type, f) { (this.on[type] ??= []).push(f) }, scroll() { this.on.scroll?.forEach(f => f()) },
+  focused: 0, focus() { this.focused++ } }
 const resized = []  // the callbacks of ResizeObserver; the test calls them after it changes the size of the log
 
 // Each fetch of /audio takes the next step; with no step left it fails.
@@ -113,15 +114,18 @@ const wake = { requests: [], fail: false, delay: 0,
       release() { s.lose(); return Promise.resolve() } }
     this.requests.push(s); return new Promise(r => setTimeout(() => r(s), this.delay)) } }
 const win = {}  // the handlers that the page adds to the window
+// (pointer:coarse): the test sets matches and calls the change listeners. keyRow is the row of keys that holds PTT.
+const coarse = { matches: false, change: [], addEventListener(type, f) { if (type === 'change') this.change.push(f) } }
+const keyRow = { first: null, prepend(x) { this.first = x } }, beforeMeter = []
 const audioContexts = []
 let es
 const ctx = {
   log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(),
-  talk: target(false), check: target(true), half: target(false), meter: el(), awake: target(false), sid: el(), sname: el(),
+  talk: Object.assign(target(false), { parentNode: keyRow }), check: target(true), half: target(false), meter: Object.assign(el(), { before: x => beforeMeter.push(x) }), awake: target(false), sid: el(), sname: el(),
   menu: Object.assign(target(), { hidden: true }), menukey: target(false), pastekey: target(false), dropbox: Object.assign(target(), { hidden: true }),
-  left: target(false), right: target(false),
+  left: target(false), right: target(false), newest: Object.assign(target(), { hidden: true }),
   document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
-  location: { search: '?t=x&debug', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => ({ matches: false }),
+  location: { search: '?t=x&debug', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => coarse,
   navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } close() {} },
@@ -540,7 +544,34 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   log.clientHeight = 200; resized.forEach(f => f())
   assert.equal(log.scrollTop, 100, 'a log that the user scrolled up keeps its place')
   log.clientHeight = 400; log.scrollTop = 1e9; log.scroll()
-  console.log('ok: the newest message is at the bottom; the meter shows the session id and the levels')
+  assert.equal(ctx.newest.hidden, true, 'at the bottom, the key to the newest message is hidden')
+  log.scrollTop = 100; log.scroll()
+  assert.equal(ctx.newest.hidden, false, 'a log scrolled up shows the key to the newest message')
+  ctx.newest.fire('click', { detail: 1 }); log.scroll()
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'the key goes to the newest message')
+  assert.equal(log.focused, 0, 'a pointer click on the key leaves the focus alone')
+  assert.equal(log.style.overflowY, 'hidden', 'the key stops the momentum of a flick: the log cannot scroll for a moment')
+  log.scrollTop = 300  // the momentum of the flick moves the log once more
+  await sleep(80)
+  assert.equal(log.style.overflowY, '', 'then the log scrolls again')
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'and is at the newest message')
+  log.scroll()
+  assert.equal(ctx.newest.hidden, true, 'and hides again')
+  // A key that hides drops the focus to the body. A keyboard user goes on from the log, where the key took them.
+  log.scrollTop = 100; log.scroll(); ctx.newest.fire('click', { detail: 0 }); await sleep(80); log.scroll()
+  assert.equal(log.focused, 1, 'a click from the keyboard moves the focus to the log')
+  log.clientHeight = 290; resized.forEach(f => f())
+  assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'after the key, the log follows new lines again')
+  log.clientHeight = 400; log.scrollTop = 1e9; log.scroll()
+  console.log('ok: the newest message is at the bottom; the meter shows the session id and the levels; a key goes back to it')
+
+  // PTT: on a touch screen a row of its own above the meter, with a mouse the first key of the row.
+  assert.deepEqual(beforeMeter, [], 'with a mouse, PTT stays in the row of keys')
+  coarse.matches = true; coarse.change.forEach(f => f())
+  assert.deepEqual(beforeMeter, [ctx.talk], 'on a touch screen, PTT goes above the meter')
+  coarse.matches = false; coarse.change.forEach(f => f())
+  assert.equal(keyRow.first, ctx.talk, 'back to a mouse, PTT is the first key of the row again')
+  console.log('ok: PTT is above the meter on a touch screen and in the row of keys with a mouse')
 
   // LOCK, keep the screen on (#116). The button acts on the release: a tap starts the mode, a release after HOLD_MS ends it.
   const { awake, half, thr, paste, check, menukey, pastekey } = ctx
