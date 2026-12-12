@@ -1,0 +1,10 @@
+name = "quiver-models"
+defaultTargets = ["QuiverModels", "oracle"]
+
+[[lean_lib]]
+name = "QuiverModels"
+
+# The oracle of tools/quiver/test-oracle.mjs.
+[[lean_exe]]
+name = "oracle"
+root = "Oracle"
