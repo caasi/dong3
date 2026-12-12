@@ -2,7 +2,7 @@
 // The names here are the eDSL: g.* for graphs and homs, io.* for files, cam.* for the page camera.
 // A change of a name changes the language that the agent writes, so change REFERENCE with it.
 import fs from 'node:fs'
-import { count, positionRows } from './store.mjs'
+import { count, positionRows, LOOK } from './store.mjs'
 
 const lateError = what => new Error(`${what} passed the deadline of the run`)
 const late = (until, what) => { if (Date.now() > until) throw lateError(what) }
@@ -276,6 +276,18 @@ const unionTs = variants => variants.map(c => {
 const hom = obj({ hom: str })
 const target = Object.assign(want('must be a string or an object', (v, p) => typeof v === 'string' || (isPlain(v) && hom(v, p) === undefined)), { ts: unionTs([str, hom]) })
 const position = tuple(str, num, num)
+// A look (0.7). A field given as none removes the value that the item had, so the page uses its default.
+const isNone = v => isPlain(v) && v.tag === 'none' && keysAre(v, ['tag'])
+const orNone = c => Object.assign(want(`${c.want}, or none`, (v, p) => {
+  if (isNone(v)) return true
+  try { c(v, p); return true } catch (e) { if (e instanceof Bad) return false; throw e }
+}), { ts: `${c.ts} | None` })
+const size = Object.assign(want('must be a finite number of 0 or more', v => typeof v === 'number' && Number.isFinite(v) && v >= 0), { ts: 'number' })
+const color = Object.assign(want('must be a hex color: #rgb, #rrggbb or #rrggbbaa', v => typeof v === 'string' && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(v)), { ts: 'Color' })
+const title = Object.assign(want('must be a string of at most 1024 characters', v => typeof v === 'string' && v.length <= 1024), { ts: 'string' })
+const nodeLook = obj({ id: str, 'radius?': orNone(size), 'color?': orNone(color), 'title?': orNone(title) })
+const edgeLook = obj({ id: str, 'width?': orNone(size), 'color?': orNone(color), 'title?': orNone(title) })
+const item = Object.assign(want('must be a node id (a string) or an object {id, radius?, color?, title?}', (v, p) => typeof v === 'string' || (isPlain(v) && nodeLook(v, p) === undefined)), { ts: unionTs([str, nodeLook]) })
 const pairs = listOf(tuple(str, str))
 const ends = { path: str, 'id?': str, 'label?': str, 'ragged?': bool }
 const toNode = obj({ node: str, 'zoom?': num }), toPoint = obj({ x: num, y: num, 'zoom?': num })
@@ -302,9 +314,10 @@ export const SHAPES = {
   'g.checkHom': [['hom', str]],
   'g.undo': [['target?', target]],
   'g.history': [['target?', target]],
-  'view.make': [['graph', str], ['o?', obj({ 'ids?': listOf(str), 'from?': viewId, 'version?': num, 'positions?': listOf(position) })]],
-  'view.show': [['graph', str], ['ref', ref], ['ids', listOf(str)]],
-  'view.add': [['graph', str], ['ref', ref], ['ids', listOf(str)]],
+  'view.make': [['graph', str], ['o?', obj({ 'ids?': listOf(item), 'from?': viewId, 'version?': num, 'positions?': listOf(position), 'edges?': listOf(edgeLook) })]],
+  'view.show': [['graph', str], ['ref', ref], ['ids', listOf(item)], ['o?', obj({ 'edges?': listOf(edgeLook) })]],
+  'view.add': [['graph', str], ['ref', ref], ['ids', listOf(item)], ['o?', obj({ 'edges?': listOf(edgeLook) })]],
+  'view.look': [['graph', str], ['ref', ref], ['o', obj({ 'nodes?': listOf(nodeLook), 'edges?': listOf(edgeLook) })]],
   'view.remove': [['graph', str], ['ref', ref], ['ids', listOf(str)]],
   'view.place': [['graph', str], ['ref', ref], ['rows', listOf(position)]],
   'view.layout': [['graph', str], ['ref', ref], ['o?', obj({ 'rounds?': num, 'keep?': bool, 'seed?': num })]],
@@ -315,6 +328,8 @@ export const SHAPES = {
   'view.names': [['graph?', str]],
   'view.get': [['graph', str], ['ref', ref]],
   'view.nodes': [['graph', str], ['ref', ref], ['o?', obj(page)]],
+  'view.nodeLooks': [['graph', str], ['ref', ref], ['o?', obj(page)]],
+  'view.edgeLooks': [['graph', str], ['ref', ref], ['o?', obj(page)]],
   'view.pages': [['graph', str]],
   'io.readCsv': [['path', str], ['o?', obj({ ...page, 'ragged?': bool })]],
   'io.importCsv': [['graph', str], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'ragged?': bool }) })]],
@@ -336,10 +351,45 @@ function checkArgs(op, params, args) {
   })
 }
 
+// The look of an item after the fields that the agent gave (a nodeLook or an edgeLook of SHAPES): a field
+// given as none goes, a field given with a value replaces the old one, and a field not given keeps the old one.
+// old and the result are pairs in the order of fields (LOOK of store.mjs).
+function lookOf(fields, old, given) {
+  const was = new Map(old)
+  return fields.flatMap(f => Object.hasOwn(given, f) ? (isNone(given[f]) ? [] : [[f, given[f]]]) : was.has(f) ? [[f, was.get(f)]] : [])
+}
+// Two items of one id in one op act as one, in their order.
+const byItemId = items => { const m = new Map(); for (const it of items) m.set(it.id, { ...m.get(it.id), ...it }); return m }
+// The looks of a new view, for makeView: each row ([id, x, y, look?]) keeps its look, and the items of the
+// agent go over it. oldEdges: the edge looks of the old view, carried unless the agent gave the edge.
+function looksOf(rows, nodeItems, edgeItems, oldEdges) {
+  const given = byItemId(nodeItems), gave = byItemId(edgeItems)
+  const ids = new Set(rows.map(row => row[0]))
+  for (const id of given.keys()) if (!ids.has(id)) throw new Error(`look of node ${JSON.stringify(id)}, which is not in the view`)
+  const before = new Map(oldEdges)
+  return {
+    looks: rows.map(row => [row[0], given.has(row[0]) ? lookOf(LOOK.node, row[3] ?? [], given.get(row[0])) : row[3] ?? []]).filter(([, l]) => l.length),
+    edges: [...gave].map(([id, e]) => [id, lookOf(LOOK.edge, before.get(id) ?? [], e)]),
+    carried: oldEdges.filter(([id]) => !gave.has(id)),
+  }
+}
+const split = items => ({ ids: items.map(i => typeof i === 'string' ? i : i.id), looks: items.filter(i => typeof i !== 'string') })
+// A look for the code of the sandbox: each field of the kind, as its value or none. This is the shape that a
+// write takes (nodeLook, edgeLook), not an Option, so the code can write back a look that it read.
+const lookOut = (fields, pairs) => { const m = new Map(pairs); return Object.fromEntries(fields.map(f => [f, m.has(f) ? m.get(f) : none])) }
+
 // store: from openStore. cam: { fly(graph, target), viewport(graph) } from the page server.
-// until: the deadline of the run, for the ops that loop on the host.
-export function makeOps(store, cam, { until = Infinity } = {}) {
+// until: the deadline of the run, for the ops that loop on the host. warn: gets each warning of the run (a view
+// that does not match its graph), once for each view: makeOps is called once for each run.
+export function makeOps(store, cam, { until = Infinity, warn = () => {} } = {}) {
   const s = store
+  // A read of a view gives what it can, and the warnings of the view (store.mjs, mismatch). A view never changes,
+  // so one check for each view in a run is enough, also for a paged read.
+  const checked = new Set()
+  const checkView = w => { if (!checked.has(w)) { checked.add(w); s.viewProblems(w).forEach(warn) } return w }
+  // A view that this run made matched when it was made, and the commit checks each write after it. So it is not
+  // checked again: in a loop of writes on a name, each write reads the view that the write before it made.
+  const makeView = (graph, opts) => { const w = s.makeView(graph, opts); checked.add(w); return w }
   // The view of a ref: a name gives the view that it points to (or null when it has none), an id gives itself.
   const viewOfRef = (graph, r) => {
     if (typeof r === 'string') return s.viewOf(graph, r)
@@ -347,22 +397,29 @@ export function makeOps(store, cam, { until = Infinity } = {}) {
     if (g !== graph) throw new Error(`view ${r} is a view of graph ${g}, not of ${graph}`)
     return r
   }
+  // All rows of a view with their looks: [[id, x, y, look]].
+  const rowsOf = w => { checkView(w); const looks = new Map(s.viewNodeLooks(w, ALL)); return s.viewNodes(w, ALL).map(row => [...row, looks.get(row[0]) ?? []]) }
   const mustHave = (graph, r, w) => { if (w == null) throw new Error(`no view named ${r} in graph ${graph}`); return w }
-  // A write on a ref: f gets the rows of the old view ([[id, x, y]], x and y null for a node with no position),
+  // A write on a ref: f gets the rows of the old view ([[id, x, y, look]], x and y null for a node with no position),
   // the version of the new view, and all rows of the old view, and gives the rows of the new one. A name gives a view of the newest
   // version, with the old nodes that the newest version still has, and moves to it. An id keeps its version
   // and moves no name. The new view is made also when it has the same rows: its id is the result.
-  const rewrite = (graph, r, f, { create = false } = {}) => {
+  // f changes no look: a node keeps the look that it had in the old view, and the looks of the old edges go to
+  // the new view (makeView drops an edge that left). looks and edges: the items of the agent, merged over the
+  // old looks (lookOf).
+  const rewrite = (graph, r, f, { create = false, looks = [], edges = [] } = {}) => {
     const old = viewOfRef(graph, r)
     if (old == null && !create) mustHave(graph, r, old)
-    const all = old == null ? [] : s.viewNodes(old, ALL)
+    const all = old == null ? [] : rowsOf(old)
     let rows = all, version
     if (typeof r === 'string') {
       const alive = new Set(s.present(graph, rows.map(row => row[0])))
       rows = rows.filter(row => alive.has(row[0]))
     } else version = s.view(old).version
     const next = f(rows, version, all)
-    const w = s.makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null) })
+    const had = new Map(all.map(row => [row[0], row[3]]))
+    const w = makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null),
+      ...looksOf(next.map(row => [row[0], row[1], row[2], had.get(row[0]) ?? []]), looks, edges, old == null ? [] : s.viewEdgeLooks(old, ALL)) })
     if (typeof r === 'string') s.nameView(graph, r, w)
     return w
   }
@@ -389,24 +446,37 @@ export function makeOps(store, cam, { until = Infinity } = {}) {
     'g.history': graph => s.history(graph).map(c => ({ ...c, undo: option(c.undo) })),
     'g.undo': graph => option(s.undo(graph)),
     // The view ops. A view never changes: each write makes a new view (rewrite).
-    'view.make': (graph, { ids, from, version, positions = [] } = {}) => {
-      if (from == null) return s.makeView(graph, { ids, version, positions })
+    // from copies the positions and the looks of a view, for the nodes and the edges of the new one.
+    'view.make': (graph, { ids: items, from, version, positions = [], edges = [] } = {}) => {
+      let { ids, looks } = items == null ? { looks: [] } : split(items)
+      if (from == null) return makeView(graph, { ids, version, positions, ...looksOf((ids ?? []).map(id => [id]), looks, edges, []) })
       const source = s.view(from).graph
       if (source !== graph) throw new Error(`view ${from} is a view of graph ${source}, not of ${graph}`)
       ids ??= s.nodes(graph, { ...ALL, version }).map(n => n.id)
       const inView = new Set(ids)
-      const copied = s.viewNodes(from, ALL).filter(r => r[1] != null && inView.has(r[0]))
-      return s.makeView(graph, { ids, version, positions: [...copied, ...positionRows(positions)] })
+      const prior = new Map(rowsOf(from).filter(r => inView.has(r[0])).map(r => [r[0], r]))
+      const copied = [...prior.values()].filter(r => r[1] != null)
+      const rows = ids.map(id => prior.get(id) ?? [id, null, null])
+      return makeView(graph, { ids, version, positions: [...copied, ...positionRows(positions)], ...looksOf(rows, looks, edges, s.viewEdgeLooks(from, ALL)) })
     },
-    // The positions of the nodes that stay are kept. makeView refuses an id that the version does not have.
-    'view.show': (graph, r, ids) => rewrite(graph, r, rows => {
-      const at = new Map(rows.map(row => [row[0], row]))
-      return [...new Set(ids)].map(id => at.get(id) ?? [id, null, null])
-    }, { create: true }),
-    'view.add': (graph, r, ids) => rewrite(graph, r, rows => {
-      const have = new Set(rows.map(row => row[0]))
-      return [...rows, ...[...new Set(ids)].filter(id => !have.has(id)).map(id => [id, null, null])]
-    }, { create: true }),
+    // The positions and the looks of the nodes that stay are kept. makeView refuses an id that the version does not have.
+    'view.show': (graph, r, items, { edges = [] } = {}) => {
+      const { ids, looks } = split(items)
+      return rewrite(graph, r, rows => {
+        const at = new Map(rows.map(row => [row[0], row]))
+        return [...new Set(ids)].map(id => at.get(id) ?? [id, null, null])
+      }, { create: true, looks, edges })
+    },
+    'view.add': (graph, r, items, { edges = [] } = {}) => {
+      const { ids, looks } = split(items)
+      return rewrite(graph, r, rows => {
+        const have = new Set(rows.map(row => row[0]))
+        return [...rows, ...[...new Set(ids)].filter(id => !have.has(id)).map(id => [id, null, null])]
+      }, { create: true, looks, edges })
+    },
+    // The looks of the items change, and the positions stay. On a name, the new view is of the newest version, as
+    // for every write on a name: a node that the newest version does not have leaves. On an id, the nodes stay.
+    'view.look': (graph, r, { nodes = [], edges = [] }) => rewrite(graph, r, rows => rows, { looks: nodes, edges }),
     // An id that the old view does not have is an error, as in view.place. A node that the newest version
     // removed is still in the old view, so its removal is not an error.
     'view.remove': (graph, r, ids) => rewrite(graph, r, (rows, version, all) => {
@@ -433,19 +503,27 @@ export function makeOps(store, cam, { until = Infinity } = {}) {
     // A name: the nodes of its view that the newest version still has (rewrite). An id: the same, as a new view of the newest version.
     'view.refresh': (graph, r) => {
       if (typeof r === 'string') return rewrite(graph, r, rows => rows)
-      const all = s.viewNodes(viewOfRef(graph, r), ALL)
+      const all = rowsOf(viewOfRef(graph, r))
       const alive = new Set(s.present(graph, all.map(row => row[0])))
       const rows = all.filter(row => alive.has(row[0]))
-      return s.makeView(graph, { ids: rows.map(row => row[0]), positions: rows.filter(row => row[1] != null) })
+      return makeView(graph, { ids: rows.map(row => row[0]), positions: rows.filter(row => row[1] != null), ...looksOf(rows, [], [], s.viewEdgeLooks(viewOfRef(graph, r), ALL)) })
     },
     'view.name': (graph, name, view) => s.nameView(graph, name, view),
     'view.drop': (graph, name) => s.dropName(graph, name),
     'view.of': (graph, name, opts) => option(s.viewOf(graph, name, opts)),
     'view.names': graph => graph == null ? s.allNames() : s.names(graph).map(n => ({ graph, ...n })),
-    'view.get': (graph, r) => s.view(mustHave(graph, r, viewOfRef(graph, r))),
+    'view.get': (graph, r) => s.view(checkView(mustHave(graph, r, viewOfRef(graph, r)))),
     'view.nodes': (graph, r, opts) => {
-      const w = mustHave(graph, r, viewOfRef(graph, r))
+      const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
       return paged('view.nodes', opts, o => s.viewNodes(w, o), 'view.get(graph, ref).nodes gives the number of nodes of the view').map(([id, x, y]) => [id, x == null ? none : some({ x, y })])
+    },
+    'view.nodeLooks': (graph, r, opts) => {
+      const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
+      return paged('view.nodeLooks', opts, o => s.viewNodeLooks(w, o)).map(([id, l]) => [id, lookOut(LOOK.node, l)])
+    },
+    'view.edgeLooks': (graph, r, opts) => {
+      const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
+      return paged('view.edgeLooks', opts, o => s.viewEdgeLooks(w, o)).map(([id, l]) => [id, lookOut(LOOK.edge, l)])
     },
     'view.pages': graph => cam.pages(graph).map(p => ({ name: option(p.name), view: option(p.view) })),
     'io.readCsv': (path, opts) => readCsv(path, opts, until),
@@ -497,16 +575,18 @@ export const REFERENCE = `The code is the body of a generator function, in stric
 With lang 'ts' the code is TypeScript: the host checks it against the types below before the run (strict: an index of a list or a key of a map can be undefined, and an option that you give cannot be undefined, so leave it out), and a type error stops the run before any op. With lang 'js' (the default) no types are checked.
 Writes must run in a task: yield* task('name', function* () { ... }). A task is one undo unit; a nested task joins the outer one; a task that throws rolls back.
 The writes of a task run at its next read or at its end. So the error of a write (for example a missing node) comes from that read, or from the end of the task, and it drops every write since the last read. To catch the error of some writes and go on, put them in a nested task and catch that task. The start of a nested task also runs the writes kept before it, so a read just before the nested task keeps their errors out of that catch.
-Values cross to the host as JSON. No value is null, with one exception: a store of 0.4 can hold a null inside a prop value, and an older version can hold a prop whose value is null. So can the newest version, when a session of 0.4 writes it while this session runs: the next open of the store removes such a prop. An op gives such a null as it is, and the run cannot return it or send it back: remove the key with {remove: [key]}, or return a part of the value. Otherwise: an absent value is some(value) or none (Option below), and some and none are defined. A trailing argument that you do not give is left out. A field that you do not give must not be in the object: an op refuses undefined at any depth, and null, Infinity, NaN, a function, a Set, a Map, other objects that are not plain and a value deeper than 500 levels, with the place of the value; so does the result of the run. An op also refuses a key that is not in its type, an argument of another shape, and an extra argument, with the place. At any depth, a key named toJSON or __proto__ is refused, and so is a string (a value or a key) with half of a character (a lone surrogate): do not cut a string with slice in the middle of an emoji. Data that an older version stored can hold such a key or string: an op gives it, and the run cannot send it back. A prop value that is exactly some(v) or none is refused: give v, or leave the key out. The types allow it, so a TypeScript run fails there at run time. A recursion deeper than about 600 levels of yield* (about 1300 levels of a plain function) throws InternalError: stack overflow: walk a deep graph with a loop and a list of the nodes to visit. A yield in the head of a for...of, as in for (const x of yield* op) or for (const e of Object.entries(yield* op)), stops the run before its first op with an InternalError (stack underflow or nip_catch), also in a function that is never called: write const xs = yield* op; for (const x of xs).
+Values cross to the host as JSON. No value is null, with one exception: a store of 0.4 can hold a null inside a prop value, and an older version can hold a prop whose value is null. So can the newest version, when a session of 0.4 writes it while this session runs: the next open of the store removes such a prop. An op gives such a null as it is, and the run cannot return it or send it back: remove the key with {remove: [key]}, or return a part of the value. Otherwise: an absent value is some(value) or none (Option below), and some and none are defined. A field of a look is the exception: it is its value or none, in reads too, because a write takes that shape (Looks below). A trailing argument that you do not give is left out. A field that you do not give must not be in the object: an op refuses undefined at any depth, and null, Infinity, NaN, a function, a Set, a Map, other objects that are not plain and a value deeper than 500 levels, with the place of the value; so does the result of the run. An op also refuses a key that is not in its type, an argument of another shape, and an extra argument, with the place. At any depth, a key named toJSON or __proto__ is refused, and so is a string (a value or a key) with half of a character (a lone surrogate): do not cut a string with slice in the middle of an emoji. Data that an older version stored can hold such a key or string: an op gives it, and the run cannot send it back. A prop value that is exactly some(v) or none is refused: give v, or leave the key out. The types allow it, so a TypeScript run fails there at run time. A recursion deeper than about 600 levels of yield* (about 1300 levels of a plain function) throws InternalError: stack overflow: walk a deep graph with a loop and a list of the nodes to visit. A yield in the head of a for...of, as in for (const x of yield* op) or for (const e of Object.entries(yield* op)), stops the run before its first op with an InternalError (stack underflow or nip_catch), also in a function that is never called: write const xs = yield* op; for (const x of xs).
 Each task makes a version of the graphs that it wrote. The reads give the latest version; g.nodes, g.edges and g.count take {version} to read an older one.
 Graphs: ids are strings; parallel edges and self-loops are fine; a repeated id in g.removeNodes is fine. A patch cannot set and remove the same key. A where value matches a prop of the same JSON type and value: true does not match 1, and '1' does not match 1. A limit or an offset is an integer of 0 or more. With no limit, g.nodes, g.edges, g.neighbors and view.nodes give up to 1000 rows, and throw when there are more: give limit to read a page.
 Words: a data graph holds facts: its nodes are things, and its edges are relations between them. A type graph is a graph too: its nodes are kinds of nodes (Person, District), and its edges are kinds of edges (Person -registered in-> District). A hom (homomorphism) maps the nodes and edges of one graph to another graph (Homomorphisms below). A typing of a data graph is a hom into a type graph: the kind of a node or an edge is its image, and a node or an edge that the hom does not map has no kind. Any graph can be a type graph, and a data graph can have more than one typing.
 Homomorphisms: a map can be partial. A mapped edge must go to an edge whose ends are the images of its ends, or the task rolls back. A hom stays on the versions of dom and cod at the end of its task: later writes to the graphs do not change it. For newer versions, make a new hom ({from} copies the map). In the task that makes a hom, the versions of g.checkHom are final only at the end of the task.
 Undo: g.undo (outside a task) takes back the last task of this session, or with a graph or {hom: id} the last task that wrote it, also of an ended session. An undo is a new version, listed by g.history. It is refused when a later task wrote another graph or hom of that task. A task that only makes views changes no graph: g.history() does not list it, g.undo() does not take it back, and its views stay. The copy of a store of 0.2 is not taken back. Nor is the first open of 0.4, which made a view named main of each graph that had positions, or an open of 0.5 that removed the null props of 0.4 ("remove the null props of 0.4" in g.history): an undo of such a graph stops there, also for the tasks before it.
-Views: a page shows a view, never the whole graph. A view is a subgraph with positions, pinned to a version of its graph, and it never changes: each write gives a new view. It shows the edges of that version whose two ends are in it. Work on a view name, as the human does: with a name as ref, view.show, view.add, view.remove, view.place, view.layout and view.refresh make a view of the newest version, with the nodes of the old view that the newest version still has, and move the name to it. A page of the name changes in place. view.show and view.add make a name that does not exist. view.remove refuses a node that the view does not have. A view id as ref works as a detached HEAD of git: the new view keeps the version of that view, and no name moves (view.name moves a name to it later). view.refresh is the exception: on an id too, it makes a view of the newest version. Use an id only when the work needs an older version, or a view that no page shows yet. Each write gives the id of the new view, and needs a task. view.make makes a view with no name: with no ids it takes all nodes; with no version it is pinned to the newest version of the graph; from copies the positions of a view. view.drop removes a name: its views stay, and g.undo(graph) gives the name back. view.names() lists the names of all graphs. view.pages gives the open pages of the graph in this session, with the name that each page follows (none for a page of one view) and the view that the server sent to the page last: a page can still be reading it. All views of a graph use the coordinates of the graph: view.layout starts each layout around the origin, and its size grows with the number of nodes (a side of about 10 × √n), so two layouts overlap but do not cover the same area. keep holds placed nodes where they are. The layout stops at the deadline of the run: 120 s. A name is 1 to 64 letters, digits, "_" or "-", and not "v". A move of a name is a write of the graph, so g.undo(graph) moves it back. In view.get, version is the version of the graph that the view shows, and made is the commit that made the view, which g.history() does not list when its task only made views.
+Views: a page shows a view, never the whole graph. A view is a subgraph with positions, pinned to a version of its graph, and it never changes: each write gives a new view. It shows the edges of that version whose two ends are in it. Work on a view name, as the human does: with a name as ref, view.show, view.add, view.look, view.remove, view.place, view.layout and view.refresh make a view of the newest version, with the nodes of the old view that the newest version still has, and move the name to it. A page of the name changes in place. view.show and view.add make a name that does not exist. view.remove refuses a node that the view does not have. A view id as ref works as a detached HEAD of git: the new view keeps the version of that view, and no name moves (view.name moves a name to it later). view.refresh is the exception: on an id too, it makes a view of the newest version. Use an id only when the work needs an older version, or a view that no page shows yet. Each write gives the id of the new view, and needs a task. view.make makes a view with no name: with no ids it takes all nodes; with no version it is pinned to the newest version of the graph; from copies the positions and the looks of a view. view.drop removes a name: its views stay, and g.undo(graph) gives the name back. view.names() lists the names of all graphs. view.pages gives the open pages of the graph in this session, with the name that each page follows (none for a page of one view) and the view that the server sent to the page last: a page can still be reading it. All views of a graph use the coordinates of the graph: view.layout starts each layout around the origin, and its size grows with the number of nodes (a side of about 10 × √n), so two layouts overlap but do not cover the same area. keep holds placed nodes where they are. The layout stops at the deadline of the run: 120 s. A name is 1 to 64 letters, digits, "_" or "-", and not "v". A move of a name is a write of the graph, so g.undo(graph) moves it back. In view.get, version is the version of the graph that the view shows, and made is the commit that made the view, which g.history() does not list when its task only made views.
+Looks: a view holds a look for each node and edge that has one: a radius, a color and a title for a node, and a width, a color and a title for an edge. A radius and a width are in the units of the view, so they grow when the human zooms in. A color is #rgb, #rrggbb or #rrggbbaa. With no look, the page draws a node as a point in the color of its first label, with its id, and an edge as a line. The page draws the edges between the same two nodes side by side, and an edge from a node to itself as a drop out of the node, in the widest free angle around it, that grows with the radius. Each parallel edge, each loop, each edge that has a look and each edge that ends at a node with a radius stops a few px before the rim of each node; only a plain edge alone between two nodes with no radius goes from center to center. A radius or a width of 0 draws 1 CSS px: a disc of radius 1 px, a stroke 1 px wide. The page hides such an edge when it would show less than 6 px, and draws a short mark across the line between the two nodes. Between two nodes that touch or overlap, a straight edge, and a parallel edge in a group with no width, hide at every zoom; a parallel edge in a group with widths bends by those widths and can show. When the view is close, the mark shows the title of the edge when one edge hides and it has a title, and else +N (the number of hidden edges between the two nodes). view.make, view.show and view.add take {id, ...look} in place of an id, and {edges: [{id, ...look}]}; view.look changes the looks of items that are in the view. A field that you leave out keeps its value, and none removes it. A write on a view keeps the looks of the nodes and edges that stay; an edge that leaves the view, or that the newest version does not have, loses its look. A look of an item that is not in the view is refused. A view that a task makes after a write of its graph is pinned to the version of the task, so a later write of the same task must keep it whole: the task fails at its end when that write removes a node of the view, or removes or replaces the edge of an edge look of the view so that the edge is gone or has an end outside the view, also for a look that a write on a view carried from the old view. A view that a task makes before its first write of the graph is pinned to the version before the task, and the later writes do not change it. view.nodeLooks and view.edgeLooks give the items that have a look, with each field as its value or none: the shape that a write takes, so view.look(graph, ref, {nodes: [{id, ...look}]}) writes back a look that you read. The title of a node replaces its id on the page; the title of an edge shows at its middle when the view is close.
 Files: with no edge id column, the edge ids are e0, e1, ...: a second such import into the same graph fails. The paths are read with the file access of this session, and must be regular files. readCsv reads only the rows that offset and limit need. importCsv refuses a column name (id, src, tgt, label) that the header does not have. Both CSV ops refuse a row with another number of fields than the header, with its line in the file; ragged: true reads a missing field as '' and drops an extra one. Only an empty line is skipped: a line "" is a row. A quote that is not closed is refused, with its line. A column name that comes again gets a number (k, k (2)), and importCsv refuses such a name as a column that it reads. A column named toJSON or __proto__ is refused. The CSV ops stop at the deadline of the run.
 Camera of the pages: the camera looks at the coordinates of the graph, so it is one for each graph, not for each view. cam.fly moves each page of the graph; with {node}, each page goes to the position of the node in its own view, and a page whose view does not have the node does not move (pages counts all open pages of the graph). cam.viewport gives the viewport that a page of the graph sent last, or none when no open page sent one. The human can pan and zoom.
 A run that fails gives {error, committed, rolledBack, logs}, also when the type check fails: committed lists the tasks of the run that ended before the error, and they stay; rolledBack lists the open tasks that the error took back.
+The writes keep each view in step with its version, but a store that an older version or another program wrote can break that. An op that reads a view (view.get, view.nodes, view.nodeLooks, view.edgeLooks, and each write on a view, which reads the old view) then gives what it can read, and the result of the run, also of a failed run, gets warnings: a list of lines before logs, one for each kind of problem of each view (a node or an edge look that the version of the view does not have, an edge look with an end outside the view), with the first 5 ids. The page of the view shows a "!". A run with no such problem has no warnings key. Decide with the user what to do: view.refresh on a name makes a view with only the nodes and the looks that the newest version has.
 log(...values) adds a line to the result, and shows each value as it is (undefined, NaN, a Set), to a depth of 100 levels: it is not a boundary. return gives the result.
 Types:
 ${TYPES}`

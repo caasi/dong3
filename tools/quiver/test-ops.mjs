@@ -12,6 +12,7 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
 const ops_module = await import(path.join(REPO, 'plugins/quiver/server/ops.mjs'))
 const { makeOps, parseCsv, forceLayout, some, none } = ops_module
+const { DatabaseSync } = await import('node:sqlite')
 
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
@@ -355,10 +356,11 @@ test('no op gives a null, at any depth of its result', async () => {
     const v = await call('view.make', 'G', { positions: [['a', 1, 2]] }); await call('view.name', 'G', 'main', v)
     const w = await call('view.place', 'G', v, [['b', 3, 4]]); await call('view.layout', 'G', w, { rounds: 1 }); await call('view.refresh', 'G', 'main')
     await call('view.show', 'G', 'tmp', ['a']); await call('view.add', 'G', 'tmp', ['b']); await call('view.remove', 'G', 'tmp', ['b']); await call('view.drop', 'G', 'tmp')
+    await call('view.look', 'G', 'main', { nodes: [{ id: 'a', radius: 2, color: '#f80' }], edges: [{ id: 'x', title: 'self' }] })
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'],
-    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', { x: 0, y: 0 }], ['cam.viewport', 'G'], ['cam.viewport', 'none'],
+    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', { x: 0, y: 0 }], ['cam.viewport', 'G'], ['cam.viewport', 'none'],
     ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', 'G')
@@ -570,5 +572,189 @@ test('a paged read with no limit refuses more than 1000 rows, and a read with a 
   assert.equal(ops['g.nodes']('G', { limit: 2000 }).length, 1002)
   assert.equal(ops['g.nodes']('G', { offset: 1000, limit: 1000 }).length, 2)
   assert.equal(ops['g.nodes']('G', { label: 'none' }).length, 0, 'a filter that gives few rows needs no limit')
+  done()
+})
+
+// #164: a look for each node and edge of a view.
+function looked() {
+  const t = fresh()
+  t.s.task('g', () => {
+    t.ops['g.addGraph']('G')
+    t.ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+    t.ops['g.addEdges']('G', [{ id: 'ab', src: 'a', tgt: 'b' }, { id: 'bc', src: 'b', tgt: 'c' }])
+  })
+  return t
+}
+const nodeLook = (radius, color, title) => ({ radius, color, title })
+
+test('looks: view.show takes a look with an id, and view.nodeLooks gives each field as the value or none', () => {
+  const { s, ops, done } = looked()
+  s.task('v', () => ops['view.show']('G', 'main', ['a', { id: 'b', radius: 3, color: '#f80' }], { edges: [{ id: 'ab', width: 0.5, title: 'knows' }] }))
+  assert.deepEqual(ops['view.nodeLooks']('G', 'main'), [['b', nodeLook(3, '#f80', none)]], 'a node with no look has no row')
+  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [['ab', { width: 0.5, color: none, title: 'knows' }]])
+  const d = s.drawView(s.viewOf('G', 'main'))
+  assert.deepEqual(d.nodes.map(n => n[4]), [[], [['radius', 3], ['color', '#f80']]])
+  assert.deepEqual(d.edges.map(e => e[4]), [[['width', 0.5], ['title', 'knows']]])
+  done()
+})
+
+test('looks: a write on a view keeps the looks of the items that stay, and an edge that leaves loses its look', () => {
+  const { s, ops, done } = looked()
+  s.task('v', () => {
+    ops['view.show']('G', 'main', [{ id: 'a', title: 'A' }, 'b', 'c'], { edges: [{ id: 'ab', color: '#00ff00' }, { id: 'bc', width: 2 }] })
+    ops['view.place']('G', 'main', [['a', 1, 1]])
+    ops['view.layout']('G', 'main', { rounds: 1, keep: true })
+    ops['view.add']('G', 'main', ['a'])
+    ops['view.remove']('G', 'main', ['c'])
+  })
+  assert.deepEqual(ops['view.nodeLooks']('G', 'main'), [['a', nodeLook(none, none, 'A')]])
+  assert.deepEqual(ops['view.edgeLooks']('G', 'main').map(r => r[0]), ['ab'], 'bc left with c, with no error')
+  s.task('rm', () => ops['g.removeEdges']('G', ['ab']))
+  s.task('r', () => ops['view.refresh']('G', 'main'))
+  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [], 'the newest version has no edge ab')
+  assert.deepEqual(ops['view.nodeLooks']('G', 'main').map(r => r[0]), ['a'])
+  done()
+})
+
+test('looks: view.look changes only the fields given, none removes one, and the nodes and positions stay', () => {
+  const { s, ops, done } = looked()
+  s.task('v', () => {
+    ops['view.show']('G', 'main', [{ id: 'a', radius: 1, color: '#123' }, 'b'], { edges: [{ id: 'ab', width: 1, title: 't' }] })
+    ops['view.place']('G', 'main', [['b', 5, 6]])
+    ops['view.look']('G', 'main', { nodes: [{ id: 'a', color: none, title: 'A' }, { id: 'b', radius: 2 }], edges: [{ id: 'ab', title: none }] })
+  })
+  assert.deepEqual(ops['view.nodeLooks']('G', 'main'), [['a', nodeLook(1, none, 'A')], ['b', nodeLook(2, none, none)]])
+  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [['ab', { width: 1, color: none, title: none }]])
+  assert.deepEqual(ops['view.nodes']('G', 'main'), [['a', none], ['b', some({ x: 5, y: 6 })]])
+  s.task('clear', () => ops['view.look']('G', 'main', { edges: [{ id: 'ab', width: none }] }))
+  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [], 'a look with no field is no look')
+  done()
+})
+
+test('looks: a look that the code reads can be written back as it is', () => {
+  const { s, ops, done } = looked()
+  s.task('v', () => {
+    ops['view.show']('G', 'main', [{ id: 'a', radius: 1, title: 'A' }, { id: 'b', color: '#123' }, 'c'], { edges: [{ id: 'ab', width: 2, color: '#fff' }, { id: 'bc', title: 't' }] })
+    ops['view.show']('G', 'copy', ['a', 'b', 'c'])
+  })
+  const nodes = ops['view.nodeLooks']('G', 'main'), edges = ops['view.edgeLooks']('G', 'main')
+  s.task('back', () => ops['view.look']('G', 'copy', { nodes: nodes.map(([id, l]) => ({ id, ...l })), edges: edges.map(([id, l]) => ({ id, ...l })) }))
+  assert.deepEqual([ops['view.nodeLooks']('G', 'copy'), ops['view.edgeLooks']('G', 'copy')], [nodes, edges])
+  done()
+})
+
+test('looks: a look of an item that is not in the view is refused', () => {
+  const { s, ops, done } = looked()
+  s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
+  assert.throws(() => s.task('n', () => ops['view.look']('G', 'main', { nodes: [{ id: 'c', radius: 1 }] })), /look of node "c", which is not in the view/)
+  assert.throws(() => s.task('e', () => ops['view.look']('G', 'main', { edges: [{ id: 'bc', width: 1 }] })), /look of edge "bc", which is not in the view/)
+  assert.throws(() => s.task('x', () => ops['view.add']('G', 'main', ['a'], { edges: [{ id: 'nope', width: 1 }] })), /look of edge "nope", which is not in the view/)
+  done()
+})
+
+test('looks: the shape of a look is checked, with the place', () => {
+  const { s, ops, done } = looked()
+  for (const [items, re] of [
+    [[{ id: 'a', color: 'red' }], /argument 3 of view.show at \[0\] must be a node id \(a string\) or an object|at \[0\]\.color must be a hex color/],
+    [[{ id: 'a', radius: -1 }], /at \[0\]\.radius must be a finite number of 0 or more, or none/],
+    [[{ id: 'a', title: 'x'.repeat(1025) }], /at \[0\]\.title must be a string of at most 1024 characters/],
+    [[{ id: 'a', size: 1 }], /at \[0\]\.size is not a key of it/],
+    [[{ id: 'a', radius: some(1) }], /at \[0\]\.radius must be a finite number of 0 or more, or none/],
+  ]) assert.throws(() => s.task('v', () => ops['view.show']('G', 'main', items)), re, JSON.stringify(items))
+  for (const c of ['#abc', '#AABBCC', '#aabbcc80']) s.task('ok', () => ops['view.show']('G', 'main', [{ id: 'a', color: c }]))
+  done()
+})
+
+test('looks: view.make takes looks, and with from copies the looks of that view', () => {
+  const { s, ops, done } = looked()
+  const [v, w] = s.task('v', () => {
+    const v = ops['view.make']('G', { ids: [{ id: 'a', radius: 4 }, 'b', 'c'], edges: [{ id: 'bc', color: '#fff' }] })
+    return [v, ops['view.make']('G', { ids: ['a', { id: 'b', title: 'B' }], from: v })]
+  })
+  assert.deepEqual(ops['view.nodeLooks']('G', v).map(r => r[0]), ['a'])
+  assert.deepEqual(ops['view.nodeLooks']('G', w), [['a', nodeLook(4, none, none)], ['b', nodeLook(none, none, 'B')]])
+  assert.deepEqual(ops['view.edgeLooks']('G', w), [], 'c is not in w, so bc is not')
+  done()
+})
+
+test('looks: a change of a look only is a change of the drawn view', async () => {
+  const { s, ops, done } = looked()
+  const { drawChange } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
+  const v = s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
+  const w = s.task('l', () => ops['view.look']('G', 'main', { nodes: [{ id: 'a', color: '#f00' }], edges: [{ id: 'ab', width: 2 }] }))
+  const c = drawChange(s.drawView(v), s.drawView(w))
+  assert.deepEqual(c.nodes.map(n => n[0]), ['a'])
+  assert.deepEqual(c.edges, [['ab', 'a', 'b', null, [['width', 2]]]])
+  assert.deepEqual([c.drop, c.cut], [[], []])
+  done()
+})
+
+test('a read of a view that does not match its graph gives what it can, and one warning for each problem of each view in the run', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
+  const file = path.join(dir, 'quiver.db')
+  const s = openStore(file)
+  const warnings = []
+  const ops = makeOps(s, { pages: () => [], fly: () => ({ pages: 0 }), viewport: () => none }, { warn: w => warnings.push(w) })
+  s.task('g', () => {
+    ops['g.addGraph']('G')
+    ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }])
+    ops['g.addEdges']('G', [{ id: 'ab', src: 'a', tgt: 'b' }])
+    ops['view.show']('G', 'main', [{ id: 'a', radius: 1 }, 'b'], { edges: [{ id: 'ab', width: 2 }] })
+  })
+  const w = s.viewOf('G', 'main'), at = s.view(w).version
+  assert.deepEqual(ops['view.nodes']('G', 'main').map(r => r[0]), ['a', 'b'])
+  assert.deepEqual(warnings, [], 'a view that matches gives no warning')
+  const db = new DatabaseSync(file)
+  db.exec("DELETE FROM node WHERE graph = 'G' AND id = 'b'; DELETE FROM edge WHERE graph = 'G' AND id = 'ab'")
+  db.close()
+  const again = makeOps(s, { pages: () => [], fly: () => ({ pages: 0 }), viewport: () => none }, { warn: w => warnings.push(w) })
+  assert.deepEqual(again['view.nodes']('G', 'main').map(r => r[0]), ['a', 'b'])
+  assert.deepEqual(again['view.nodeLooks']('G', 'main').map(r => r[0]), ['a'])
+  assert.deepEqual(again['view.edgeLooks']('G', 'main').map(r => r[0]), ['ab'])
+  assert.equal(again['view.get']('G', 'main').nodes, 2)
+  assert.deepEqual(warnings, [
+    `view ${w} does not match version ${at} of graph G: it has nodes that the version does not have: "b"`,
+    `view ${w} does not match version ${at} of graph G: it has looks of edges that the version does not have: "ab"`,
+  ], 'each problem once, for all the reads of the view in one run')
+  // A write on the name reads the old view too, and the new view matches its graph.
+  warnings.length = 0
+  const fixed = s.task('fix', () => again['view.refresh']('G', 'main'))
+  assert.equal(warnings.length, 0, 'the old view warned once in this run already')
+  assert.deepEqual(s.viewProblems(fixed), [])
+  assert.deepEqual(again['view.nodes']('G', 'main').map(r => r[0]), ['a'])
+  s.close(); fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a run does not check a view that it made: the view matched when it was made, and the commit checks the writes after it', () => {
+  const { s, ops, done } = looked()
+  const checked = []
+  const viewProblems = s.viewProblems
+  s.viewProblems = w => { checked.push(w); return viewProblems(w) }
+  s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
+  const first = s.viewOf('G', 'main')
+  assert.deepEqual(checked, [], 'a new name has no old view')
+  // A second run. Each write on a name reads the old view: after the first write, the view that the write before it made.
+  const run = makeOps(s, { pages: () => [], fly: () => ({ pages: 0 }), viewport: () => none })
+  s.task('loop', () => { for (let i = 0; i < 3; i++) run['view.place']('G', 'main', [['a', i, i]]) })
+  s.task('add', () => run['view.add']('G', 'main', ['c']))
+  const made = s.task('make', () => run['view.make']('G', { from: s.viewOf('G', 'main') }))
+  assert.deepEqual(run['view.nodes']('G', made).map(r => r[0]), ['a', 'b', 'c'])
+  assert.deepEqual(checked, [first], 'only the view that this run did not make')
+  done()
+})
+
+test('looks: a task fails when a later write replaces the edge of a look that a write on the view carried, with an end outside the view', () => {
+  const { s, ops, done } = looked()
+  s.task('v', () => ops['view.show']('G', 'main', ['a', 'b'], { edges: [{ id: 'ab', width: 2 }] }))
+  const move = tgt => s.task('carry', () => {
+    ops['g.addNodes']('G', [{ id: 'd' }])
+    ops['view.place']('G', 'main', [['a', 1, 1]])
+    ops['g.removeEdges']('G', ['ab'])
+    ops['g.addEdges']('G', [{ id: 'ab', src: 'a', tgt }])
+  })
+  assert.throws(() => move('c'), /view \d+ has looks of edges with an end outside the view: "ab"/)
+  assert.throws(() => s.task('node', () => { ops['g.addNodes']('G', [{ id: 'd' }]); ops['view.place']('G', 'main', [['a', 1, 1]]); ops['g.removeNodes']('G', ['b']) }), /view \d+ has nodes that its version does not have: "b"/)
+  move('b')
+  assert.deepEqual(ops['view.edgeLooks']('G', 'main').map(r => r[0]), ['ab'], 'both ends in the view: the carried look stays')
   done()
 })

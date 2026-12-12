@@ -103,6 +103,24 @@ test('a run with lang ts: a type error stops the run before any op, with the lin
   done()
 })
 
+test('a run with lang ts writes back the looks that it reads, with no conversion', async () => {
+  const { run, done } = fresh()
+  const r = await run(`yield* task('g', function* () {
+    yield* g.addGraph('G')
+    yield* g.addNodes('G', [{ id: 'a' }, { id: 'b' }])
+    yield* g.addEdges('G', [{ id: 'ab', src: 'a', tgt: 'b' }])
+    yield* view.show('G', 'main', [{ id: 'a', radius: 2, title: 'A' }, 'b'], { edges: [{ id: 'ab', color: '#fff' }] })
+    yield* view.show('G', 'copy', ['a', 'b'])
+  })
+  const nodes = yield* view.nodeLooks('G', 'main'), edges = yield* view.edgeLooks('G', 'main')
+  yield* task('back', function* () {
+    yield* view.look('G', 'copy', { nodes: nodes.map(([id, l]) => ({ id, ...l })), edges: edges.map(([id, l]) => ({ id, ...l })) })
+  })
+  return [yield* view.nodeLooks('G', 'copy'), yield* view.edgeLooks('G', 'copy')]`)
+  assert.deepEqual(r, { result: [[['a', { radius: 2, color: { tag: 'none' }, title: 'A' }]], [['ab', { width: { tag: 'none' }, color: '#fff', title: { tag: 'none' } }]]], logs: [] })
+  done()
+})
+
 test('a failure of tsc itself is not reported as type errors', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-tsc-'))
   const fake = path.join(dir, 'tsc.mjs')
