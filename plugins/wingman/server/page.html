@@ -30,9 +30,13 @@ body{font:15px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono"
 /* viewport-fit=cover lets the page fill the sides of a phone in landscape. Each part adds the safe-area inset on its
    outer side, so its text stays off the notch and the home bar. */
 :focus-visible{outline:2px solid var(--amber);outline-offset:2px}
-#waker:focus-visible{outline-offset:-4px}  /* it covers the window: an outer ring is off screen */
+#waker:focus-visible,#log:focus-visible{outline-offset:-4px}  /* they reach the edges of the window: an outer ring is off screen */
 /* name the parts: a browser extension can inject its own element into body, and a body>* rule would restyle it */
 #view{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+/* over the bottom right of the log while the user reads older messages: the negative top margin lifts it onto the log,
+   and the bottom margin gives the space back, so the log keeps its height */
+#newest{flex:none;align-self:flex-end;width:2.75rem;font-size:1.1rem;padding:0;position:relative;z-index:1;
+  margin:calc(-2.75rem - var(--s2)) max(calc(var(--s3) + env(safe-area-inset-right,0px)),(100% - 50em)/2) var(--s2) 0}
 
 /* --- the call strip --- */
 #codec{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--s2);
@@ -79,7 +83,7 @@ body.asleep #meter>b{opacity:.35}
 /* The first touch only wakes the page: a layer over all of it takes the touch, so the touch does not also press a key.
    Some browsers send no pointer event for a touch on a disabled key. */
 #waker{display:none;position:fixed;inset:0;z-index:9;background:transparent;border:0;min-height:0;padding:0}
-#waker::before{display:none}
+#waker::before,#newest::before{display:none}  /* the lamp shows a state; these keys have none */
 body.asleep #waker{display:block}
 /* idle is dim, so the full brightness of a blink stands out */
 /* Only the lit segments dim, blink and pulse: the unlit ones stay as they are, as on a real display. */
@@ -248,7 +252,8 @@ hr{border:0;border-top:1px solid var(--line)}
   color:var(--bg)}
 </style>
 <main id=view>
-<div id=log role=log aria-label=Messages></div>
+<div id=log role=log aria-label=Messages tabindex=-1></div>
+<button type=button id=newest hidden aria-label="Go to the newest message" title="Go to the newest message">&#x2193;</button>
 <section id=dropbox hidden aria-label="Drop zone">
 <textarea id=paste rows=3 aria-label="Drop zone" placeholder="Paste or drag text or files here for Claude. No need to send: Claude reads it when needed, then clears it."></textarea>
 <ul id=dropped aria-label="Files in the drop zone"></ul>
@@ -300,7 +305,13 @@ const atBottom=()=>log.scrollHeight-log.scrollTop-log.clientHeight<48, toBottom=
 // the observer and must not clear the flag, so only a scroll at the size of the last check counts.
 let stuck=true, size='';
 const sizeOf=()=>log.clientWidth+'x'+log.clientHeight;
-log.addEventListener('scroll',()=>{ if(sizeOf()===size) stuck=atBottom() });
+log.addEventListener('scroll',()=>{ if(sizeOf()===size) stuck=atBottom(); newest.hidden=atBottom() });
+// A flick of the log keeps scrolling after the finger leaves it (momentum), and that scroll would undo the jump. A log
+// that cannot scroll for a moment loses the momentum (iOS Safari); then the jump goes to the bottom of the log again.
+// At the bottom the key hides, and a hidden key drops the focus to the body: a click from the keyboard (detail 0) moves
+// the focus to the log, so a keyboard user goes on from the newest message.
+newest.addEventListener('click',e=>{ stuck=true; if(e.detail===0) log.focus({preventScroll:true}); log.style.overflowY='hidden'; toBottom();
+  setTimeout(()=>{ log.style.overflowY=''; toBottom() },50) });
 new ResizeObserver(()=>{ size=sizeOf(); if(stuck) toBottom() }).observe(log);
 // Returns the new line, or nothing after the stop.
 // A line is built whole (its level, its parts, its origin) before it enters the log: a class or a part added after the
