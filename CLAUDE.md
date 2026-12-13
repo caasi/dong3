@@ -74,16 +74,20 @@ The author decided this on 2026-12-10. A silent failure is not allowed, so code 
 
 ### The text of an MCP server has a length limit in Claude Code
 
-Claude Code cuts the text that an MCP server gives to the agent (https://code.claude.com/docs/en/mcp, section "For MCP server authors"):
+Claude Code cuts the text that an MCP server gives to the agent (https://code.claude.com/docs/en/mcp, section "Tool search for MCP server authors"):
 
 - The server instructions, and the description of a tool that loads upfront: 4,096 characters.
 - The description of a tool that Claude loads through tool search: 16,384 characters.
 
-The agent gets the first part of the text and then `… [truncated]`. It cannot read the rest. A tool loads upfront when tool search is off, or when the user sets `alwaysLoad` for the server, so the same tool can get either limit. The user can change both limits with `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`, but a plugin cannot set it.
+These limits apply from Claude Code v2.1.296. Before that version, the shorter limit was 2,048 characters. The agent sees the text before the cut, then `… [truncated]` (observed in a session, not in the docs).
 
-- Keep the server instructions and each tool description at 4,096 characters or less. Then the text is complete with both limits.
-- Put the facts that every call needs, and the words that the agent searches for, near the start. Tool search reads only the part within the 4,096-character limit.
-- Put long reference text behind a tool that gives one topic on request, not in a description. The Anthropic post "Code execution with MCP for efficient agents" (https://www.anthropic.com/engineering/code-execution-with-mcp, section "Progressive disclosure") describes this pattern.
+A tool loads upfront when tool search is off, when the tool is marked to load upfront, or when the user exempts its server from deferral. So the same tool can get either limit. The server can set `"anthropic/alwaysLoad"` in the `_meta` of a tool. With `false`, the tool of a plugin stays deferred also when the user sets `"alwaysLoad": true` for the server (v2.1.285 or later).
+
+The user can set `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`. Claude Code then uses that one number for both limits, so a small value makes both limits shorter. It is a setting of the session of the user, so a plugin does not depend on it.
+
+- Keep the server instructions and each tool description at 4,096 characters or less. Then the text is complete with both default limits.
+- Put the facts that every call needs, and the words that the agent searches for, near the start. Tool search reads only the part within the shorter limit.
+- Put long reference text behind a tool that gives one topic on request, not in a description. The Anthropic post "Code execution with MCP for efficient agents" (https://www.anthropic.com/research/code-execution-with-mcp, section "Progressive disclosure") describes this pattern: a `search_tools` tool with a detail level.
 
 Note: the description of the quiver tool `run` includes `REFERENCE` and is 19,536 characters long, so it is over both limits now.
 
