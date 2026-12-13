@@ -89,7 +89,7 @@ The user can set `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`. Claude Code then uses
 - Put the facts that every call needs, and the words that the agent searches for, near the start. Tool search reads only the part within the shorter limit.
 - Put long reference text behind a tool that gives one topic on request, not in a description. The Anthropic post "Code execution with MCP for efficient agents" (https://www.anthropic.com/research/code-execution-with-mcp, section "Progressive disclosure") describes this pattern: a `search_tools` tool with a detail level.
 
-Note: the description of the quiver tool `run` includes `REFERENCE` and is 19,536 characters long, so it is over both limits now.
+Note: the description of the quiver tool `run` includes `REFERENCE` and is 19,536 characters long, so it is over both limits now (#198).
 
 ## Skill-Authoring Principles
 
