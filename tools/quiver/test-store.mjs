@@ -727,3 +727,77 @@ test('an open that fails closes its connection', { skip: !fs.existsSync('/proc/s
   assert.equal(fds(), before, 'each failed open closed its file')
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+// The store runs no ANALYZE, so SQLite gives each statement the same plan on this small graph as on a large one
+// (#196). The plans of these calls keep three rules:
+// - A read of a whole graph or hom is an outer loop only. In a correlated subquery, or as an inner loop of a join,
+//   it runs once for each outer row, and a hom commit on a large graph takes many seconds.
+// - g.neighbors and each statement that reads the ids in temp.ids read no whole graph or hom: their work follows
+//   their arguments.
+// - A statement that reads only the head finds a row by id through a head index: node_id and edge_id also hold
+//   each older version of the id.
+// A SCAN of json_each reads the JSON of one row, not a table. The capture starts after the open, because the
+// checks of an open read whole tables once.
+test('the plans read a whole graph only as an outer loop, a list by its ids, and a head row with no history', () => {
+  const sql = new Set(), neighbors = new Set()
+  let into = sql
+  /** @type {import('node:sqlite').DatabaseSync | undefined} */
+  let db
+  const { s, done } = fresh()
+  const prepare = DatabaseSync.prototype.prepare
+  DatabaseSync.prototype.prepare = function (text) { db = this; into.add(text); return prepare.call(this, text) }
+  try {
+    sample(s)
+    s.task('quotient', () => {
+      s.addGraph('Q'); s.addNodes('Q', [{ id: 'x' }]); s.addEdges('Q', [{ id: 'l', src: 'x', tgt: 'x' }])
+      s.addHom('h', 'G', 'Q'); s.mapNodes('h', [['a', 'x'], ['b', 'x']]); s.mapEdges('h', [['e1', 'l'], ['e2', 'l'], ['e3', 'l']])
+    })
+    s.checkHom('h')
+    const w = s.task('view', () => s.makeView('G', { ids: ['a', 'b'] }))
+    s.task('name', () => s.nameView('G', 'main', w))
+    s.viewProblems(w)
+    s.edgesAmong('G', ['a', 'b'])
+    s.present('G', ['a', 'b'])
+    s.nodes('G', { label: 'Person' })
+    s.task('edit', () => {
+      s.setNodeProps('G', [['a', { n: 1 }]]); s.setEdgeProps('G', [['e1', { n: 1 }]]); s.mapNodes('h', [['b', 'x']])
+      s.removeEdges('G', ['e2']); s.removeNodes('G', ['b'])
+    })
+    into = neighbors
+    s.neighbors('G', 'a')
+  } finally { DatabaseSync.prototype.prepare = prepare }
+  assert.ok(db)
+  assert.ok(neighbors.size > 0)
+  const search = /^SEARCH \S+ (EXISTS )?USING (COVERING )?INDEX (node|edge|pos|hom_node|hom_edge)_\w+ \((graph|hom)=\?( AND (v0<|v1=)\?)?\)$/
+  const history = /INDEX (node|edge)_id \(graph=\? AND id=\?( AND v0<\?)?\)/
+  const loop = /^(SCAN|SEARCH) /
+  /** @param {string} text */
+  const plan = text => {
+    const steps = (db?.prepare('EXPLAIN QUERY PLAN ' + text).all() ?? []).map(r => ({ id: Number(r.id), parent: Number(r.parent), detail: String(r.detail) }))
+    // A scan of the list itself is the work that the list asks for.
+    const list = new Set([...text.matchAll(/temp\.ids (\w+)/g)].map(m => m[1]))
+    /** @param {string} d */
+    const whole = d => search.test(d) || (/^SCAN /.test(d) && !/ VIRTUAL TABLE/.test(d) && !list.has(d.split(' ')[1]))
+    /** @param {{ id: number, parent: number, detail: string }} r @returns {boolean} */
+    const inLoop = r => /^CORRELATED /.test(r.detail)
+      || (loop.test(r.detail) && steps.some(o => o.parent === r.parent && o.id < r.id && loop.test(o.detail)))
+      || steps.some(p => p.id === r.parent && inLoop(p))
+    return steps.map(r => ({ detail: r.detail, whole: whole(r.detail), inLoop: inLoop(r) }))
+  }
+  // checkHom counts the domain through node_v and edge_v as its outer loop: if no SEARCH row matches, the plan
+  // text of SQLite changed, and the pattern finds nothing.
+  let matched = 0
+  const found = []
+  for (const text of [...sql, ...neighbors]) {
+    if (!/^\s*(SELECT|WITH|INSERT|UPDATE|DELETE)/i.test(text)) continue
+    const steps = plan(text)
+    matched += steps.filter(r => r.whole && r.detail.startsWith('SEARCH ')).length
+    const perCall = neighbors.has(text) || /temp\.ids/.test(text)
+    const headOnly = /\bv1 IS NULL\b/.test(text) && !/v1 IS NULL OR|v1 > /.test(text)
+    const bad = steps.filter(r => (r.whole && (perCall || r.inLoop)) || (headOnly && history.test(r.detail))).map(r => r.detail)
+    if (bad.length) found.push(`${text.replace(/\s+/g, ' ').slice(0, 80)}: ${bad.join(', ')}`)
+  }
+  done()
+  assert.ok(matched > 0, 'no plan row matches the pattern of a whole-graph read')
+  assert.deepEqual(found, [])
+})
