@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS node (
 CREATE UNIQUE INDEX IF NOT EXISTS node_head ON node(graph, id) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS node_v ON node(graph, v0, v1);
 CREATE INDEX IF NOT EXISTS node_v1 ON node(graph, v1);
+-- node_head is partial, so it cannot serve a read by id at a version. Without node_id, the hom checks read
+-- every node of the graph for each map row (#196).
+CREATE INDEX IF NOT EXISTS node_id ON node(graph, id, v0);
 -- The positions of 0.3. Nothing writes them since 0.4, which keeps positions in views; the rows stay for the
 -- history, and the first open of 0.4 copies the head into views (viewsFromPositions).
 CREATE TABLE IF NOT EXISTS pos (
@@ -62,6 +65,13 @@ CREATE INDEX IF NOT EXISTS edge_src_head ON edge(graph, src) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS edge_tgt_head ON edge(graph, tgt) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS edge_v ON edge(graph, v0, v1);
 CREATE INDEX IF NOT EXISTS edge_v1 ON edge(graph, v1);
+-- edge_head is partial, so it cannot serve a read by id at a version. Without edge_id, the commit of a hom and
+-- checkHom read every edge of the graph for each map row (#196).
+CREATE INDEX IF NOT EXISTS edge_id ON edge(graph, id, v0);
+-- Known limits of node_id and edge_id (0.7.1): an older store builds them at its first open, and the build
+-- needs the write lock. While another connection holds a write transaction, that open waits for busy_timeout
+-- and fails, until an open gets the lock. A 0.7.0 server that still runs on the store has no INDEXED BY, so
+-- SQLite can plan its head reads through node_id or edge_id, which read each older version, until the server runs 0.7.1.
 -- dv and cv: the versions of the domain and the codomain that the hom is pinned to.
 CREATE TABLE IF NOT EXISTS hom (
   id TEXT NOT NULL, v0 INTEGER NOT NULL, v1 INTEGER, dom TEXT NOT NULL, dv INTEGER NOT NULL, cod TEXT NOT NULL, cv INTEGER NOT NULL,
@@ -293,20 +303,25 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   const IN_IDS = 'id IN (SELECT id FROM temp.ids)'
   function mustExist(table, graph, list) {
     loadIds(list)
-    const m = q(`SELECT id FROM temp.ids i WHERE NOT EXISTS (SELECT 1 FROM ${table} t WHERE t.graph = ? AND t.id = i.id AND t.v1 IS NULL) LIMIT 1`).get(graph)
+    // ORDER BY: the error names the smallest id that is missing, whatever plan SQLite picks.
+    const m = q(`SELECT id FROM temp.ids i WHERE NOT EXISTS (SELECT 1 FROM ${table} t WHERE t.graph = ? AND t.id = i.id AND t.v1 IS NULL) ORDER BY i.id LIMIT 1`).get(graph)
     if (m) throw new Error(`no ${table} ${JSON.stringify(m.id)} in graph ${graph}`)
   }
   function mustBeNew(table, graph, list) {
     const seen = new Set()
     for (const id of list) { if (seen.has(id)) throw new Error(`${table} ${JSON.stringify(id)} is given twice for graph ${graph}`); seen.add(id) }
     loadIds(list)
-    const p = q(`SELECT i.id FROM temp.ids i JOIN ${table} t ON t.graph = ? AND t.id = i.id AND t.v1 IS NULL LIMIT 1`).get(graph)
+    // ORDER BY: the error names the smallest id that exists, whatever plan SQLite picks.
+    const p = q(`SELECT id FROM temp.ids i WHERE EXISTS (SELECT 1 FROM ${table} t WHERE t.graph = ? AND t.id = i.id AND t.v1 IS NULL) ORDER BY i.id LIMIT 1`).get(graph)
     if (p) throw new Error(`${table} ${JSON.stringify(p.id)} exists in graph ${graph}`)
   }
-  // End the head rows that match: a row that this version made is deleted, so that no row has v0 = v1.
-  function end(table, where, args) {
-    q(`DELETE FROM ${table} WHERE v1 IS NULL AND v0 = ? AND ${where}`).run(v, ...args)
-    q(`UPDATE ${table} SET v1 = ? WHERE v1 IS NULL AND ${where}`).run(v, ...args)
+  // End the head rows that match: a row that this version made is deleted, so that no row has v0 = v1. head is the
+  // head index that serves where: without it, SQLite can read every head row of the graph, or every version of an id
+  // (for vname the hint changes no plan: SQLite picks vname_head without it. The plan test checks the hints of the
+  // other tables).
+  function end(table, head, where, args) {
+    q(`DELETE FROM ${table} INDEXED BY ${head} WHERE v1 IS NULL AND v0 = ? AND ${where}`).run(v, ...args)
+    q(`UPDATE ${table} INDEXED BY ${head} SET v1 = ? WHERE v1 IS NULL AND ${where}`).run(v, ...args)
   }
   const graphExists = g => { if (!q('SELECT 1 FROM graph WHERE id = ? AND v1 IS NULL').get(g)) throw new Error(`no graph ${JSON.stringify(g)}`) }
   function homOf(id) {
@@ -338,14 +353,14 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     // A node goes with its edges and its position. Homs keep their pinned versions.
     removeNodes(graph, ids) {
       mustExist('node', graph, ids)
-      end('edge', 'graph = ? AND src IN (SELECT id FROM temp.ids)', [graph])
-      end('edge', 'graph = ? AND tgt IN (SELECT id FROM temp.ids)', [graph])
-      end('pos', `graph = ? AND ${IN_IDS}`, [graph])
-      end('node', `graph = ? AND ${IN_IDS}`, [graph])
+      end('edge', 'edge_src_head', 'graph = ? AND src IN (SELECT id FROM temp.ids)', [graph])
+      end('edge', 'edge_tgt_head', 'graph = ? AND tgt IN (SELECT id FROM temp.ids)', [graph])
+      end('pos', 'pos_head', `graph = ? AND ${IN_IDS}`, [graph])
+      end('node', 'node_head', `graph = ? AND ${IN_IDS}`, [graph])
     },
     removeEdges(graph, ids) {
       mustExist('edge', graph, ids)
-      end('edge', `graph = ? AND ${IN_IDS}`, [graph])
+      end('edge', 'edge_head', `graph = ? AND ${IN_IDS}`, [graph])
     },
     setNodeProps: (graph, patches) => setProps('node', graph, patches),
     setEdgeProps: (graph, patches) => setProps('edge', graph, patches),
@@ -387,7 +402,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       }
       for (const [nm, w] of now) {
         if (had.get(nm) === w) continue
-        end('vname', 'graph = ? AND name = ?', [graph, nm])
+        end('vname', 'vname_head', 'graph = ? AND name = ?', [graph, nm])
         if (w != null) q('INSERT INTO vname (graph, name, view, v0) VALUES (?, ?, ?, ?)').run(graph, nm, w, v)
       }
     },
@@ -405,7 +420,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     for (const [id, patch] of patches) byId.set(id, [...(byId.get(id) ?? []), patch])
     mustExist(table, graph, [...byId.keys()])
     const cols = COLS[table]
-    const rows = q(`SELECT ${cols.join(', ')} FROM ${table} WHERE graph = ? AND v1 IS NULL AND ${IN_IDS}`).all(graph)
+    const rows = q(`SELECT ${cols.join(', ')} FROM ${table} INDEXED BY ${table}_head WHERE graph = ? AND v1 IS NULL AND ${IN_IDS}`).all(graph)
       .map(r => {
         const props = JSON.parse(r.props)
         for (const patch of byId.get(r.id)) for (const [k, val] of Object.entries(patch)) { if (val === null) delete props[k]; else props[k] = val }
@@ -413,7 +428,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       })
       .filter(r => !r.same)
     loadIds(rows.map(r => r.id))
-    end(table, `graph = ? AND ${IN_IDS}`, [graph])
+    end(table, `${table}_head`, `graph = ? AND ${IN_IDS}`, [graph])
     const ins = q(`INSERT INTO ${table} (${cols.join(', ')}, v0) VALUES (${cols.map(() => '?').join(', ')}, ?)`)
     for (const r of rows) ins.run(...cols.map(c => r[c]), v)
   }
@@ -423,10 +438,10 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     touched.add(homId)
     const last = new Map(pairs)
     loadIds([...last.keys()])
-    for (const m of q(`SELECT from_id, to_id FROM ${table} WHERE hom = ? AND v1 IS NULL AND from_id IN (SELECT id FROM temp.ids)`).all(homId))
+    for (const m of q(`SELECT from_id, to_id FROM ${table} INDEXED BY ${table}_head WHERE hom = ? AND v1 IS NULL AND from_id IN (SELECT id FROM temp.ids)`).all(homId))
       if (last.get(m.from_id) === m.to_id) last.delete(m.from_id)
     loadIds([...last.keys()])
-    end(table, 'hom = ? AND from_id IN (SELECT id FROM temp.ids)', [homId])
+    end(table, `${table}_head`, 'hom = ? AND from_id IN (SELECT id FROM temp.ids)', [homId])
     const ins = q(`INSERT INTO ${table} (hom, from_id, to_id, v0) VALUES (?, ?, ?, ?)`)
     for (const [from, to] of last) ins.run(homId, from, to, v)
   }
@@ -741,18 +756,17 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
 
   // The ways in which a view does not match its version: [] when it matches. The writes keep the rules (commit),
   // so a mismatch comes from a store that an older version or another program wrote. A read gives a warning,
-  // not an error, so that the agent and the user can decide what to do. A row of an id at a version has no
-  // index: a NOT EXISTS on it scanned the graph for each node of the view (spike, 2026-12-12). So each id is
-  // first looked up in the head (node_head, edge_head), and only the ids that the head does not give are looked
-  // for in the rows that ended after the version (node_v1, edge_v1): a view of the newest version reads no history.
+  // not an error, so that the agent and the user can decide what to do. Each id is first looked up in the head
+  // (node_head, edge_head), and only the ids that the head does not give are looked for in the rows that ended
+  // after the version (node_v1, edge_v1): a view of the newest version reads no history.
   function mismatch(w) {
     const { graph: g, at } = viewRow(w)
     const say = (what, ids) => ids.length ? [`view ${w} does not match version ${at} of graph ${g}: it has ${what}: ${ids.slice(0, 5).map(i => JSON.stringify(i)).join(', ')}`] : []
     const endedOf = (table, cols, inView) => new Map(q(`SELECT ${cols} FROM ${table} WHERE graph = ? AND v1 > ? AND v0 <= ? AND id IN (SELECT id FROM ${inView} WHERE view = ?)`).all(g, at, at, w).map(r => [r.id, r]))
     let nodes = q(`SELECT vn.id FROM view_node vn WHERE vn.view = ?
-      AND NOT EXISTS (SELECT 1 FROM node n WHERE n.graph = ? AND n.id = vn.id AND n.v1 IS NULL AND n.v0 <= ?) ORDER BY 1`).all(w, g, at).map(r => r.id)
+      AND NOT EXISTS (SELECT 1 FROM node n INDEXED BY node_head WHERE n.graph = ? AND n.id = vn.id AND n.v1 IS NULL AND n.v0 <= ?) ORDER BY 1`).all(w, g, at).map(r => r.id)
     if (nodes.length) { const ended = endedOf('node', 'id', 'view_node'); nodes = nodes.filter(id => !ended.has(id)) }
-    const looked = q('SELECT ve.id, e.src, e.tgt FROM view_edge ve LEFT JOIN edge e ON e.graph = ? AND e.id = ve.id AND e.v1 IS NULL AND e.v0 <= ? WHERE ve.view = ? ORDER BY ve.id').all(g, at, w)
+    const looked = q('SELECT ve.id, e.src, e.tgt FROM view_edge ve LEFT JOIN edge e INDEXED BY edge_head ON e.graph = ? AND e.id = ve.id AND e.v1 IS NULL AND e.v0 <= ? WHERE ve.view = ? ORDER BY ve.id').all(g, at, w)
     const ended = looked.some(r => r.src == null) ? endedOf('edge', 'id, src, tgt', 'view_edge') : new Map()
     // One read of the ids, not one lookup for each look: 100k lookups took about 1 s.
     const inView = looked.length ? new Set(q('SELECT id FROM view_node WHERE view = ?').all(w).map(r => r.id)) : null
@@ -772,12 +786,13 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     graphs: read(() => q('SELECT id FROM graph WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id }))),
     nodes: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('node', opts); return q(`SELECT id, labels, props FROM node WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(nodeRow) }),
     edges: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
-    // Two indexed reads, not one with OR: an OR of src and tgt does not use the indexes (plan 024).
+    // Two indexed reads, not one with OR: an OR of src and tgt does not use the indexes (plan 024). INDEXED BY,
+    // because the store runs no ANALYZE: without statistics SQLite picks edge_head and reads every head edge (#196).
     neighbors(graph, id, opts) {
       name('a graph id', graph); key('a node id', id)
       flush()
-      return q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND v1 IS NULL AND src = ?
-        UNION SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND v1 IS NULL AND tgt = ? ORDER BY id LIMIT ? OFFSET ?`).all(graph, id, graph, id, ...page(opts)).map(edgeRow)
+      return q(`SELECT id, src, tgt, label, props FROM edge INDEXED BY edge_src_head WHERE graph = ? AND v1 IS NULL AND src = ?
+        UNION SELECT id, src, tgt, label, props FROM edge INDEXED BY edge_tgt_head WHERE graph = ? AND v1 IS NULL AND tgt = ? ORDER BY id LIMIT ? OFFSET ?`).all(graph, id, graph, id, ...page(opts)).map(edgeRow)
     },
     count: ofGraph((graph, opts = {}) => {
       const [v, va] = at(opts.version)
@@ -799,7 +814,11 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       name('a graph id', graph); flush(); graphExists(graph)
       loadIds(ids)
       const [w, a] = at(opts.version, 'e.')
-      return q(`SELECT e.src, e.tgt FROM edge e WHERE e.graph = ? AND ${w} AND e.src IN (SELECT id FROM temp.ids) AND e.tgt IN (SELECT id FROM temp.ids) ORDER BY e.id`).all(graph, ...a).map(r => [r.src, r.tgt])
+      // At the head, edge_src_head finds the edges of each id. A version has no index on src: that read covers the graph.
+      // Known limit: when the list holds most nodes of the graph, the hint reads nearly every edge and then sorts it.
+      // At 200,000 edges, all 20,000 ids took 677 ms with the hint and 390 ms without it; 2,000 ids took 45 and 88 ms.
+      const by = opts.version == null ? 'INDEXED BY edge_src_head' : ''
+      return q(`SELECT e.src, e.tgt FROM edge e ${by} WHERE e.graph = ? AND ${w} AND e.src IN (SELECT id FROM temp.ids) AND e.tgt IN (SELECT id FROM temp.ids) ORDER BY e.id`).all(graph, ...a).map(r => [r.src, r.tgt])
     },
     // A view: { id, graph, version (the version that it is pinned to), made, nodes (the count) }.
     view(w) {
