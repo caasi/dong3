@@ -72,6 +72,21 @@ The author decided this on 2026-12-10. A silent failure is not allowed, so code 
 - A read and a write of the same value have the same shape, so that code can write back what it read. This rule has priority over the sum type: when the two rules disagree, use the shape that the write takes. For example, a field of a quiver look reads as the plain value or `none`, because a write takes it in that shape.
 - A GPU buffer is a format from outside: it holds numbers only. A typed array that fills a GPU buffer can show "no value" as a negative number. Write the encoding next to the array. The function that fills the array is part of this boundary.
 
+### The text of an MCP server has a length limit in Claude Code
+
+Claude Code cuts the text that an MCP server gives to the agent (https://code.claude.com/docs/en/mcp, section "For MCP server authors"):
+
+- The server instructions, and the description of a tool that loads upfront: 4,096 characters.
+- The description of a tool that Claude loads through tool search: 16,384 characters.
+
+The agent gets the first part of the text and then `… [truncated]`. It cannot read the rest. A tool loads upfront when tool search is off, or when the user sets `alwaysLoad` for the server, so the same tool can get either limit. The user can change both limits with `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`, but a plugin cannot set it.
+
+- Keep the server instructions and each tool description at 4,096 characters or less. Then the text is complete with both limits.
+- Put the facts that every call needs, and the words that the agent searches for, near the start. Tool search reads only the part within the 4,096-character limit.
+- Put long reference text behind a tool that gives one topic on request, not in a description. The Anthropic post "Code execution with MCP for efficient agents" (https://www.anthropic.com/engineering/code-execution-with-mcp, section "Progressive disclosure") describes this pattern.
+
+Note: the description of the quiver tool `run` includes `REFERENCE` and is 19,536 characters long, so it is over both limits now.
+
 ## Skill-Authoring Principles
 
 ### Dev tooling stays out of `plugins/<name>/`
