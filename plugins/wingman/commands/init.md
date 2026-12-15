@@ -18,7 +18,7 @@ Do not choose or change the model of the session.
 
 Do these steps without a question to the user.
 
-1. Find the operating system and the CPU: `uname -sm`. On macOS, also run `sysctl -n machdep.cpu.brand_string` and `sysctl -n hw.memsize`. On Linux, also run `nproc` and `free --giga`.
+1. Find the operating system and the CPU: `uname -sm`. On macOS, also run `sysctl -n machdep.cpu.brand_string` and `sysctl -n hw.memsize`. On Linux, also run `nproc` and `free --giga`. If `uname -r` contains `microsoft`, the machine is WSL2 on Windows: also run `wslinfo --networking-mode`, and `df -h /mnt/c` for the free space of the Windows drive.
 2. Find the GPU: `nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader`. If the command is not found, there is no NVIDIA GPU. On macOS, `uname -m` gives `arm64` on Apple Silicon.
 3. Find the free disk space: `df -h` on the file system of `<data>`.
 4. Find the tools: `command -v uv python3 openssl git node npm`. Record the version of each tool that is found.
@@ -32,7 +32,8 @@ Do these steps without a question to the user.
    ```
 
    Any status other than `000` means that a program answers. Find the program with `lsof -i tcp:<port> -sTCP:LISTEN` and `ps -ww -o args= -p <pid>`. If it is an ASR or TTS backend, offer in the plan to use it with no install. Exception: if its command line is the `command` of that backend in `config.json` (the same arguments; only the directory of the plugin can differ), the wingman daemon started it. Then it is the configured backend, not one to use with no install: keep its `command` and its URL.
-9. Make sure that the port of the page is free, or that wingman uses it: `lsof -i tcp:<port> -sTCP:LISTEN`. The default port is `52146`. If a different program uses it, choose a free port.
+9. On WSL2, put in the plan the notes of the section "Windows (WSL2)" of the README that apply: the firewall rule for the port of the page, which the user runs in Windows as an administrator, and mirrored networking if the mode is `nat`.
+10. Make sure that the port of the page is free, or that wingman uses it: `lsof -i tcp:<port> -sTCP:LISTEN`. The default port is `52146`. If a different program uses it, choose a free port.
 
 ## 2. Choose the backends
 
