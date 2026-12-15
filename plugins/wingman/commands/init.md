@@ -112,6 +112,8 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
    ```
 
    Add `opencc` to the packages only if you use `--opencc`.
+
+   For `MediaTek-Research/Breeze-ASR-25`, add `--exclude "optimizer.bin" --exclude "whisper-github/*"` to the download: these are a training file and copies of the weights in other formats, and the backend does not use them. They make the download about 16 GB instead of about 3.1 GB.
 4. **TTS.** With a server that obeys the TTS contract, or with an OpenAI-compatible server, skip this step. If the user has no TTS server, clone CosyVoice, make its environment, and download the model:
 
    ```bash
