@@ -316,6 +316,8 @@ The engine splits a long text as the model does, and it removes a short sound th
 
 Note: the filter for that short sound cannot tell it from a real last word. A last word of 0.3 seconds or less, after a pause of about 0.12 seconds or more, is also removed when the part ends with less than 10 to 20 ms of silence after the word. The filter reads the audio in steps of 10 ms, so these limits are not exact. A part is one call of the model (`generate` or `generate_streaming`): the whole text, or one piece of a text that is longer than 80 characters after normalization. With one Chinese voice and the default settings, the filter removed sound from 4 of 24 short texts, and none of these sounds was a real word (checked with Breeze-ASR-25).
 
+Note: the filter does not remove a short sound that comes after silence. The model sometimes makes such a sound after the last word: about 0.1 s long, after about 0.2 s of silence, with silence after it again. The filter keeps it, because the part does not stop in the middle of the sound. In a listening test of 5 texts with the default `--stop-consecutive 2`, one long text had this sound. With `--stop-consecutive 1`, that text did not have it. With `1`, the end of a short text such as 「好。」 sounded less natural, and the CER of 16 texts did not change (1.1% for both values). Thus the default stays `2`.
+
 ### `indextts`
 
 Use the Python environment of an index-tts checkout (`https://github.com/index-tts/index-tts`), with its checkpoints in `<checkout>/checkpoints`.
