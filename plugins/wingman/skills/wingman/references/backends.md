@@ -219,7 +219,7 @@ These files are examples of a server that obeys the TTS contract. wingman does n
 | Engine | Model | Streams | Clones from | Output |
 |---|---|---|---|---|
 | `cosyvoice` (default) | CosyVoice 3 | Yes | A recording and its transcript | 24 kHz |
-| `bluemagpie` | BlueMagpie-TTS (Taiwanese Mandarin, Mandarin-English mixed) | Yes | A recording | 48 kHz |
+| `bluemagpie` | BlueMagpie-TTS (Taiwanese Mandarin, Mandarin-English mixed) | Yes | A recording, and optionally its transcript | 48 kHz |
 | `indextts` | IndexTTS-2.5 | No | A recording (voice), and a recording for the emotion | 22.05 kHz |
 | `qwen3` | Qwen3-TTS Base | With the streaming fork | A recording, and optionally its transcript | 24 kHz |
 | `openai-speech` | Any model behind a server with an OpenAI-compatible speech API, for example IndexTTS-2.5 with index-tts-platform | Yes | What the server accepts | What the server sends |
@@ -264,18 +264,27 @@ Note: with a prompt in a different language than the text (for example a Japanes
 
 ### `bluemagpie`
 
-Use a Python environment where the BlueMagpie-TTS checkout is installed (`https://github.com/OpenFormosa/BlueMagpie-TTS`, `pip install -e .`). The weights are at `https://huggingface.co/OpenFormosa/BlueMagpie-TTS`.
+Use a Python environment where the BlueMagpie-TTS checkout is installed with its speaker extra (`https://github.com/OpenFormosa/BlueMagpie-TTS`, `pip install -e ".[speaker]"`). The extra adds speechbrain and soundfile, which the engine needs to make the speaker embedding. The engine needs BlueMagpie-TTS commit `e2b4851` (2026-12-07) or later. With an older checkout, the engine stops at start with an `ImportError` (for example `ModuleNotFoundError` for `bluemagpie.long_text`). To update the checkout, run `git pull`, then the `pip install` command again. At the first start, speechbrain downloads the speaker encoder `speechbrain/spkrec-ecapa-voxceleb` from Hugging Face. The weights and the model card are at `https://huggingface.co/OpenFormosa/BlueMagpie-TTS`.
+
+The engine makes one speaker embedding from the recording, and gives it to the model with the stop settings of the examples in that model card. The model card calls this "the recommended production path". The engine does not give the recording to the model as raw reference tokens, which the model card calls "a separately gated research backend". The GitHub README of BlueMagpie-TTS does not have these two quotes. Its table gives `0.5` and `1` as the API defaults of the stop settings, and recommends `0.65` and `2` for offline synthesis.
 
 | Argument | Meaning |
 |---|---|
 | `--model` | Model directory with `config.json`, `tokenizer.json` and the weights |
-| `--reference-wav` | A clean recording of the voice, 3 seconds or more. No transcript is necessary. |
-| `--cfg` | Guidance strength. Default `2.0`. The model card gives 2.0 to 2.8. |
+| `--reference-wav` | A clean recording of one speaker, 3 seconds or more |
+| `--prompt-text` | The exact words of the recording. Optional. With it, the model also continues from the recording, so the speech keeps the tone of the recording. The model card names two mutually exclusive modes, centroid-only and speaker-reference-audio-only, and this combination is neither. `scripts/generate_tts.py` of BlueMagpie-TTS uses it only to continue from generated audio, which the card calls experimental and off by default. The use of `--prompt-text` in this engine was measured on one recording. |
+| `--cfg` | Guidance strength. Default `2.0`, as in the model card. The GitHub README suggests `2.0` to `2.8`. |
 | `--timesteps` | Sampling steps. Default `10`. More steps are slower. |
+| `--stop-threshold`, `--stop-consecutive` | When the model stops. Defaults `0.65` and `2`, the offline default of the model card. The card describes a different policy for interactive use. |
+| `--seed` | A fixed noise seed for each text. By default, the seed is not fixed. |
 | `--device` | Default `cuda` |
 | `--no-stream` | Make each sentence whole. Then the engine retries a bad result and obeys `--speed`, but the speech starts later. |
 
-Note: the engine copies the way of speaking of the recording, not only the voice. With a Japanese recording, the Chinese speech had a Japanese accent. In streaming mode, some sentences started with wrong words.
+With `--prompt-text`, the recording must end in silence after the last of these words. A sound after them makes the model drop the first characters of each text.
+
+The engine splits a long text as the model does, and it removes a short sound that the model sometimes starts after the last word and stops in the middle of. It loads the weights with `mmap`, so the weight file is not read into memory next to the model.
+
+Note: the filter for that short sound cannot tell it from a real last word. A last word of 0.3 seconds or less, after a pause of about 0.12 seconds or more, is also removed when the part ends with less than 10 to 20 ms of silence after the word. The filter reads the audio in steps of 10 ms, so these limits are not exact. A part is one call of the model (`generate` or `generate_streaming`): the whole text, or one piece of a text that is longer than 80 characters after normalization. With one Chinese voice and the default settings, the filter removed sound from 4 of 24 short texts, and none of these sounds was a real word (checked with Breeze-ASR-25).
 
 ### `indextts`
 
@@ -470,7 +479,7 @@ The first three items come from the spike that this plugin started from. The tab
   | Engine | First audio | GPU memory |
   |---|---|---|
   | `cosyvoice` (fp16) | 1.8 to 3.3 s | about 4.7 GB |
-  | `bluemagpie` (streaming) | 0.4 s | about 5.5 GB |
+  | `bluemagpie` (streaming, speaker embedding; measured on 2026-12-16) | 0.2 s | about 5.0 GB |
   | `indextts` (fp16) | 3.3 s | about 5.5 GB |
   | `qwen3` (1.7B, `qwen-tts`) | 5.8 s, then a pause of about 2 s between the sentences | about 4.9 GB |
   | `qwen3` (1.7B, streaming fork) | 0.4 s, about 1 s of audio every 0.7 s | about 4.5 GB |

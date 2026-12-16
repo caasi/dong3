@@ -54,7 +54,7 @@ Engine = load_engine(args.engine)
 engine = Engine(rest, convert)  # parses its own arguments, then loads the model
 if not getattr(engine, "has_speed", True) and args.speed != 1.0:
     print(f"the {args.engine} engine has no speech rate: --speed {args.speed} is ignored", flush=True)
-# The first synthesis after a load is slow (BlueMagpie: first audio after 2.3 s cold, 0.4 s warm). Do it before
+# The first synthesis after a load is slow (BlueMagpie: first audio after 0.6 to 1.5 s cold, 0.2 s warm). Do it before
 # "ready", so that the first reply does not wait for it.
 try:
     for _ in engine.say("OK.", args.speed):
