@@ -303,7 +303,7 @@ With `--prompt-text`, the recording must end in silence after the last of these 
 
 To prepare the recording:
 
-1. Find a pause after a word near the end of the recording. A pause is a part of 0.1 s or more where the level is much lower than the speech. Do not cut inside a word. In the measurement above, the last word ended before 10.40 s, and half a syllable started at 10.65 s.
+1. Find a pause after a word near the end of the recording. A pause is a part where the level is much lower than the speech. Do not cut inside a word. In the measurement above, the cut was at 10.40 s, and half a syllable started at 10.65 s.
 2. Cut the recording in that pause, and fade out the last 30 ms. Keep 3 seconds or more. For a cut at 10.40 s:
 
    ```bash
