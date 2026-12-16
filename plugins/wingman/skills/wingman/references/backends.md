@@ -268,19 +268,42 @@ Use a Python environment where the BlueMagpie-TTS checkout is installed with its
 
 The engine makes one speaker embedding from the recording, and gives it to the model with the stop settings of the examples in that model card. The model card calls this "the recommended production path". The engine does not give the recording to the model as raw reference tokens, which the model card calls "a separately gated research backend". The GitHub README of BlueMagpie-TTS does not have these two quotes. Its table gives `0.5` and `1` as the API defaults of the stop settings, and recommends `0.65` and `2` for offline synthesis.
 
+**Recommended setting.** Give `--prompt-text`, `--cfg 2.8` and a fixed `--seed`, with a recording that ends in silence after its last word (the steps are below the table of arguments). With the speaker embedding only, the words are clear, but the speech copies the timbre of the voice only roughly. With `--prompt-text`, the model also continues from the recording, so the speech also keeps the tone of the recording.
+
+The author of this engine measured the settings on one Taiwanese Mandarin recording of about 10 s, with 5 sentences and 3 seeds for each setting:
+
+| Setting | Similarity | CER | Pitch range |
+|---|---|---|---|
+| Speaker embedding only, `--cfg 2.2` or `2.8` | 0.52 to 0.53 | 0.3% to 0.5% | 10 to 11 semitones |
+| `--prompt-text`, `--cfg 2.0` | 0.78 | 12.7% | 7.8 semitones |
+| `--prompt-text`, `--cfg 2.8` | 0.76 | 10.4% | 7.4 semitones |
+| `--prompt-text`, `--cfg 2.8`, recording cut to end in silence (5 sentences, 5 seeds) | not measured | about 2% | not measured |
+
+- The similarity is the cosine similarity of two speaker embeddings: one of the speech, one of the recording. The same speaker model makes the embedding for the synthesis and for this score, so the score of "speaker embedding only" can be too high.
+- CER is the character error rate of a Breeze-ASR-25 transcript of the speech.
+- The pitch range of the recording itself is 5.9 semitones. With `--prompt-text`, the range is nearer to it, and the speech sounds less exaggerated.
+
+In a listening test with another recording, which has music under the voice, the speech with the speaker embedding only did not sound like the speaker. The recommended setting did.
+
 | Argument | Meaning |
 |---|---|
 | `--model` | Model directory with `config.json`, `tokenizer.json` and the weights |
 | `--reference-wav` | A clean recording of one speaker, 3 seconds or more |
-| `--prompt-text` | The exact words of the recording. Optional. With it, the model also continues from the recording, so the speech keeps the tone of the recording. The model card names two mutually exclusive modes, centroid-only and speaker-reference-audio-only, and this combination is neither. `scripts/generate_tts.py` of BlueMagpie-TTS uses it only to continue from generated audio, which the card calls experimental and off by default. The use of `--prompt-text` in this engine was measured on one recording. |
-| `--cfg` | Guidance strength. Default `2.0`, as in the model card. The GitHub README suggests `2.0` to `2.8`. |
+| `--prompt-text` | The exact words of the recording. Optional, and part of the recommended setting. With it, the model also continues from the recording, so the speech keeps the tone of the recording. The model card names two mutually exclusive modes, centroid-only and speaker-reference-audio-only, and this combination is neither. `scripts/generate_tts.py` of BlueMagpie-TTS uses it only to continue from generated audio, which the card calls experimental and off by default. The use of `--prompt-text` in this engine was measured on one recording. |
+| `--cfg` | Guidance strength. Default `2.0`, as in the model card. The GitHub README suggests `2.0` to `2.8`. With `--prompt-text`, `2.8` gave a lower CER than `2.0` in the measurement above. |
 | `--timesteps` | Sampling steps. Default `10`. More steps are slower. |
 | `--stop-threshold`, `--stop-consecutive` | When the model stops. Defaults `0.65` and `2`, the offline default of the model card. The card describes a different policy for interactive use. |
-| `--seed` | A fixed noise seed for each text. By default, the seed is not fixed. |
+| `--seed` | A fixed noise seed for each text. By default, the seed is not fixed. The recommended setting fixes it. |
 | `--device` | Default `cuda` |
 | `--no-stream` | Make each sentence whole. Then the engine retries a bad result and obeys `--speed`, but the speech starts later. |
 
-With `--prompt-text`, the recording must end in silence after the last of these words. A sound after them makes the model drop the first characters of each text.
+With `--prompt-text`, the recording must end in silence after the last of these words. A sound after them makes the model drop the first characters of each text. In the measurement above, the recording had half a syllable after its last word. A cut before that sound decreased the CER from about 10% to about 2%.
+
+To prepare the recording:
+
+1. Find a pause after a word near the end of the recording.
+2. Cut the recording in that pause, and fade out the last 30 ms.
+3. Transcribe the cut recording. Give that transcript to `--prompt-text`, not the transcript of the full recording.
 
 The engine splits a long text as the model does, and it removes a short sound that the model sometimes starts after the last word and stops in the middle of. It loads the weights with `mmap`, so the weight file is not read into memory next to the model.
 
