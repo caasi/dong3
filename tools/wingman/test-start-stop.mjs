@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Checks the start and stop of wingman sessions and of the wingman daemon that holds the port:
 // - idle until the start tool (an enabled plugin's MCP server runs in every session);
+// - the start result and the qr tool give a QR code of the URL of the session, as text or as a PNG;
 // - one URL per session, each gated by its own token, events only to their own session;
 // - two sessions share one daemon; the daemon starts each backend once, and adopts a backend that runs;
 // - a daemon killed with SIGKILL: the sessions start a new one and register again, so the URLs stay valid;
@@ -20,9 +21,13 @@ import os from 'node:os'
 import path from 'node:path'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import zlib from 'node:zlib'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const PLUGIN = path.join(REPO, 'plugins/wingman')
+// uqr comes from the plugin, as the server loads it: the test has no node_modules of its own.
+const { renderUnicodeCompact, encode } = await import(createRequire(path.join(PLUGIN, 'package.json')).resolve('uqr'))
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wingman-test-'))
 const DATA = path.join(tmp, 'data'), TLS = path.join(DATA, 'tls')
 execFileSync('bash', [path.join(PLUGIN, 'bin/wingman-tls'), TLS, '127.0.0.1'], { stdio: 'ignore' })
@@ -230,13 +235,14 @@ try {
   assert.equal(await listening(port), false, 'port must be closed before start')
   assert.deepEqual(sockets(), [], 'no socket before start')
   assert.equal((await a.call('reply', { text: 'x', speech: 'x' })).isError, true, 'reply must fail before start')
+  assert.equal((await a.call('qr')).isError, true, 'qr must fail before start')
   assert.equal(await listening(asrPort), false, 'no backend started before start')
   assert.deepEqual(daemons(), [], 'no daemon before start')
   console.log('ok: idle before start')
 
   // Two sessions start at the same time: each finds no daemon and starts one. One binds the port; the other exits.
   fs.mkdirSync(SESSIONS, { mode: 0o755 })  // made by someone else, with a wider mode
-  const URL_RE = new RegExp(`https://127\\.0\\.0\\.1:${port}/([0-9a-f]{12})/\\?t=([0-9a-f]{32})`)
+  const URL_RE = new RegExp(`https://127\\.0\\.0\\.1:${port}/([0-9a-f]{8})/\\?t=([A-Za-z0-9]{8})(?![A-Za-z0-9_-])`)
   const [sa, sb] = await Promise.all([a.call('start'), b.call('start')])
   assert.ok(!sa.isError, sa.content[0].text)
   assert.ok(!sb.isError, sb.content[0].text)
@@ -252,6 +258,49 @@ try {
   assert.equal(fs.readdirSync(DATA).filter(f => f.endsWith('.pid')).length, 0, 'no pid files')
   assert.equal(fs.statSync(path.join(DATA, 'daemon.sock')).mode & 0o077, 0, 'the control socket is owner only')
   const [urlA, idA, tokA] = URL_RE.exec(sa.content[0].text), [urlB, idB, tokB] = URL_RE.exec(sb.content[0].text)
+  // The start result has a QR code of the URL of its own session, at level L; the qr tool gives the same code again.
+  const qrOf = t => /\n```\n([█▀▄ \n]+)\n```(?:\n|$)/.exec(t)?.[1]
+  assert.equal(qrOf(sa.content[0].text), renderUnicodeCompact(urlA, { ecc: 'L', border: 2 }), 'start shows the QR code of its URL')
+  assert.equal(qrOf(sb.content[0].text), renderUnicodeCompact(urlB, { ecc: 'L', border: 2 }), 'each session shows its own QR code')
+  const again = (await a.call('qr')).content[0].text
+  assert.ok(again.includes(urlA), 'qr gives the URL again')
+  assert.equal(qrOf(again), qrOf(sa.content[0].text), 'qr gives the same QR code again')
+  assert.equal(qrOf((await a.call('start')).content[0].text), qrOf(sa.content[0].text), 'start on a running page gives the QR code again')
+  // start with a network on a running page (serveMore): the address of the test is the host, so the URL stays.
+  const more = (await a.call('start', { on: '127.0.0.1' })).content[0].text
+  assert.ok(more.includes(urlA), more)
+  assert.equal(qrOf(more), qrOf(sa.content[0].text), 'start with a network gives the QR code of the URL')
+  // The light form draws the dark cells: read the text back into cells and compare them with the code of uqr.
+  const { data: cellsA } = encode(urlA, { ecc: 'L', border: 2 })
+  const lightRows = qrOf((await a.call('qr', { form: 'light' })).content[0].text).split('\n')
+    .flatMap(l => [[...l].map(c => c === '█' || c === '▀'), [...l].map(c => c === '█' || c === '▄')])
+  assert.deepEqual(lightRows.slice(0, cellsA.length), cellsA, 'the light form draws the dark cells of the code of the URL')
+  assert.ok(lightRows.slice(cellsA.length).every(r => r.every(v => !v)), 'the row under the code is background')
+  assert.equal((await a.call('qr', { form: 'poster' })).isError, true, 'an unknown form is an error')
+  // CRC-32 as PNG defines it. Not zlib.crc32: older Node versions, which the plugin supports, do not have it.
+  const crc32 = buf => {
+    let c = ~0
+    for (const v of buf) { c ^= v; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1 }
+    return ~c >>> 0
+  }
+  assert.equal(crc32(Buffer.from('IEND')), 0xae426082, 'the CRC of the test is the CRC of PNG')
+  // The image form writes a PNG that only the user reads: 8 px for each cell, black for a dark cell, valid CRCs.
+  const pngText = (await b.call('qr', { form: 'image' })).content[0].text
+  const pngFile = path.join(SESSIONS, `${idB}.png`)
+  assert.ok(pngText.includes(pngFile), pngText)
+  assert.equal(fs.statSync(pngFile).mode & 0o077, 0, 'only the user reads the PNG')
+  const png = fs.readFileSync(pngFile), idat = []
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
+  for (let o = 8; o < png.length;) {
+    const len = png.readUInt32BE(o), type = png.toString('latin1', o + 4, o + 8)
+    assert.equal(png.readUInt32BE(o + 8 + len), crc32(png.subarray(o + 4, o + 8 + len)), `the CRC of ${type}`)
+    if (type === 'IDAT') idat.push(png.subarray(o + 8, o + 8 + len))
+    o += len + 12
+  }
+  const { data: cellsB } = encode(urlB, { ecc: 'L', border: 4 }), side = cellsB.length * 8, pixels = zlib.inflateSync(Buffer.concat(idat))
+  assert.equal(png.readUInt32BE(16), side, 'the PNG has 8 px for each cell')
+  const wrong = cellsB.flatMap((r, y) => r.filter((dark, x) => pixels[(y * 8 + 4) * (side + 1) + 1 + x * 8 + 4] !== (dark ? 0 : 255)))
+  assert.equal(wrong.length, 0, 'each cell of the PNG has the color of its cell in the code')
   console.log('ok: two sessions that start together share one daemon, which starts the ASR backend once')
 
   // SIGKILL the daemon while the ASR backend still loads. The sessions start a new daemon and register again;
@@ -285,9 +334,10 @@ try {
   const base = `https://127.0.0.1:${port}`
   assert.equal(await status(`${base}/${idA}/?t=${tokB}`), 403, "the other session's token is refused")
   assert.equal(await status(`${base}/${idB}/?t=${tokA}`), 403, "the other session's token is refused")
-  assert.equal(await status(`${base}/${idA}/?t=${'0'.repeat(32)}`), 403, 'a wrong token is refused')
+  assert.equal(await status(`${base}/${idA}/?t=${'A'.repeat(8)}`), 403, 'a wrong token is refused')
   assert.equal(await status(`${base}/${idA}/`), 403, 'no token is refused')
   assert.equal(await status(`${base}/000000000000/?t=${tokA}`), 404, 'an unknown id is 404')
+  assert.equal(await status(`${base}/00000000/?t=${tokA}`), 404, 'an unknown id of 8 characters is 404')
   assert.equal((await request(`${base}/${idA}?t=${tokA}`)).headers.location, `/${idA}/?t=${tokA}`, 'the bare id gets the slash')
   assert.equal(await status(`${base}/${idA}/lib/marked.js`), 200, 'the page libraries work under the prefix')
   assert.equal((await request(`${base}/ca.pem`)).body, CA.toString(), 'the daemon serves the CA certificate')
@@ -558,10 +608,11 @@ try {
   assert.ok(fs.existsSync(files[0]), 'the files stay until the session stops')
   console.log('ok: files in the drop zone: stored under a safe name, listed once by read_paste, 413 over 20 MB')
 
+  assert.ok(!(await a.call('qr', { form: 'image' })).isError)  // a PNG holds the token too
   a.child.kill('SIGKILL')  // a session dies without stop
   await until('the URL of the dead session is 404', async () => await status(urlA) === 404)
   assert.equal(await status(urlB), 200, 'the other session still works')
-  assert.ok(!sessionFiles().some(f => f.startsWith(idA)), 'the daemon removes the socket and the url file of the dead session')
+  assert.ok(!sessionFiles().some(f => f.startsWith(idA)), 'the daemon removes the socket, the url file and the PNG of the dead session')
   assert.equal(fs.existsSync(path.join(DROPS, idA)), false, 'the daemon removes the drop folder of the dead session')
   console.log('ok: a session that dies: its URL is 404 and its files are removed; the other session works')
 
@@ -573,6 +624,7 @@ try {
   const stoppedB = await b.call('stop')
   assert.ok(!stoppedB.isError, stoppedB.content[0].text)
   assert.equal(fs.existsSync(path.join(DROPS, idB)), false, 'stop removes the drop folder of the session')
+  assert.equal(fs.existsSync(path.join(SESSIONS, `${idB}.png`)), false, 'stop removes the PNG of the QR code')
   assert.equal(await status(urlB), 404, 'a stopped session is 404')
   await sleep(GRACE + 1000)
   assert.equal(await listening(asrPort), true, 'backends keep running while another session runs')

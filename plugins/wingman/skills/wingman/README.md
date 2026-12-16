@@ -143,8 +143,8 @@ Note: the output of one text changes from take to take, by up to 5 LU on IndexTT
 
    If you installed wingman from a different marketplace, use its name after `@`. `claude plugin list` shows it.
 
-2. Run `/wingman:start`, or `/wingman:start tailnet` to use the page from your Tailscale network. Claude shows the URL of the page. The URL is also in `sessions/<id>.url` in the plugin data directory, readable only by you.
-3. Open the URL in the browser of the voice device. Allow the microphone. If the page shows `TAP TO START`, touch the page once, so that the browser plays sound.
+2. Run `/wingman:start`, or `/wingman:start tailnet` to use the page from your Tailscale network. Claude shows the URL of the page, and a QR code of the URL. The URL is also in `sessions/<id>.url` in the plugin data directory, readable only by you. To show the URL and the QR code again, run `/wingman:qr`. `/wingman:qr light` gives a code for a light background, such as the Claude app on a phone. `/wingman:qr image` writes the code as a PNG (`sessions/<id>.png`, readable only by you, removed at stop), and Claude sends it to you if it has a tool for files, for example in Remote Control. You can also ask in your own words.
+3. Open the URL in the browser of the voice device, or scan the QR code with its camera. Allow the microphone. If the page shows `TAP TO START`, touch the page once, so that the browser plays sound.
 4. Speak, or type in the terminal. While wingman runs, Claude answers on the page also when you type in the terminal.
 5. To stop the page, run `/wingman:stop`.
 
@@ -301,8 +301,9 @@ Note: the session does not measure the load of the TTS server. An OpenAI-compati
 ## Security
 
 - The voiceprints of the speaker check (`voiceprints.json` in the data directory) identify your voice. Only your user account can read the file. They do not contain your words, and the backend keeps no audio.
-- The token in the URL is the only gate. Anyone on the LAN who has the URL can type into your session. Do not share the URL.
+- The token in the URL is the only gate. Anyone on the LAN who has the URL can type into your session. Do not share the URL. The token has 8 letters and digits (about 47.6 bits), so that the URL fits a small QR code.
 - Each session has its own token. A token opens only the page of its session.
+- The QR code holds the URL with the token. Do not show the terminal where other people can scan it.
 - Each `/wingman:start` makes a new token, except `/wingman:start <network>` on a page that runs: it adds an address and keeps the token. `/wingman:stop` stops the page of the session, and the old token stops working.
 - The page listens on `host`, and on the address that `/wingman:start <network>` adds, until the last session that asked for it stops. The page is never on all interfaces. The reference ASR backend and the example TTS server listen on `127.0.0.1` by default. The browser connects only to the wingman server.
 - `/ca.pem` and `/ca.crt` need no token. They are the same public CA certificate, so that the voice device can trust the page. A phone installs it from `/ca.crt`, which has the type `application/x-x509-ca-cert`. The keys of the CA and of the server never leave the data directory.
@@ -331,7 +332,7 @@ Note: the session does not measure the load of the TTS server. An OpenAI-compati
 | `examples/tts/index-tts-platform.sh` | Starts the IndexTTS-2.5 server of index-tts-platform, with the streaming or the quality-segment profile |
 | `bin/wingman-tls` | Makes the local CA and the server certificate |
 | `bin/wingman-daemon` | Shows or stops the wingman daemon |
-| `commands/` | `/wingman:init`, `/wingman:start`, `/wingman:stop`, `/wingman:reload` |
+| `commands/` | `/wingman:init`, `/wingman:start`, `/wingman:qr`, `/wingman:stop`, `/wingman:reload` |
 | `skills/wingman/SKILL.md` | The rules for the session |
 | `skills/wingman/references/backends.md` | The HTTP contract of the backends |
 
@@ -339,6 +340,9 @@ Note: the session does not measure the load of the TTS server. An OpenAI-compati
 
 - Channels need `--dangerously-load-development-channels` while this plugin is not on the channel allowlist.
 - The page cuts utterances by the energy of the signal. Noise can start an utterance, and Whisper-family models can return invented text for noise.
+- The QR code is made of block characters. By default a block is a light cell, for a terminal with a dark background. `/wingman:qr light` draws the dark cells, for a light background. The screenshot scan of an iPhone read both forms in the Claude app.
+- The QR code is 33 columns wide for a URL of an IPv4 address, so it fits the code block of the Claude app on a phone (about 35 columns). The code stays 33 columns while `host` and the port together have 23 characters or fewer (the colon between them not counted), so every IPv4 address fits. A longer host name or IPv6 address makes a wider code, which the app wraps, and then it does not scan.
+- Claude copies the QR code into its reply. A changed character changes one or two cells, and the error correction (level L) corrects a few of them. A character that is missing from a line moves the rest of that line: in a test, one missing character stopped the scan in 2 of 9 places.
 - Only the visible tab listens. If two browser windows both show a wingman page, both pages listen and send what you say.
 - Not built yet: a panel on the page that shows the number of running subagents.
 - The messages are a live region for a screen reader. After a reload, and after each reconnect of the message stream (a restart of the daemon or a backend), the page shows the conversation again, so a screen reader can read it out again.

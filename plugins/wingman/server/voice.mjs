@@ -26,6 +26,8 @@ import readline from 'node:readline'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream'
+import zlib from 'node:zlib'
+import { encode } from 'uqr'
 import { gainProblem, openaiSpeech } from './speech.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -657,6 +659,73 @@ function setUrl(r, addr) {
   return addr !== r.cfg.host && !r.x509.checkIP(addr) ? [`The server certificate does not cover ${addr}: the browser will warn. Run /wingman:init again to make a certificate with this address.`] : []
 }
 
+// The URL of the page as a QR code, for the camera of the voice device. Level L keeps a URL of an IPv4 address in
+// version 3 (33 columns of text); level M needs version 4 (37 columns), which the Claude app on a phone wraps.
+// Forms: "terminal" (text that draws the light cells, for a dark background: the default), "light" (text that draws
+// the dark cells, for a light background such as the Claude app), "image" (a PNG file that the agent sends).
+const QR_FORMS = ['terminal', 'light', 'image']
+
+// Two cells for each character, top and bottom. `block` is the value of the cells that the characters draw (true:
+// dark). The row under a code of odd height is background, so it draws nothing.
+function qrText(data, block) {
+  const on = (x, y) => y < data.length && data[y][x] === block
+  const lines = []
+  for (let y = 0; y < data.length; y += 2) {
+    lines.push(data[y].map((_, x) => on(x, y) ? (on(x, y + 1) ? '█' : '▀') : on(x, y + 1) ? '▄' : ' ').join(''))
+  }
+  return lines.join('\n')
+}
+
+// CRC-32 of PNG chunks. Older Node versions have no zlib.crc32, and the plugin names no Node version.
+function crc32(buf) {
+  let c = ~0
+  for (const b of buf) { c ^= b; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1 }
+  return ~c >>> 0
+}
+
+// Dark cells black on white, 8 px a cell, 8-bit grayscale, with a quiet zone of 4 cells for a camera.
+function qrPng(url) {
+  const { data } = encode(url, { ecc: 'L', border: 4 }), cell = 8, n = data.length * cell, row = 1 + n
+  const raw = Buffer.alloc(row * n)  // each row: filter type 0, then one byte for each pixel
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) raw[y * row + 1 + x] = data[Math.floor(y / cell)][Math.floor(x / cell)] ? 0 : 255
+  const chunk = (type, body) => {
+    const tb = Buffer.concat([Buffer.from(type), body]), out = Buffer.alloc(body.length + 12)
+    out.writeUInt32BE(body.length, 0)
+    tb.copy(out, 4)
+    out.writeUInt32BE(crc32(tb), body.length + 8)
+    return out
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(n, 0)
+  ihdr.writeUInt32BE(n, 4)
+  ihdr[8] = 8  // bit depth; color type 0 (grayscale), no interlace
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))])
+}
+
+// Letters and digits only: a Markdown renderer that follows GFM leaves a trailing `_` (and other punctuation) out of
+// an autolink, so a URL that ends in it opens with a wrong token. Bytes from 248 up are drawn again, so that each of the
+// 62 characters has the same chance.
+const TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+function newToken() {
+  let t = ''
+  while (t.length < 8) for (const b of crypto.randomBytes(8)) if (b < 248 && t.length < 8) t += TOKEN_CHARS[b % 62]
+  return t
+}
+
+function qr(r, form = 'terminal') {
+  if (!QR_FORMS.includes(form)) throw new Error(`form is "${form}": give one of ${QR_FORMS.join(', ')}.`)
+  if (form === 'image') {
+    const file = path.join(SESSIONS, `${r.id}.png`)
+    fs.writeFileSync(file, qrPng(r.url), { mode: 0o600 })
+    return [`A PNG of the QR code, readable only by the user: ${file}`,
+      'Send this file to the user with your tool for files, if you have one (for example to the Claude app of Remote Control). If you have none, give the user the path.']
+  }
+  const light = form === 'light'
+  return [light ? 'This QR code is for a light background, such as the Claude app on a phone. Scan it with the camera of the voice device:'
+    : 'Scan this QR code with the camera of the voice device to open the URL:',
+  '```', qrText(encode(r.url, { ecc: 'L', border: 2 }).data, light), '```']
+}
+
 // /wingman:start <network> after /wingman:start: the daemon adds the address; the token and the open pages stay.
 async function serveMore(r, on) {
   const also = address(on)
@@ -669,11 +738,11 @@ async function serveMore(r, on) {
   r.also = m.served
   const notes = setUrl(r, r.also)
   const on2 = r.also === r.cfg.host ? `on ${r.also}` : `now also on ${r.also}`
-  return [`wingman is running as "${r.name}" ${on2}. Open this URL in the browser of the voice device: ${r.url}`, `The URL is also in ${r.urlFile}.`, ...notes].join('\n')
+  return [`wingman is running as "${r.name}" ${on2}. Open this URL in the browser of the voice device: ${r.url}`, `The URL is also in ${r.urlFile}.`, ...qr(r), ...notes].join('\n')
 }
 
 async function start(on) {
-  if (running) return on ? serveMore(running, on) : `wingman is already running: ${running.url}`
+  if (running) return on ? serveMore(running, on) : [`wingman is already running: ${running.url}`, ...qr(running)].join('\n')
   if (!DATA) throw new Error('wingman has no data directory (WINGMAN_DATA is empty).')
   let cfg
   try { cfg = readConfig() } catch (e) { throw new Error(`wingman is not configured: cannot read ${CONFIG} (${e.message}). Run /wingman:init.`) }
@@ -688,12 +757,14 @@ async function start(on) {
   const version = installDaemon()
   fs.mkdirSync(SESSIONS, { recursive: true })
   fs.chmodSync(SESSIONS, 0o700)  // mkdir sets no mode on a directory that exists
-  const id = crypto.randomBytes(6).toString('hex')  // not a secret: the token is
+  // The id and the token are 8 characters each, so that the URL fits a QR code of version 3 (33 columns) at level L:
+  // a phone app shows a code block about 35 columns wide. The id is not a secret, the token is (about 47.6 bits).
+  const id = crypto.randomBytes(4).toString('hex')
   const sock = path.join(SESSIONS, `${id}.sock`)
   const app = http.createServer(guard(handle))
   const err = await listen(app, sock)
   if (err) throw err
-  const token = crypto.randomBytes(16).toString('hex')
+  const token = newToken()
   const r = running = {
     id, token, name: await sessionTitle(), also, cfg, app, sock, ctl: null, version, listeners: new Set(), history: [], url: null,
     ready: { asr: { tag: 'off' }, tts: { tag: 'off' } },  // the last state from the daemon (#176); the register reply sets it before a page can open
@@ -718,6 +789,7 @@ async function start(on) {
   return [
     `wingman is running as "${r.name}". Open this URL in the browser of the voice device: ${r.url}`,
     `The URL is also in ${r.urlFile}.`,
+    ...qr(r),
     `Spoken language: ${language}.`,
     `Refer to yourself as: ${selfRef(cfg.self)}.`,
     'Until stop: answer each channel message, and each message typed in the terminal, also with the reply tool.',
@@ -741,6 +813,7 @@ async function stop() {
   const told = [...r.listeners].map(res => new Promise(done => res.end(sse({ kind: 'end' }), done)))
   await Promise.race([Promise.all(told), sleep(1000)])
   fs.rmSync(path.join(SESSIONS, `${r.id}.url`), { force: true })
+  fs.rmSync(path.join(SESSIONS, `${r.id}.png`), { force: true })
   fs.rmSync(path.join(DROPS, r.id), { recursive: true, force: true })
   await closeServer(r.app)
   fs.rmSync(r.sock, { force: true })
@@ -877,6 +950,13 @@ const TOOLS = [{
     properties: { on: { type: 'string', description: 'Optional. Also serve the page on another network of this machine: "tailnet" for its Tailscale address, an interface name, or an address. The default address keeps working. Give it only when the user names a network.' } },
   },
 }, {
+  name: 'qr',
+  description: 'Return the URL of the page of this session again, with its QR code. Call it for /wingman:qr, and when the user asks for the URL or the QR code again.',
+  inputSchema: {
+    type: 'object',
+    properties: { form: { type: 'string', enum: QR_FORMS, description: 'Optional. "terminal" (the default): text for a terminal with a dark background. "light": text for a light background, such as the Claude app on a phone. "image": a PNG file to send to the user, for example when the user follows the session in Remote Control. Give "light" or "image" only when the user asks for it or mentions the Claude app or Remote Control; for a mention of both, give "image".' } },
+  },
+}, {
   name: 'stop',
   description: 'Stop the wingman voice page of this session. Its token stops working.',
   inputSchema: { type: 'object', properties: {} },
@@ -915,6 +995,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     if (name === 'start') return text(await (starting ??= start(req.params.arguments?.on).finally(() => { starting = null })))
     if (name === 'stop') { await starting?.catch(() => {}); return text(await stop()) }  // a start in flight sets running late
     if (!running) return { ...text('wingman is not running. Ask the user to run /wingman:start.'), isError: true }
+    if (name === 'qr') return text([`Open this URL in the browser of the voice device: ${running.url}`, ...qr(running, req.params.arguments?.form)].join('\n'))
     if (name === 'reload') {  // one at a time: the answer of the daemon carries no id, and r.onReload holds one waiter
       const call = reloads.then(() => reload(req.params.arguments?.apply === true))
       reloads = call.catch(() => {})
