@@ -8,6 +8,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "dompurify": "^3.5.1",
-    "marked": "^18.4.0"
+    "marked": "^18.4.0",
+    "uqr": "^0.1.3"
   }
 }
