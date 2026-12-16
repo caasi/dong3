@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 12
+const DAEMON_VERSION = 13
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -81,7 +81,8 @@ async function proxy(req, res) {
     else res.writeHead(404).end()
     return
   }
-  const m = /^\/([0-9a-f]{12})(\/.*)?$/.exec(url.pathname)
+  // A session id has 8 characters; a session of an older plugin version still has 12 when it registers here.
+  const m = /^\/([0-9a-f]{8}(?:[0-9a-f]{4})?)(\/.*)?$/.exec(url.pathname)
   if (!m) { res.writeHead(404).end(); return }
   if (!m[2]) { res.writeHead(301, { Location: `/${m[1]}/${url.search}` }).end(); return }  // relative URLs need the slash
   const sock = await route(m[1])
@@ -458,9 +459,10 @@ function exit() {
   })()
 }
 
-// The files of a session that ended: its socket, the url file that holds its token, and the files of its drop zone.
+// The files of a session that ended: its socket, the url file and the PNG of the QR code (both hold its token), and the
+// files of its drop zone.
 const forget = id => {
-  for (const ext of ['sock', 'url']) fs.rmSync(path.join(SESSIONS, `${id}.${ext}`), { force: true })
+  for (const ext of ['sock', 'url', 'png']) fs.rmSync(path.join(SESSIONS, `${id}.${ext}`), { force: true })
   fs.rmSync(path.join(DATA, 'drops', id), { recursive: true, force: true })
 }
 
@@ -491,7 +493,7 @@ function connection(c) {
     }
     if (!m.register) return
     const { id, sock } = m.register
-    if (!/^[0-9a-f]{12}$/.test(id) || sock !== path.join(SESSIONS, `${id}.sock`)) {
+    if (!/^[0-9a-f]{8}(?:[0-9a-f]{4})?$/.test(id) || sock !== path.join(SESSIONS, `${id}.sock`)) {
       c.write(line({ ok: false, error: `bad register message: ${text}` }))
       return
     }
