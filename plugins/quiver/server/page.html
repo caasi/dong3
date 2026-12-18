@@ -5,19 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>quiver: {{GRAPH}}</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; color: #cfd3da; font: 12px system-ui, sans-serif; }
+  /* The background of each panel (the HUD, the hint, the minimap): a little lighter than the page, at 85%. */
+  :root { --panel: #1d1f26d9; }
+  html, body { margin: 0; height: 100%; overflow: hidden; color: #cfd3da; font: 14px system-ui, sans-serif; }
   #gl, #text { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
   #text { pointer-events: none; }
-  #hud { position: fixed; left: 8px; top: 8px; padding: 4px 8px; background: #0009; border-radius: 4px; white-space: pre; pointer-events: none; }
+  #hud { position: fixed; left: 8px; top: 8px; padding: 4px 8px; background: var(--panel); border-radius: 2px; white-space: pre; pointer-events: none; }
   #warn { color: #ffb020; font-weight: bold; margin-right: 6px; }
-  #hint { position: fixed; right: 8px; top: 8px; padding: 4px 8px; background: #000c; border: 1px solid #ffb020; border-radius: 4px; color: #ffb020; }
+  #hint { position: fixed; right: 8px; top: 8px; padding: 4px 8px; background: var(--panel); border: 1px solid #ffb020; border-radius: 2px; color: #ffb020; }
   #hint a { color: #ffd060; }
   /* The bar of a load: the URL has moved, and the drawing is still the view before it. */
-  #load { position: fixed; left: 0; top: 0; width: 100%; height: 2px; overflow: hidden; pointer-events: none; }
-  #load::after { content: ''; position: absolute; top: 0; left: -30%; width: 30%; height: 100%; background: #ffb020; animation: load 1s ease-in-out infinite; }
-  @keyframes load { to { left: 100%; } }
-  @media (prefers-reduced-motion: reduce) { #load::after { animation: none; left: 0; width: 100%; } }
-  #mini { position: fixed; right: 8px; bottom: 8px; width: 180px; height: 180px; background: #000a; border: 1px solid #333; border-radius: 4px; touch-action: none; }
+  /* The page does not know how far the load is: the bar grows fast, then slower, to 90%, and the answer takes it to 100%.
+     縹色 (hanada), a blue that is not the amber of the marks of a page that is not in its normal state. */
+  #load { position: fixed; left: 0; top: 0; width: 0; height: 2px; background: #2792c3; pointer-events: none; }
+  #load.run { width: 90%; transition: width 10s cubic-bezier(0.1, 0.8, 0.2, 1); }
+  /* The fade takes 400 ms (the delay of the opacity and its 200 ms): LOAD_FADE_MS in the script hides the bar after it. */
+  #load.done { width: 100%; opacity: 0; transition: width 200ms ease-out, opacity 200ms ease-in 200ms; }
+  @media (prefers-reduced-motion: reduce) { #load.run, #load.done { width: 100%; transition: none; } }
+  /* No border: the background covers the graph behind it, and so it shows the area that takes a click. */
+  #mini { position: fixed; right: 8px; bottom: 8px; width: 180px; height: 180px; background: var(--panel); border-radius: 2px; touch-action: none; }
 </style>
 </head>
 <body>
@@ -36,19 +42,19 @@
 // The human pans and zooms; Back, Forward, a reload, a typed URL and a click on the hint are the acts of the human, and each one
 // opens a new stream for the new URL. The agent can move the camera (an SSE "fly"); a pan or a zoom by the human stops a fly. The
 // page sends its viewport, so the agent can read it.
-const GRAPH = '{{GRAPH}}'
 const token = new URLSearchParams(location.search).get('t')
 const q = `?t=${encodeURIComponent(token)}`
 // The daemon strips the session prefix, so the page finds the root of the graph in its own path.
 const ROOT = location.pathname.slice(0, location.pathname.indexOf('/g/'))
-// The server answers 404 for a path that is not a place, so each URL of this document is a place.
-const placeOf = pathname => { const m = /\/g\/[^/]+\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname); return { name: m[1] ?? null, view: Number(m[2]) } }
-const segOf = p => `${p.name == null ? '' : `${p.name}/`}:${p.view}`
-const pathOf = p => `${ROOT}/g/${GRAPH}/${segOf(p)}`
+// The server answers 404 for a path that is not a place, so each URL of this document is a place. The graph is part of the place:
+// a cam.go can send the page to another graph, and the document stays.
+const placeOf = pathname => { const m = /\/g\/([^/]+)\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname); return { graph: m[1], name: m[2] ?? null, view: Number(m[3]) } }
+const segOf = p => `${p.graph}/${p.name == null ? '' : `${p.name}/`}:${p.view}`
+const pathOf = p => `${ROOT}/g/${segOf(p)}`
 const here = () => placeOf(location.pathname)
 const api = sub => `${pathOf(here())}/${sub}${q}`
 let newest, es = null, unread = null  // newest: undefined before the first at. unread: the view whose data did not load
-const title = () => { const p = here(); return p.name == null ? `${GRAPH} / view ${p.view}` : `${GRAPH} / ${p.name} (view ${p.view})` }
+const title = () => { const p = here(); return p.name == null ? `${p.graph} / view ${p.view}` : `${p.graph} / ${p.name} (view ${p.view})` }
 const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hudText'), warnEl = document.getElementById('warn')
 const gl = cv.getContext('webgl2', { antialias: true })
 const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
@@ -78,6 +84,8 @@ const BEND = 14, LOOP = 18, GAP = 5, STEPS = 32
 // and width MARK_W across the line between them. HALO: the width of the line in the background color around a
 // label, and what it adds to the mark.
 const MIN_EDGE = 6, MARK = 8, MARK_W = 2, HALO = 3
+// The labels on the canvas. LABEL_HALF is half the height of a label with its halo: a title goes out past a stroke by it.
+const LABEL_PX = 14, LABEL_HALF = LABEL_PX / 2 + HALO / 2
 // Caps, as parts of the free span on the screen between the two rims of an edge: each gap, and the whole spread
 // of a group of parallel edges.
 const GAP_CAP = 0.2, BEND_CAP = 0.5
@@ -324,13 +332,30 @@ let drawnAt = null
 // The page keeps the drawing before it until the answer comes, so it does not flash empty at each move, and a fly that plays goes
 // on over it. The bar at the top says that the drawing is not the view of the URL yet.
 const loadEl = document.getElementById('load')
+// A load that starts while the bar runs keeps that bar: the bar ends with the answer of the newest load.
+function loadStarts() {
+  if (loadEl.classList.contains('run')) return
+  loadEl.classList.remove('done')
+  loadEl.hidden = false
+  void loadEl.offsetWidth  // the transition starts from width 0
+  loadEl.classList.add('run')
+}
+// n: the number of the load. A load that starts in the fade ends with its own timer, so this timer hides the bar only
+// when no load came after load n.
+// LOAD_FADE_MS is the end of the fade of #load.done: change the two together, or the bar hides before its fade ends.
+const LOAD_FADE_MS = 400
+function loadEnds(n) {
+  loadEl.classList.replace('run', 'done')
+  setTimeout(() => { if (n === loads) loadEl.hidden = true }, LOAD_FADE_MS)
+}
 async function show() {
   const n = ++loads, p = here()
-  loadEl.hidden = false
+  document.title = `quiver: ${p.graph}`
+  loadStarts()
   let d = null
   try { const r = await fetch(`${pathOf(p)}/data${q}`); if (r.ok) d = await r.json() } catch {}
   if (n !== loads) return
-  loadEl.hidden = true
+  loadEnds(n)
   unread = d ? null : p.view
   hint()
   // A view that does not load leaves an empty page, not the view before it: the page shows only the view of its URL.
@@ -407,7 +432,7 @@ function draw(d, fit) {
   }
   if (!n) b = [-1, -1, 1, 1]
   G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: m / 2 + curveWs.length, lines: m / 2, points: np, discs: disc.length / 3, curves: curveWs.length, bounds: b, placed }
-  drawMini()
+  resetMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
 }
@@ -537,7 +562,7 @@ function drawLabels(dpr) {
     if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) visible.push(i, px, py)
   }
   if (visible.length > 3 * LABELS) return
-  ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
+  ctx.font = `${LABEL_PX}px system-ui, sans-serif`; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
   // Each label has a halo: a stroke in the background color under the text, so a light node or an edge under it
   // does not hide it.
   ctx.strokeStyle = BG; ctx.lineWidth = HALO; ctx.lineJoin = 'round'
@@ -557,7 +582,7 @@ function drawLabels(dpr) {
       // The middle of a loop is on its far side: the box of the title goes out past the stroke, by its own size
       // along the direction of the loop.
       const [nx, ny] = toScreen(G.x[a], G.y[a]), dx = px - nx, dy = py - ny, len = Math.hypot(dx, dy) || 1
-      const ux = dx / len, uy = dy / len, out = width * cam.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * 7
+      const ux = dx / len, uy = dy / len, out = width * cam.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
       px += ux * out; py += uy * out
     }
     ctx.textBaseline = loop >= 0 ? 'middle' : 'alphabetic'
@@ -571,7 +596,7 @@ function drawLabels(dpr) {
     const text = hidden.length === 1 && hidden[0].look.has('title') ? hidden[0].look.get('title') : `+${hidden.length}`
     let [x, y, ux, uy] = markAt(toScreen(G.x[p.a], G.y[p.a]), toScreen(G.x[p.b], G.y[p.b]), rim(p.a), rim(p.b))
     if (G.x[p.a] === G.x[p.b] && G.y[p.a] === G.y[p.b]) { ux = 0; uy = -1 } else if (uy > 0 || (uy === 0 && ux < 0)) { ux = -ux; uy = -uy }
-    const out = MARK / 2 + HALO + 2 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * 7
+    const out = MARK / 2 + HALO + 2 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
     x += ux * out; y += uy * out
     if (x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight) say(text, x, y)
   }
@@ -594,33 +619,72 @@ function curveAt(a, b, slot, n, room, loop) {
   return [x, -y]
 }
 
-// --- minimap: the whole graph once per load, and the viewport rectangle each frame
-let miniImg = null, miniK = 1
+// --- minimap: at each draw of the page, the frame of the minimap, the dots of the whole graph and the viewport. In this
+// part, a frame is the record { k, cx, cy } below, and a draw is one animation frame of the page.
+// The frame holds the graph and the viewport, as the minimap of React Flow does, so the whole viewport always shows.
+// When the viewport goes past the graph, the frame grows and the dots shrink: a scaled copy of the image of the dots, not
+// a fillRect of each dot at each draw. dotsStale says when to draw the image again while the camera moves, and
+// dotsAtRest drops it, so that the next draw makes it again, when the camera stops on a frame of another scale or center.
 const MS = 180
-function miniXY(wx, wy) { const [x0, y0, x1, y1] = G.bounds; return [MS / 2 + (wx - (x0 + x1) / 2) * miniK, MS / 2 - (wy - (y0 + y1) / 2) * miniK] }
-function drawMini() {
+// A copy at less than MINI_STEP of the scale of its image makes the dots too faint, and a copy at more than 1 / MINI_STEP
+// blurs them.
+const MINI_STEP = 0.7
+const dots = document.createElement('canvas'), dctx = dots.getContext('2d')
+// A frame is { k, cx, cy }: the scale, and the world point at the center of the minimap. dotsAt is the frame of the image
+// of the dots (null when the next draw must make it again: after a load, or after a rest), and miniAt the frame of the last draw, which a click reads (null from a load to the next draw).
+let dotsAt = null, miniAt = null
+function frameXY(f, wx, wy) { return [MS / 2 + (wx - f.cx) * f.k, MS / 2 - (wy - f.cy) * f.k] }
+function frameOf(x0, y0, x1, y1) { return { k: 0.9 * MS / Math.max(x1 - x0, y1 - y0, MIN_SPAN), cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 } }
+// The frame of the bounds [x0, y0, x1, y1] of the graph and the viewport [ax, ay, bx, by] (two corners in world units).
+// With the viewport inside the graph, it is the frame of the graph.
+function miniFrame(bounds, view) { const [x0, y0, x1, y1] = bounds, [ax, ay, bx, by] = view; return frameOf(Math.min(x0, ax, bx), Math.min(y0, ay, by), Math.max(x1, ax, bx), Math.max(y1, ay, by)) }
+// Whether to draw the image of the dots again for the frame f: no image, or a scale out of the step.
+function dotsStale(f, dotsAt) { if (!dotsAt) return true; const r = f.k / dotsAt.k; return r < MINI_STEP || r > 1 / MINI_STEP }
+// Whether the camera at rest, with the frame f, needs the dots drawn again: a copy at another scale is faint or blurred,
+// and a copy at another center lands between pixels, which blurs it too. A fly that plays is not a rest: a fly of the
+// queue starts at the end of the one before it, inside its 300 ms, and the end of each fly calls moved again.
+function restStale(f, dotsAt, flying) { return !flying && (!dotsAt || f.k !== dotsAt.k || f.cx !== dotsAt.cx || f.cy !== dotsAt.cy) }
+// The viewport of the camera now: the corners [ax, ay, bx, by] of the window in world units.
+function viewNow() { const [ax, ay] = toWorld(0, 0), [bx, by] = toWorld(innerWidth, innerHeight); return [ax, ay, bx, by] }
+// When the camera stops (the rest of moved), the next draw makes the image again at its own frame. This reads the camera,
+// not miniAt: the next draw can come after the timer, for example in a hidden tab.
+function dotsAtRest() { if (restStale(miniFrame(G.bounds, viewNow()), dotsAt, flying)) { dotsAt = null; dirty() } }
+// A load sizes the minimap, which clears it, and drops the image of the dots and the frame that a click reads. It draws
+// nothing: the next draw makes the image and miniAt at its own frame, so a click before it does nothing.
+function resetMini() {
   const dpr = devicePixelRatio
-  mc.width = MS * dpr; mc.height = MS * dpr
-  const [x0, y0, x1, y1] = G.bounds
-  miniK = 0.9 * MS / Math.max(x1 - x0, y1 - y0, MIN_SPAN)
-  mctx.setTransform(dpr, 0, 0, dpr, 0, 0); mctx.clearRect(0, 0, MS, MS)
+  mc.width = dots.width = MS * dpr; mc.height = dots.height = MS * dpr
+  mctx.setTransform(dpr, 0, 0, dpr, 0, 0); dctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  dotsAt = null; miniAt = null
+}
+// The image of the dots covers the frame f, and so the whole graph: each frame holds the graph.
+function drawDots(f) {
+  dotsAt = f
+  dctx.clearRect(0, 0, MS, MS)
   const step = Math.max(1, Math.floor(G.ids.length / 50000))
   for (let i = 0; i < G.ids.length; i += step) {
-    const [mx, my] = miniXY(G.x[i], G.y[i]), c = G.colors[i]
-    mctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`; mctx.fillRect(mx, my, 1, 1)
+    const [mx, my] = frameXY(dotsAt, G.x[i], G.y[i]), c = G.colors[i]
+    dctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`; dctx.fillRect(mx, my, 1, 1)
   }
-  miniImg = mctx.getImageData(0, 0, mc.width, mc.height)
 }
 function drawViewRect() {
-  if (!miniImg) return
-  mctx.putImageData(miniImg, 0, 0)
-  const [ax, ay] = toWorld(0, 0), [bx, by] = toWorld(innerWidth, innerHeight)
-  const [p0x, p0y] = miniXY(ax, ay), [p1x, p1y] = miniXY(bx, by)
-  mctx.strokeStyle = '#fff'; mctx.lineWidth = 1; mctx.strokeRect(p0x, p0y, Math.max(2, p1x - p0x), Math.max(2, p1y - p0y))
+  // Before the first fit, the camera shows no graph (the same rule as the viewport).
+  if (!hasFit) return
+  const [ax, ay, bx, by] = viewNow()
+  miniAt = miniFrame(G.bounds, [ax, ay, bx, by])
+  if (dotsStale(miniAt, dotsAt)) drawDots(miniAt)
+  const s = miniAt.k / dotsAt.k, [gx, gy] = frameXY(miniAt, dotsAt.cx - MS / 2 / dotsAt.k, dotsAt.cy + MS / 2 / dotsAt.k)
+  mctx.clearRect(0, 0, MS, MS); mctx.drawImage(dots, gx, gy, MS * s, MS * s)
+  const [p0x, p0y] = frameXY(miniAt, ax, ay), [p1x, p1y] = frameXY(miniAt, bx, by), w = p1x - p0x, h = p1y - p0y
+  // The viewport is a 縹色 (hanada) fill, the blue of the loading bar. A fill of 20% is too faint to see under 6 px, so a
+  // small viewport is a solid dot of 4 px at its center.
+  if (w < 6 || h < 6) { mctx.fillStyle = '#2792c3'; mctx.fillRect(p0x + w / 2 - 2, p0y + h / 2 - 2, 4, 4) }
+  else { mctx.fillStyle = '#2792c333'; mctx.fillRect(p0x, p0y, w, h) }
 }
 mc.addEventListener('pointerdown', e => {
-  const r = mc.getBoundingClientRect(), [x0, y0, x1, y1] = G.bounds
-  cam.x = (x0 + x1) / 2 + (e.clientX - r.left - MS / 2) / miniK; cam.y = (y0 + y1) / 2 - (e.clientY - r.top - MS / 2) / miniK
+  if (!miniAt) return
+  const r = mc.getBoundingClientRect()
+  cam.x = miniAt.cx + (e.clientX - r.left - MS / 2) / miniAt.k; cam.y = miniAt.cy - (e.clientY - r.top - MS / 2) / miniAt.k
   human(); dirty()
 })
 
@@ -664,7 +728,8 @@ function moved() {
   // Each caller (resize, pan, fly, the first draw, the open of a stream) goes through this one place.
   if (!hasFit) return
   const v = { x: cam.x, y: cam.y, zoom: cam.k, width: innerWidth / cam.k, height: innerHeight / cam.k }
-  sendTimer = setTimeout(() => sendViewport(v), 300)
+  // 300 ms with no move: the camera is at rest, unless a fly of the queue plays (restStale).
+  sendTimer = setTimeout(() => { sendViewport(v); dotsAtRest() }, 300)
 }
 // The URL goes with the viewport: the server stores it on the streams at the place of the URL. An at can move the stream while the
 // POST is on its way, and the server answers 409 for the old place: the page then sends its camera of now to its URL of now. Not
@@ -686,8 +751,8 @@ function hint() {
   else if (unread === p.view) parts = [`could not read view ${p.view}. `, reload()]
   else if (newest === undefined || newest === p.view) parts = null
   else if (newest === null) parts = [p.name == null ? 'the name was dropped' : `the name ${p.name} was dropped`]
-  else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${GRAPH}/${p.name}${location.search}`)]
-  else parts = [link(`a newer view: ${newest}`, `${pathOf({ name: null, view: newest })}${location.search}`)]
+  else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${p.graph}/${p.name}${location.search}`)]
+  else parts = [link(`a newer view: ${newest}`, `${pathOf({ graph: p.graph, name: null, view: newest })}${location.search}`)]
   hintEl.replaceChildren(...parts ?? [])
   hintEl.hidden = !parts
 }
@@ -731,7 +796,7 @@ function nextFly() {
     if (ev.node != null) {
       const at = segOf(here()) === segOf(place)
       // Only show() sets drawnAt, and it calls nextFly at its end: each change of the URL (an at, Back) starts a show().
-      if (at && segOf(drawnAt ?? {}) !== segOf(place)) return
+      if (at && segOf(drawnAt) !== segOf(place)) return
       const i = at ? G.ids.indexOf(ev.node) : -1
       queue.shift()
       if (i < 0) continue
@@ -753,7 +818,7 @@ document.addEventListener('visibilitychange', () => {
 addEventListener('popstate', () => { stopFlies(); listen(); show() })
 show()
 listen()
-window.__quiver = { cam, get G() { return G }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return !loadEl.hidden }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+window.__quiver = { cam, get G() { return G }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
 </html>

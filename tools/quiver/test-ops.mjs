@@ -331,9 +331,9 @@ test('a prop patch is {set, remove}', () => {
 
 test('cam.viewport is some viewport, or none when no page shows the graph', () => {
   const { ops, cam, done } = fresh()
-  assert.deepEqual(ops['cam.viewport']('G', 'main'), none)
+  assert.deepEqual(ops['cam.viewport']('/g/G/main'), none)
   cam.open = 1
-  assert.deepEqual(ops['cam.viewport']('G', 'main'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
+  assert.deepEqual(ops['cam.viewport']('/g/G/main'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
   done()
 })
 
@@ -361,10 +361,10 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'],
-    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', 'main', { x: 0, y: 0, zoom: 1 }], ['cam.go', 'G', 'main', 'other'], ['cam.viewport', 'G', 'main'], ['cam.viewport', 'none', 'main'],
+    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.viewport', '/g/G/main'], ['cam.viewport', '/g/none/main'],
     ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
-  await call('cam.viewport', 'G', 'main')
+  await call('cam.viewport', '/g/G/main')
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
   done()
 })
@@ -414,12 +414,16 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['g.addNodes']('G', [{ labels: [] }]), /^Error: argument 2 of g\.addNodes at \[0\]\.id is missing: it must be a string$/],
     [() => ops['g.addNodes']('G', [{ id: 'c', labels: 'P' }]), /at \[0\]\.labels must be a list$/],
     [() => ops['g.setNodeProps']('G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
-    [() => ops['cam.fly']('G', 'main', { node: 'a', zoom: 1, x: 1 }), /^Error: argument 3 of cam\.fly at \.x is not a key of it: use node, zoom or ms$/],
-    [() => ops['cam.fly']('G', 'main', { x: 1, zoom: 1 }), /^Error: argument 3 of cam\.fly at \.y is missing: it must be a number$/],
-    [() => ops['cam.fly']('G', 'main', { node: 'a' }), /^Error: argument 3 of cam\.fly at \.zoom is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { node: 'a', zoom: 1, x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node, zoom or ms$/],
+    [() => ops['cam.fly']('/g/G/main', { x: 1, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { node: 'a' }), /^Error: argument 2 of cam\.fly at \.zoom is missing: it must be a number$/],
     [() => ops['view.place']('G', 1, [['a', 1]]), /at \[0\] must be a list of 3$/],
-    [() => ops['cam.go']('G', 'main'), /^Error: argument 3 of cam\.go is missing: it must be a view name \(a string\) or a view id \(a number\)$/],
-    [() => ops['cam.go']('G', true, 'main'), /^Error: argument 2 of cam\.go must be a view name \(a string\) or a view id \(a number\)$/],
+    [() => ops['cam.go']('/g/G/main'), /^Error: argument 2 of cam\.go is missing: it must be a place: a string such as \/g\/<graph>\/<name>\/:<id>$/],
+    [() => ops['cam.go'](true, '/g/G/main'), /^Error: argument 1 of cam\.go must be a place: a string such as \/g\/<graph>\/<name>\/:<id>$/],
+    [() => ops['cam.go']('G', '/g/G/main'), /^Error: G is not a place: give \/g\/<graph>\/<name>, \/g\/<graph>\/<name>\/:<id> or \/g\/<graph>\/:<id>$/],
+    [() => ops['cam.go']('/g/G/main/:3?t=abc', '/g/G/main'), /is not a place: .*: give the path without the token \(\?t=\.\.\.\)$/],
+    [() => ops['cam.viewport']('/g/G'), /^Error: \/g\/G is not a place/],
+    [() => ops['cam.viewport']('/g/G/v/:3'), /^Error: \/g\/G\/v\/:3 is not a place/],
     [() => ops['g.undo']({ hom: 1 }), /^Error: argument 1 of g\.undo at \.hom must be a string$/],
     [() => ops['g.undo'](3), /^Error: argument 1 of g\.undo must be a string or an object$/],
   ]

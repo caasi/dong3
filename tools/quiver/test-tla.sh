@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Check the TLA+ models of quiver: versions and undo (tools/quiver/tla/Versions.tla), and a page that
-# shows the view of its URL while the server holds the place of its event stream (#190, tools/quiver/tla/NavPage.tla).
+# shows the view of its URL while the server holds the place of its event stream (#190, tools/quiver/tla/NavPage.tla),
+# and what a second graph adds (tools/quiver/tla/NavGraphs.tla).
 # Each model checks one concern and takes the others as assumptions: the header of each model says which.
 # The passing configurations must find no error. Each other configuration drops one rule and must break a property:
 # these runs show why each rule is necessary. Each run takes under one minute with tla-ts.
@@ -14,8 +15,10 @@ cd "$here"
 tla-ts -config Versions.cfg Versions.tla
 tla-ts -config NavPage.cfg NavPage.tla
 tla-ts -config NavPageWide.cfg NavPage.tla
+tla-ts -config NavGraphs.cfg NavGraphs.tla
 # NavPageBig.cfg (3 acts of the human, 2 go, 2 drops) passes too, in about 65 s with 10 GB of heap: run it by hand after a
-# change of the model.
+# change of the model. NavGraphsBig.cfg (2 acts of the human, 2 go) passes with TLC in about 4 minutes:
+# java -Xmx8g -jar "$TLA2TOOLS_JAR" -workers 8 -metadir <scratch dir> -config NavGraphsBig.cfg NavGraphs.tla
 # A configuration, a model, and the property that it must break. TLC gives exit status 12 for an
 # invariant, and 13 for an action property and for a temporal property alike, so the check reads the
 # name of the property in the output.
@@ -35,3 +38,6 @@ must_break NavPageNoSrvGo.cfg NavPage.tla Bound
 must_break NavPageNoUseLei.cfg NavPage.tla FollowHead
 must_break NavPageNoLeiAt.cfg NavPage.tla FollowHead
 must_break NavPageNoReopens.cfg NavPage.tla HintOK
+# NavGraphs.tla: what a cam.go to another graph adds.
+must_break NavGraphsNoNotifyByStream.cfg NavGraphs.tla HintOK
+must_break NavGraphsNoLeiAnyGraph.cfg NavGraphs.tla FollowHead

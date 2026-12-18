@@ -19,6 +19,7 @@ type Target = string | { hom: string }  // a graph id, or a hom
 type Ends = { graph: string; version: Version; head: Version }
 type Position = [id: string, x: number, y: number]
 type Ref = string | ViewId  // a view name, or a view id
+type Place = `/g/${string}`  // the path of a page URL after the session id, without the token: '/g/G/main', '/g/G/main/:12' or '/g/G/:12'. Build one with a template literal in the call, or in a const of type Place: + gives a string
 type Color = string  // a hex color: #rgb, #rrggbb or #rrggbbaa
 // The look of a node or an edge in a view. A field that you leave out keeps its value; none removes it, and the page uses its default.
 type NodeLook = { id: string; radius?: number | None; color?: Color | None; title?: string | None }  // radius: in the units of the view
@@ -64,16 +65,16 @@ declare namespace view {
   function nodes(graph: string, ref: Ref, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
   function nodeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { radius: number | None; color: Color | None; title: string | None }][]>  // the nodes that have a look; a field has the shape of NodeLook, so {id, ...look} writes it back
   function edgeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { width: number | None; color: Color | None; title: string | None }][]>  // the edges that have a look; a field has the shape of EdgeLook
-  function pages(graph: string): Op<{ name: Option<string>; view: ViewId; newest: Option<ViewId>; pages: number }[]>  // one row for each place that has an open page; name: none for a page of one view; newest: none when the name was dropped
+  function pages(graph: string): Op<{ path: Place; name: Option<string>; view: ViewId; newest: Option<ViewId>; pages: number }[]>  // one row for each place that has an open page; path: the place, for a cam op; name: none for a page of one view; newest: none when the name was dropped
 }
 declare namespace io {
   function readCsv(path: string, o?: Page & { ragged?: boolean }): Op<{ [column: string]: string }[]>  // no limit: every row
   function importCsv(graph: string, o: { nodes?: { path: string; id?: string; label?: string; ragged?: boolean }; edges?: { path: string; src?: string; tgt?: string; id?: string; label?: string; ragged?: boolean } }): Op<{ nodes: number; edges: number }>  // columns: id, src, tgt
 }
 declare namespace cam {
-  function go(graph: string, from: Ref, to: Ref): Op<{ pages: number }>  // from: 'main', 'main/:12' or ':12'; to: a view id (each page keeps its name), a name (its newest view) or 'name/:id'; pages: the pages that got it. Back returns
-  function fly(graph: string, ref: Ref, target: { node: string; zoom: number; ms?: number; x?: never; y?: never } | { x: number; y: number; zoom: number; ms?: number; node?: never }): Op<{ pages: number }>  // ref selects pages as from of go; the target is absolute; ms: the time of the fly, 700 by default; pages 0: no page
-  function viewport(graph: string, ref: Ref): Op<Option<{ x: number; y: number; zoom: number; width: number; height: number }>>
+  function go(from: Place, to: Place): Op<{ pages: number }>  // from: '/g/G/main' (each page of main, at any view), '/g/G/main/:12' or '/g/G/:12'; to: a place in any graph, '/g/H/main' is its newest view; pages: the pages that got it. Back returns
+  function fly(at: Place, target: { node: string; zoom: number; ms?: number; x?: never; y?: never } | { x: number; y: number; zoom: number; ms?: number; node?: never }): Op<{ pages: number }>  // at selects pages as from of go; the target is absolute; ms: the time of the fly, 700 by default; pages 0: no page
+  function viewport(at: Place): Op<Option<{ x: number; y: number; zoom: number; width: number; height: number }>>
 }
 declare function task<T>(name: string, body: () => Generator<Op<unknown>, T, unknown>): Generator<Op<unknown>, T, unknown>
 declare function log(...values: unknown[]): void

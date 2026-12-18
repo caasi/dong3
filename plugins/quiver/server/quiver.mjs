@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// quiver: an MCP server that serves one token-gated page per graph on the LAN, for each session.
+// quiver: an MCP server that serves token-gated pages of graphs on the LAN, for each session.
 //
 // The server is idle (no socket, no daemon) until the first view call. Then it serves its pages on
 // <data>/sessions/<id>.sock, and registers that socket with the quiver daemon (daemon.mjs) over
@@ -66,12 +66,13 @@ function sendAt(st) {
   const eid = `${st.name ?? ''}/${st.view}/${st.newest === st.view ? 1 : 0}`
   st.res.write(`id: ${eid}\ndata: ${JSON.stringify({ kind: 'at', to: { graph: st.graph, name: st.name, view: st.view }, newest: st.newest })}\n\n`)
 }
-// Each place that has an open stream, for view.pages and behind: { name, view, newest, pages }.
+// Each place that has an open stream, for view.pages and behind: { graph, name, view, newest, pages }. placeOut in ops.mjs
+// reads graph for the path of the row.
 function placesOf(graph) {
   const rows = new Map()
   for (const st of streamsOf(graph)) {
     const k = `${st.name ?? ''}/${st.view}`
-    const row = rows.get(k) ?? { name: st.name, view: st.view, newest: st.newest, pages: 0 }
+    const row = rows.get(k) ?? { graph, name: st.name, view: st.view, newest: st.newest, pages: 0 }
     row.pages++
     rows.set(k, row)
   }
@@ -121,6 +122,15 @@ let starting = null  // the first view call in flight: a second call waits for i
 // --- the pages of this session. The app listens only on its Unix socket; the daemon strips the /<id> prefix.
 
 // The token is the only gate: anyone on the LAN who has it can see the graphs of this session.
+// 8 letters and digits (about 47.6 bits), as in wingman: the URL stays short enough to type on a phone. Letters and
+// digits only, because a Markdown renderer that follows GFM leaves a trailing `_` out of an autolink. Bytes from 248 up
+// are drawn again, so that each of the 62 characters has the same chance.
+const TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+function newToken() {
+  let t = ''
+  while (t.length < 8) for (const b of crypto.randomBytes(8)) if (b < 248 && t.length < 8) t += TOKEN_CHARS[b % 62]
+  return t
+}
 function authorized(url) {
   const t = Buffer.from(url.searchParams.get('t') || ''), want = Buffer.from(running.token)
   return t.length === want.length && crypto.timingSafeEqual(t, want)
@@ -151,7 +161,10 @@ function refuseBody(req, res, j) {
   res.writeHead(400, HEADERS).end('the body must be a JSON object')
 }
 // Last-Event-ID: "<name>/<view>/<1 if it was the newest view>", from sendAt. The browser sends it back, so it is input from
-// outside: anything else, or a view of another graph, is ignored, and the stream opens at its URL.
+// outside: anything else is ignored, and the stream opens at its URL. The graph comes from the view, not from the URL of the
+// stream: the browser opens the stream again at the URL that it first had, and a cam.go can have sent the page to another
+// graph since then (the spike model of 0.9, LeiAnyGraph). The token gives every graph of the session, so this gives no access
+// that a typed URL does not give.
 const LEI = /^([A-Za-z0-9_-]{0,64})\/([1-9][0-9]{0,15})\/([01])$/
 function openPlace(graph, place, header) {
   const m = LEI.exec(header ?? '')
@@ -159,8 +172,8 @@ function openPlace(graph, place, header) {
   const view = Number(m[2])
   let v = null
   try { v = reader().view(view) } catch {}
-  if (v?.graph !== graph) return place
-  const at = { graph, name: m[1] || null, view }
+  if (v == null) return place
+  const at = { graph: v.graph, name: m[1] || null, view }
   // A page that was at the newest view goes to the newest view now: a reconnect replays no move (NavPage.tla, LeiAt).
   if (m[3] === '1') at.view = newestOf(at) ?? view
   return at
@@ -359,7 +372,7 @@ async function start(on) {
   const app = http.createServer(guard(handle))
   const err = await listen(app, sock)
   if (err) throw err
-  const r = running = { id, token: crypto.randomBytes(16).toString('hex'), app, sock, ctl: null, version, cfg, also }
+  const r = running = { id, token: newToken(), app, sock, ctl: null, version, cfg, also }
   let reply
   try { reply = await link(r) } catch (e) { await stop(); throw e }
   r.cfg = reply.cfg  // the daemon read config.json when it started: its host and port apply
@@ -412,31 +425,23 @@ async function view({ graph, name, view: id, on }) {
   return [`The page of ${about}: ${urlOf(r, graph, where)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
 }
 
-// A selector of streams (cam.go from, cam.fly, cam.viewport): 'main' (each stream of main, at any view), 'main/:12' (the
-// streams of main at 12) or ':12' / 12 (the streams at 12 with no name). The code is not a trust boundary, but a wrong
-// name must be said.
-const SELECT = /^(?:([A-Za-z0-9_-]{1,64})\/)?:([1-9][0-9]{0,15})$/
+// A place of a cam op (parsePlace in ops.mjs) selects streams: /g/G/main (each stream of main, at any view), /g/G/main/:12
+// (the streams of main at 12) or /g/G/:12 (the streams at 12 with no name). The code is not a trust boundary, but a view id that is
+// not a view of the graph (of another graph, or of none) must be said. A name with no stream selects none.
 function ownView(graph, id) {
   let v = null
   try { v = reader().view(id) } catch {}
   if (v?.graph !== graph) throw new Error(`view ${id} is not a view of graph ${graph}`)
   return id
 }
-function placeArg(graph, r) {
-  if (typeof r === 'number') return { name: null, view: ownView(graph, r) }
-  const m = SELECT.exec(r)
-  if (m) { if (m[1] === 'v') throw new Error(`${r}: "v" is not a view name`); return { name: m[1] ?? null, view: ownView(graph, Number(m[2])) } }
-  if (!GRAPH_ID.test(r) || r === 'v') throw new Error(`${r} is not a view name, name/:id or :id`)
-  return { name: r, view: null }
-}
-const selected = (graph, r) => {
-  const sel = placeArg(graph, r)
-  return streamsOf(graph).filter(st => st.name === sel.name && (sel.view == null || st.view === sel.view))
+const selected = p => {
+  if (p.view != null) ownView(p.graph, p.view)
+  return streamsOf(p.graph).filter(st => st.name === p.name && (p.view == null || st.view === p.view))
 }
 
-// With {node}, each page looks up the node in its own view: the pages of a selector can show different views.
-function fly(graph, r, target = {}) {
-  const hit = selected(graph, r)
+// With {node}, each page looks up the node in its own view: the pages of a place can show different views.
+function fly(p, target = {}) {
+  const hit = selected(p)
   const { node, x, y, zoom, ms } = target
   if (node != null ? typeof node !== 'string' : !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('cam.fly needs {node} or {x, y}')
   // The page interpolates the zoom on a log scale: 0 or less leaves it with no view.
@@ -447,21 +452,22 @@ function fly(graph, r, target = {}) {
   return { pages: hit.length }
 }
 
-function viewport(graph, r) {
-  const best = selected(graph, r).filter(st => st.vp.kind === 'some').sort((a, b) => b.vpAt - a.vpAt)[0]
+function viewport(p) {
+  const best = selected(p).filter(st => st.vp.kind === 'some').sort((a, b) => b.vpAt - a.vpAt)[0]
   return best ? some(best.vp.value) : none
 }
 
-// to: a view id (each page keeps its name), a name (its newest view) or name/:id. The server sets the place of each stream
-// when it sends the event, and does not wait for the page (NavPage.tla, SrvGo). A stream that is down is not counted.
-function go(graph, from, to) {
-  const hit = selected(graph, from), t = placeArg(graph, to)
+// to: a place (/g/H/main is its newest view), in the graph of from or in another graph. The server sets the place of each
+// stream, its graph too, when it sends the event, and does not wait for the page (NavPage.tla, SrvGo). A move of a name then
+// reaches the stream by the graph that it holds, not by the graph of its URL (the spike model of 0.9, NotifyByStream). A stream
+// that is down is not counted. The camera stays: a page fits a view only at its first draw, and when it shows no node.
+function go(from, to) {
+  const hit = selected(from), t = { ...to }
   if (t.view == null) {
-    t.view = reader().viewOf(graph, t.name)
-    if (t.view == null) throw new Error(`no view named ${t.name} in graph ${graph}`)
-  }
-  const keep = typeof to === 'number' || to.startsWith(':')
-  for (const st of hit) { if (!keep) st.name = t.name; st.view = t.view; sendAt(st) }
+    t.view = reader().viewOf(t.graph, t.name)
+    if (t.view == null) throw new Error(`no view named ${t.name} in graph ${t.graph}`)
+  } else ownView(t.graph, t.view)
+  for (const st of hit) { st.graph = t.graph; st.name = t.name; st.view = t.view; sendAt(st) }
   return { pages: hit.length }
 }
 
