@@ -121,6 +121,15 @@ let starting = null  // the first view call in flight: a second call waits for i
 // --- the pages of this session. The app listens only on its Unix socket; the daemon strips the /<id> prefix.
 
 // The token is the only gate: anyone on the LAN who has it can see the graphs of this session.
+// 8 letters and digits (about 47.6 bits), as in wingman: the URL stays short enough to type on a phone. Letters and
+// digits only, because a Markdown renderer that follows GFM leaves a trailing `_` out of an autolink. Bytes from 248 up
+// are drawn again, so that each of the 62 characters has the same chance.
+const TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+function newToken() {
+  let t = ''
+  while (t.length < 8) for (const b of crypto.randomBytes(8)) if (b < 248 && t.length < 8) t += TOKEN_CHARS[b % 62]
+  return t
+}
 function authorized(url) {
   const t = Buffer.from(url.searchParams.get('t') || ''), want = Buffer.from(running.token)
   return t.length === want.length && crypto.timingSafeEqual(t, want)
@@ -359,7 +368,7 @@ async function start(on) {
   const app = http.createServer(guard(handle))
   const err = await listen(app, sock)
   if (err) throw err
-  const r = running = { id, token: crypto.randomBytes(16).toString('hex'), app, sock, ctl: null, version, cfg, also }
+  const r = running = { id, token: newToken(), app, sock, ctl: null, version, cfg, also }
   let reply
   try { reply = await link(r) } catch (e) { await stop(); throw e }
   r.cfg = reply.cfg  // the daemon read config.json when it started: its host and port apply

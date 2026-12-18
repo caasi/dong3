@@ -141,7 +141,7 @@ await test('view gives a token-gated URL for a view name of the graph, main by d
   const r = await a.call('view', { graph: 'g1' })
   assert.ok(!r.isError, r.content[0].text)
   urlA = urlOf(r)
-  assert.match(urlA, new RegExp(`^https://127\\.0\\.0\\.1:${port}/[0-9a-f]{12}/g/g1/main\\?t=[0-9a-f]{32}$`))
+  assert.match(urlA, new RegExp(`^https://127\\.0\\.0\\.1:${port}/[0-9a-f]{12}/g/g1/main\\?t=[A-Za-z0-9]{8}$`))
   assert.match(r.content[0].text, /No view has this name yet: the URL answers 404/)
   const page = await request(urlA)
   assert.deepEqual([page.status, page.body], [404, 'no view named main in graph g1'], 'a bare name with no view: 404 with one line of text')
