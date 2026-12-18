@@ -64,15 +64,16 @@ declare namespace view {
   function nodes(graph: string, ref: Ref, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
   function nodeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { radius: number | None; color: Color | None; title: string | None }][]>  // the nodes that have a look; a field has the shape of NodeLook, so {id, ...look} writes it back
   function edgeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { width: number | None; color: Color | None; title: string | None }][]>  // the edges that have a look; a field has the shape of EdgeLook
-  function pages(graph: string): Op<{ name: Option<string>; view: Option<ViewId> }[]>  // the open pages of this session
+  function pages(graph: string): Op<{ name: Option<string>; view: ViewId; newest: Option<ViewId>; pages: number }[]>  // one row for each place that has an open page; name: none for a page of one view; newest: none when the name was dropped
 }
 declare namespace io {
   function readCsv(path: string, o?: Page & { ragged?: boolean }): Op<{ [column: string]: string }[]>  // no limit: every row
   function importCsv(graph: string, o: { nodes?: { path: string; id?: string; label?: string; ragged?: boolean }; edges?: { path: string; src?: string; tgt?: string; id?: string; label?: string; ragged?: boolean } }): Op<{ nodes: number; edges: number }>  // columns: id, src, tgt
 }
 declare namespace cam {
-  function fly(graph: string, target: { node: string; zoom?: number; x?: never; y?: never } | { x: number; y: number; zoom?: number; node?: never }): Op<{ pages: number }>  // pages 0: no page is open, call view
-  function viewport(graph: string): Op<Option<{ x: number; y: number; zoom: number; width: number; height: number }>>
+  function go(graph: string, from: Ref, to: Ref): Op<{ pages: number }>  // from: 'main', 'main/:12' or ':12'; to: a view id (each page keeps its name), a name (its newest view) or 'name/:id'; pages: the pages that got it. Back returns
+  function fly(graph: string, ref: Ref, target: { node: string; zoom: number; ms?: number; x?: never; y?: never } | { x: number; y: number; zoom: number; ms?: number; node?: never }): Op<{ pages: number }>  // ref selects pages as from of go; the target is absolute; ms: the time of the fly, 700 by default; pages 0: no page
+  function viewport(graph: string, ref: Ref): Op<Option<{ x: number; y: number; zoom: number; width: number; height: number }>>
 }
 declare function task<T>(name: string, body: () => Generator<Op<unknown>, T, unknown>): Generator<Op<unknown>, T, unknown>
 declare function log(...values: unknown[]): void

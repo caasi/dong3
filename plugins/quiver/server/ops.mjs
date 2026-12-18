@@ -210,6 +210,8 @@ function paged(what, opts = {}, read, count = '') {
 export const some = value => ({ tag: 'some', value })
 export const none = Object.freeze({ tag: 'none' })
 const option = v => v == null ? none : some(v)
+// A place of view.pages and of behind in the result of a run: name and newest as an Option.
+export const placeOut = p => ({ name: option(p.name), view: p.view, newest: option(p.newest), pages: p.pages })
 const edgeOut = e => ({ ...e, label: option(e.label) })
 const isPlain = v => typeof v === 'object' && v !== null && !Array.isArray(v)
 
@@ -290,7 +292,7 @@ const edgeLook = obj({ id: str, 'width?': orNone(size), 'color?': orNone(color),
 const item = Object.assign(want('must be a node id (a string) or an object {id, radius?, color?, title?}', (v, p) => typeof v === 'string' || (isPlain(v) && nodeLook(v, p) === undefined)), { ts: unionTs([str, nodeLook]) })
 const pairs = listOf(tuple(str, str))
 const ends = { path: str, 'id?': str, 'label?': str, 'ragged?': bool }
-const toNode = obj({ node: str, 'zoom?': num }), toPoint = obj({ x: num, y: num, 'zoom?': num })
+const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: num, y: num, zoom: num, 'ms?': size })
 const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
   { ts: unionTs([toNode, toPoint]) })
 export const SHAPES = {
@@ -333,8 +335,9 @@ export const SHAPES = {
   'view.pages': [['graph', str]],
   'io.readCsv': [['path', str], ['o?', obj({ ...page, 'ragged?': bool })]],
   'io.importCsv': [['graph', str], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'ragged?': bool }) })]],
-  'cam.fly': [['graph', str], ['target', flyTo]],
-  'cam.viewport': [['graph', str]],
+  'cam.go': [['graph', str], ['from', ref], ['to', ref]],
+  'cam.fly': [['graph', str], ['ref', ref], ['target', flyTo]],
+  'cam.viewport': [['graph', str], ['ref', ref]],
 }
 const placeOf = path => path.map(k => typeof k === 'number' ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join('')
 function checkArgs(op, params, args) {
@@ -378,10 +381,12 @@ const split = items => ({ ids: items.map(i => typeof i === 'string' ? i : i.id),
 // write takes (nodeLook, edgeLook), not an Option, so the code can write back a look that it read.
 const lookOut = (fields, pairs) => { const m = new Map(pairs); return Object.fromEntries(fields.map(f => [f, m.has(f) ? m.get(f) : none])) }
 
-// store: from openStore. cam: { fly(graph, target), viewport(graph) } from the page server.
+// store: from openStore. cam: { pages, go, fly, viewport } from the page server (quiver.mjs).
 // until: the deadline of the run, for the ops that loop on the host. warn: gets each warning of the run (a view
-// that does not match its graph), once for each view: makeOps is called once for each run.
-export function makeOps(store, cam, { until = Infinity, warn = () => {} } = {}) {
+// that does not match its graph), once for each view: makeOps is called once for each run. used: gets each graph
+// that an op of the run names, for behind in the result of the run.
+// committed: called after each commit of the store (the end of an outer task, and an undo), so that the pages move before the next op.
+export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = () => {}, committed = () => {} } = {}) {
   const s = store
   // A read of a view gives what it can, and the warnings of the view (store.mjs, mismatch). A view never changes,
   // so one check for each view in a run is enough, also for a paged read.
@@ -423,8 +428,11 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {} } = {}) 
     if (typeof r === 'string') s.nameView(graph, r, w)
     return w
   }
+  // A page reads only committed views: a cam op in a task would send the pages to the committed view, not to the writes of the
+  // task, also for a name selector. So a cam op refuses to run while a task is open.
+  const outside = op => { if (s.openTasks()) throw new Error(`${op} cannot run inside a task: a page reads only committed views, so call the cam op after the task ends`) }
   const ops = {
-    begin: name => s.begin(name), commit: () => s.commit(), rollback: () => s.rollback(),
+    begin: name => s.begin(name), commit: () => { s.commit(); if (!s.openTasks()) committed() }, rollback: () => s.rollback(),
     'g.addGraph': id => s.addGraph(id),
     'g.addNodes': (graph, nodes) => s.addNodes(graph, nodes),
     'g.addEdges': (graph, edges) => s.addEdges(graph, edges),
@@ -444,7 +452,7 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {} } = {}) 
     'g.edges': (graph, opts) => paged('g.edges', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').map(edgeOut),
     'g.neighbors': (graph, id, opts) => paged('g.neighbors', opts, o => s.neighbors(graph, id, o)).map(edgeOut),
     'g.history': graph => s.history(graph).map(c => ({ ...c, undo: option(c.undo) })),
-    'g.undo': graph => option(s.undo(graph)),
+    'g.undo': graph => { const r = option(s.undo(graph)); committed(); return r },
     // The view ops. A view never changes: each write makes a new view (rewrite).
     // from copies the positions and the looks of a view, for the nodes and the edges of the new one.
     'view.make': (graph, { ids: items, from, version, positions = [], edges = [] } = {}) => {
@@ -525,7 +533,7 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {} } = {}) 
       const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
       return paged('view.edgeLooks', opts, o => s.viewEdgeLooks(w, o)).map(([id, l]) => [id, lookOut(LOOK.edge, l)])
     },
-    'view.pages': graph => cam.pages(graph).map(p => ({ name: option(p.name), view: option(p.view) })),
+    'view.pages': graph => cam.pages(graph).map(placeOut),
     'io.readCsv': (path, opts) => readCsv(path, opts, until),
     // Many rows in one op: a row through the sandbox costs about 11 us with the boundary check (100k nodes built and
     // sent in one op, 2026-12-11, on one machine; another machine measured 16 us; about 5 to 10 us without the
@@ -558,12 +566,15 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {} } = {}) 
       }
       return { nodes: n, edges: m }
     },
-    'cam.fly': (graph, target) => cam.fly(graph, target),
-    'cam.viewport': graph => cam.viewport(graph),
+    'cam.go': (graph, from, to) => (outside('cam.go'), cam.go(graph, from, to)),
+    'cam.fly': (graph, r, target) => (outside('cam.fly'), cam.fly(graph, r, target)),
+    'cam.viewport': (graph, r) => (outside('cam.viewport'), cam.viewport(graph, r)),
   }
   for (const [op, params] of Object.entries(SHAPES)) {
     const fn = ops[op]
-    ops[op] = (...args) => { checkArgs(op, params, args); return fn(...args) }
+    // g.undo names its graph in target: an undo that commits nothing (refused, or nothing to undo) still uses the graph.
+    const named = params[0]?.[0].startsWith('graph') || op === 'g.undo'
+    ops[op] = (...args) => { checkArgs(op, params, args); if (named && typeof args[0] === 'string') used(args[0]); return fn(...args) }
   }
   return ops
 }
@@ -581,10 +592,10 @@ Graphs: ids are strings; parallel edges and self-loops are fine; a repeated id i
 Words: a data graph holds facts: its nodes are things, and its edges are relations between them. A type graph is a graph too: its nodes are kinds of nodes (Person, District), and its edges are kinds of edges (Person -registered in-> District). A hom (homomorphism) maps the nodes and edges of one graph to another graph (Homomorphisms below). A typing of a data graph is a hom into a type graph: the kind of a node or an edge is its image, and a node or an edge that the hom does not map has no kind. Any graph can be a type graph, and a data graph can have more than one typing.
 Homomorphisms: a map can be partial. A mapped edge must go to an edge whose ends are the images of its ends, or the task rolls back. A hom stays on the versions of dom and cod at the end of its task: later writes to the graphs do not change it. For newer versions, make a new hom ({from} copies the map). In the task that makes a hom, the versions of g.checkHom are final only at the end of the task.
 Undo: g.undo (outside a task) takes back the last task of this session, or with a graph or {hom: id} the last task that wrote it, also of an ended session. An undo is a new version, listed by g.history. It is refused when a later task wrote another graph or hom of that task. A task that only makes views changes no graph: g.history() does not list it, g.undo() does not take it back, and its views stay. The copy of a store of 0.2 is not taken back. Nor is the first open of 0.4, which made a view named main of each graph that had positions, or an open of 0.5 that removed the null props of 0.4 ("remove the null props of 0.4" in g.history): an undo of such a graph stops there, also for the tasks before it.
-Views: a page shows a view, never the whole graph. A view is a subgraph with positions, pinned to a version of its graph, and it never changes: each write gives a new view. It shows the edges of that version whose two ends are in it. Work on a view name, as the human does: with a name as ref, view.show, view.add, view.look, view.remove, view.place, view.layout and view.refresh make a view of the newest version, with the nodes of the old view that the newest version still has, and move the name to it. A page of the name changes in place. view.show and view.add make a name that does not exist. view.remove refuses a node that the view does not have. A view id as ref works as a detached HEAD of git: the new view keeps the version of that view, and no name moves (view.name moves a name to it later). view.refresh is the exception: on an id too, it makes a view of the newest version. Use an id only when the work needs an older version, or a view that no page shows yet. Each write gives the id of the new view, and needs a task. view.make makes a view with no name: with no ids it takes all nodes; with no version it is pinned to the newest version of the graph; from copies the positions and the looks of a view. view.drop removes a name: its views stay, and g.undo(graph) gives the name back. view.names() lists the names of all graphs. view.pages gives the open pages of the graph in this session, with the name that each page follows (none for a page of one view) and the view that the server sent to the page last: a page can still be reading it. All views of a graph use the coordinates of the graph: view.layout starts each layout around the origin, and its size grows with the number of nodes (a side of about 10 × √n), so two layouts overlap but do not cover the same area. keep holds placed nodes where they are. The layout stops at the deadline of the run: 120 s. A name is 1 to 64 letters, digits, "_" or "-", and not "v". A move of a name is a write of the graph, so g.undo(graph) moves it back. In view.get, version is the version of the graph that the view shows, and made is the commit that made the view, which g.history() does not list when its task only made views.
+Views: a page shows a view, never the whole graph. A view is a subgraph with positions, pinned to a version of its graph, and it never changes: each write gives a new view. It shows the edges of that version whose two ends are in it. Work on a view name, as the human does: with a name as ref, view.show, view.add, view.look, view.remove, view.place, view.layout and view.refresh make a view of the newest version, with the nodes of the old view that the newest version still has, and move the name to it. Each page of the name at the old view goes to the new view (see Pages). view.show and view.add make a name that does not exist. view.remove refuses a node that the view does not have. A view id as ref works as a detached HEAD of git: the new view keeps the version of that view, and no name moves (view.name moves a name to it later). view.refresh is the exception: on an id too, it makes a view of the newest version. Use an id only when the work needs an older version, or a view that no page shows yet. Each write gives the id of the new view, and needs a task. view.make makes a view with no name: with no ids it takes all nodes; with no version it is pinned to the newest version of the graph; from copies the positions and the looks of a view. view.drop removes a name: its views stay, and g.undo(graph) gives the name back. view.names() lists the names of all graphs. view.pages: see Pages. All views of a graph use the coordinates of the graph: view.layout starts each layout around the origin, and its size grows with the number of nodes (a side of about 10 × √n), so two layouts overlap but do not cover the same area. keep holds placed nodes where they are. The layout stops at the deadline of the run: 120 s. A name is 1 to 64 letters, digits, "_" or "-", and not "v". A move of a name is a write of the graph, so g.undo(graph) moves it back, to a new view id: a copy of the older view, with the same nodes, positions, looks and version. In view.get, version is the version of the graph that the view shows, and made is the commit that made the view, which g.history() does not list when its task only made views.
 Looks: a view holds a look for each node and edge that has one: a radius, a color and a title for a node, and a width, a color and a title for an edge. A radius and a width are in the units of the view, so they grow when the human zooms in. A color is #rgb, #rrggbb or #rrggbbaa. With no look, the page draws a node as a point in the color of its first label, with its id, and an edge as a line. The page draws the edges between the same two nodes side by side, and an edge from a node to itself as a drop out of the node, in the widest free angle around it, that grows with the radius. Each parallel edge, each loop, each edge that has a look and each edge that ends at a node with a radius stops a few px before the rim of each node; only a plain edge alone between two nodes with no radius goes from center to center. A radius or a width of 0 draws 1 CSS px: a disc of radius 1 px, a stroke 1 px wide. The page hides such an edge when it would show less than 6 px, and draws a short mark across the line between the two nodes. Between two nodes that touch or overlap, a straight edge, and a parallel edge in a group with no width, hide at every zoom; a parallel edge in a group with widths bends by those widths and can show. When the view is close, the mark shows the title of the edge when one edge hides and it has a title, and else +N (the number of hidden edges between the two nodes). view.make, view.show and view.add take {id, ...look} in place of an id, and {edges: [{id, ...look}]}; view.look changes the looks of items that are in the view. A field that you leave out keeps its value, and none removes it. A write on a view keeps the looks of the nodes and edges that stay; an edge that leaves the view, or that the newest version does not have, loses its look. A look of an item that is not in the view is refused. A view that a task makes after a write of its graph is pinned to the version of the task, so a later write of the same task must keep it whole: the task fails at its end when that write removes a node of the view, or removes or replaces the edge of an edge look of the view so that the edge is gone or has an end outside the view, also for a look that a write on a view carried from the old view. A view that a task makes before its first write of the graph is pinned to the version before the task, and the later writes do not change it. view.nodeLooks and view.edgeLooks give the items that have a look, with each field as its value or none: the shape that a write takes, so view.look(graph, ref, {nodes: [{id, ...look}]}) writes back a look that you read. The title of a node replaces its id on the page; the title of an edge shows at its middle when the view is close.
 Files: with no edge id column, the edge ids are e0, e1, ...: a second such import into the same graph fails. The paths are read with the file access of this session, and must be regular files. readCsv reads only the rows that offset and limit need. importCsv refuses a column name (id, src, tgt, label) that the header does not have. Both CSV ops refuse a row with another number of fields than the header, with its line in the file; ragged: true reads a missing field as '' and drops an extra one. Only an empty line is skipped: a line "" is a row. A quote that is not closed is refused, with its line. A column name that comes again gets a number (k, k (2)), and importCsv refuses such a name as a column that it reads. A column named toJSON or __proto__ is refused. The CSV ops stop at the deadline of the run.
-Camera of the pages: the camera looks at the coordinates of the graph, so it is one for each graph, not for each view. cam.fly moves each page of the graph; with {node}, each page goes to the position of the node in its own view, and a page whose view does not have the node does not move (pages counts all open pages of the graph). cam.viewport gives the viewport that a page of the graph sent last, or none when no open page sent one. The human can pan and zoom.
+Pages: the URL of a page is the fact: the page shows the view of its URL, a view name and a view id (/g/city/main/:12), or a view id alone (/g/city/:12). When a name moves from a view to another, each page of that name at the old view goes to the new view, and the other pages stay. A Back that the human pressed shows an older view: it changes no graph and no name. Start each write from the newest view of a name (the name as ref). Start from an older view only when the user names its id, as in "I am at :12, start from here": words such as "here" or "what I see" do not name a view. Then make the new view from that view id, and move the name to it with view.name, as git revert does: the user asked to go on from there, and g.undo(graph) moves the name back. view.pages(graph) gives one row for each place that has an open page: {name, view, newest, pages}. name is none for a page of one view. newest is the newest view of the name, or none when the name was dropped. For a page of one view, newest comes from the name that moved away from that view last: the view of that name now, or none when that name was dropped. When no name moved away from the view, newest is the view itself. pages is the number of pages at that place. When a page of a graph that the run used is not at its newest view, the result of the run has behind: the rows of view.pages, each with its graph, where newest is not some(view). With no such page, the result has no behind key. When the result has behind, tell the user which page is not at the newest view, and give the URL of the name (the view tool with name gives it). For a row with no name, give the URL of its newest view (the view tool with view). When newest is none, the name was dropped and no newer view exists: tell the user so, and give no URL. Move the page with cam.go only when the user agrees. A cam op takes a ref that selects pages: a name (each page of the name, at any view), name/:id (the pages of the name at that view), or :id (the pages of that view with no name). cam.go(graph, from, to) sends the pages of from to the place to: a view id (each page keeps its name), a name (its newest view) or name/:id. It pushes a new history entry, so Back returns, and it gives the number of pages that it sent. cam.fly(graph, ref, target) moves the camera of the pages of ref to an absolute target: {x, y, zoom}, or {node, zoom}, where each page goes to the position of the node in its own view. zoom is the zoom of the camera (cam.viewport gives the zoom now). A page plays the flies one after another, each in target.ms milliseconds (700 by default; 0 jumps), so a run can show a path with the camera. A pan or zoom of the human stops the flies that wait. cam.viewport(graph, ref) gives the newest viewport of those pages, or none. The human can pan and zoom.
 A run that fails gives {error, committed, rolledBack, logs}, also when the type check fails: committed lists the tasks of the run that ended before the error, and they stay; rolledBack lists the open tasks that the error took back.
 The writes keep each view in step with its version, but a store that an older version or another program wrote can break that. An op that reads a view (view.get, view.nodes, view.nodeLooks, view.edgeLooks, and each write on a view, which reads the old view) then gives what it can read, and the result of the run, also of a failed run, gets warnings: a list of lines before logs, one for each kind of problem of each view (a node or an edge look that the version of the view does not have, an edge look with an end outside the view), with the first 5 ids. The page of the view shows a "!". A run with no such problem has no warnings key. Decide with the user what to do: view.refresh on a name makes a view with only the nodes and the looks that the newest version has.
 log(...values) adds a line to the result, and shows each value as it is (undefined, NaN, a Set), to a depth of 100 levels: it is not a boundary. return gives the result.
