@@ -17,7 +17,7 @@ const { DatabaseSync } = await import('node:sqlite')
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
-  const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none }
+  const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none }
   const ops = makeOps(s, cam)
   return { dir, s, ops, cam, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
@@ -133,7 +133,7 @@ test('a write on a name makes a view of the newest version and moves the name; a
   done()
 })
 
-test('view.drop removes a name, and an undo gives it back; view.names() lists the names of all graphs', () => {
+test('view.drop removes a name, and an undo gives it back on a copy of its view; view.names() lists the names of all graphs', () => {
   const { s, ops, done } = fresh()
   s.task('g', () => { ops['g.addGraph']('G'); ops['g.addGraph']('H'); ops['g.addNodes']('G', [{ id: 'a' }]) })
   const w = s.task('show', () => { ops['view.show']('H', 'main', []); return ops['view.show']('G', 'tsai', ['a']) })
@@ -142,11 +142,12 @@ test('view.drop removes a name, and an undo gives it back; view.names() lists th
   s.task('drop', () => ops['view.drop']('G', 'tsai'))
   assert.deepEqual(ops['view.of']('G', 'tsai'), none)
   assert.deepEqual(ops['view.names']('G'), [])
-  assert.equal(s.nameHead('G', 'tsai').view, null)
   assert.deepEqual(ops['view.get']('G', w).nodes, 1, 'the view stays')
   assert.throws(() => s.task('again', () => ops['view.drop']('G', 'tsai')), /no view named tsai in graph G/)
   ops['g.undo']('G')
-  assert.deepEqual(ops['view.of']('G', 'tsai'), some(w))
+  const back = ops['view.of']('G', 'tsai').value
+  assert.ok(back > w, 'a new view id')
+  assert.deepEqual(ops['view.nodes']('G', back), ops['view.nodes']('G', w))
   // In one task, the moves apply in order: a name that the task made can be removed, and a second removal fails.
   s.task('made and removed', () => { ops['view.show']('G', 'tmp', ['a']); ops['view.drop']('G', 'tmp') })
   assert.deepEqual(ops['view.of']('G', 'tmp'), none)
@@ -155,9 +156,9 @@ test('view.drop removes a name, and an undo gives it back; view.names() lists th
   assert.throws(() => s.task('twice', () => { ops['view.name']('G', 'tmp', w); ops['view.drop']('G', 'tmp'); ops['view.drop']('G', 'tmp') }), /no view named tmp in graph G/)
   // A task that moves a name away and back changes no row, so it makes no version.
   const w2 = s.task('another', () => ops['view.make']('G'))
-  const head = s.nameHead('G', 'tsai'), versions = s.history('G').length
-  s.task('there and back', () => { ops['view.name']('G', 'tsai', w2); ops['view.name']('G', 'tsai', w) })
-  assert.deepEqual([s.nameHead('G', 'tsai'), s.history('G').length], [head, versions])
+  const versions = s.history('G').length
+  s.task('there and back', () => { ops['view.name']('G', 'tsai', w2); ops['view.name']('G', 'tsai', back) })
+  assert.deepEqual([s.viewOf('G', 'tsai'), s.history('G').length], [back, versions])
   done()
 })
 
@@ -330,9 +331,9 @@ test('a prop patch is {set, remove}', () => {
 
 test('cam.viewport is some viewport, or none when no page shows the graph', () => {
   const { ops, cam, done } = fresh()
-  assert.deepEqual(ops['cam.viewport']('G'), none)
+  assert.deepEqual(ops['cam.viewport']('G', 'main'), none)
   cam.open = 1
-  assert.deepEqual(ops['cam.viewport']('G'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
+  assert.deepEqual(ops['cam.viewport']('G', 'main'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
   done()
 })
 
@@ -360,10 +361,10 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'],
-    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', { x: 0, y: 0 }], ['cam.viewport', 'G'], ['cam.viewport', 'none'],
+    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', 'G', 'main', { x: 0, y: 0, zoom: 1 }], ['cam.go', 'G', 'main', 'other'], ['cam.viewport', 'G', 'main'], ['cam.viewport', 'none', 'main'],
     ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
-  await call('cam.viewport', 'G')
+  await call('cam.viewport', 'G', 'main')
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
   done()
 })
@@ -413,9 +414,12 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['g.addNodes']('G', [{ labels: [] }]), /^Error: argument 2 of g\.addNodes at \[0\]\.id is missing: it must be a string$/],
     [() => ops['g.addNodes']('G', [{ id: 'c', labels: 'P' }]), /at \[0\]\.labels must be a list$/],
     [() => ops['g.setNodeProps']('G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
-    [() => ops['cam.fly']('G', { node: 'a', x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node or zoom$/],
-    [() => ops['cam.fly']('G', { x: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
+    [() => ops['cam.fly']('G', 'main', { node: 'a', zoom: 1, x: 1 }), /^Error: argument 3 of cam\.fly at \.x is not a key of it: use node, zoom or ms$/],
+    [() => ops['cam.fly']('G', 'main', { x: 1, zoom: 1 }), /^Error: argument 3 of cam\.fly at \.y is missing: it must be a number$/],
+    [() => ops['cam.fly']('G', 'main', { node: 'a' }), /^Error: argument 3 of cam\.fly at \.zoom is missing: it must be a number$/],
     [() => ops['view.place']('G', 1, [['a', 1]]), /at \[0\] must be a list of 3$/],
+    [() => ops['cam.go']('G', 'main'), /^Error: argument 3 of cam\.go is missing: it must be a view name \(a string\) or a view id \(a number\)$/],
+    [() => ops['cam.go']('G', true, 'main'), /^Error: argument 2 of cam\.go must be a view name \(a string\) or a view id \(a number\)$/],
     [() => ops['g.undo']({ hom: 1 }), /^Error: argument 1 of g\.undo at \.hom must be a string$/],
     [() => ops['g.undo'](3), /^Error: argument 1 of g\.undo must be a string or an object$/],
   ]
@@ -677,15 +681,13 @@ test('looks: view.make takes looks, and with from copies the looks of that view'
   done()
 })
 
-test('looks: a change of a look only is a change of the drawn view', async () => {
+test('looks: a change of a look only is a change of the drawn view', () => {
   const { s, ops, done } = looked()
-  const { drawChange } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
   const v = s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
   const w = s.task('l', () => ops['view.look']('G', 'main', { nodes: [{ id: 'a', color: '#f00' }], edges: [{ id: 'ab', width: 2 }] }))
-  const c = drawChange(s.drawView(v), s.drawView(w))
-  assert.deepEqual(c.nodes.map(n => n[0]), ['a'])
-  assert.deepEqual(c.edges, [['ab', 'a', 'b', null, [['width', 2]]]])
-  assert.deepEqual([c.drop, c.cut], [[], []])
+  const dv = s.drawView(v), dw = s.drawView(w)
+  assert.deepEqual(dw.nodes.filter((n, i) => JSON.stringify(n) !== JSON.stringify(dv.nodes[i])).map(n => n[0]), ['a'])
+  assert.deepEqual(dw.edges.map(e => [e[3], e[4]]), [['ab', [['width', 2]]]])
   done()
 })
 

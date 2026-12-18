@@ -11,7 +11,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const { openStore, drawChange } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
+const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
 const { DatabaseSync } = await import('node:sqlite')
 
 function fresh() {
@@ -161,9 +161,6 @@ test('a read of a view leaves out an edge whose end the version does not have, a
     assert.deepEqual(d.edges, [], 'no edge has an end that the drawn nodes do not have')
     assert.match(d.warnings[0], new RegExp(`^view ${x} does not match version \\d+ of graph G: it has nodes that the version does not have: "b"$`))
   }
-  // The moved event: the change between two broken views.
-  const c = drawChange(s.drawView(v), s.drawView(w))
-  assert.deepEqual(c, { nodes: [], drop: ['c'], edges: [], cut: [] })
   done()
 })
 
@@ -189,20 +186,77 @@ test('a view can be pinned to an older version', () => {
   done()
 })
 
-test('a view name moves like a branch, and undo moves it back', () => {
+// The design of #190: the URL of a page is the fact, so an id never comes back as the newest id of a name.
+// An undo that moves a name makes a copy of the older view, as git revert does.
+test('a view name moves like a branch, and undo moves it to a copy of the older view', () => {
   const { s, done } = fresh()
   sample(s)
-  const v1 = s.task('v1', () => { const v = s.makeView('G', { ids: ['a'] }); s.nameView('G', 'main', v); return v })
+  const v1 = s.task('v1', () => {
+    const v = s.makeView('G', { ids: ['a', 'b'], positions: [['a', 1, 2]], looks: [['b', [['color', 'red']]]], edges: [['ab', [['width', 2]]]] })
+    s.nameView('G', 'main', v); return v
+  })
   assert.equal(s.viewOf('G', 'main'), v1)
-  const v2 = s.task('v2', () => { const v = s.makeView('G', { ids: ['a', 'b'] }); s.nameView('G', 'main', v); return v })
+  const v2 = s.task('v2', () => { const v = s.makeView('G', { ids: ['a', 'b', 'c'] }); s.nameView('G', 'main', v); return v })
   assert.equal(s.viewOf('G', 'main'), v2)
   assert.deepEqual(s.names('G'), [{ name: 'main', view: v2 }])
   assert.equal(s.undo('G'), 'v2')
-  assert.equal(s.viewOf('G', 'main'), v1, 'the name is back on v1')
-  assert.deepEqual(s.viewNodes(v2).map(r => r[0]), ['a', 'b'], 'the undo does not remove v2')
+  const back = s.viewOf('G', 'main')
+  assert.ok(back !== v1 && back !== v2, 'the name is on a new view')
+  const undoVersion = s.history('G').at(-1).version
+  assert.deepEqual(s.view(back), { ...s.view(v1), id: back, made: undoVersion }, 'only id and made are new')
+  for (const read of ['viewNodes', 'viewNodeLooks', 'viewEdgeLooks']) assert.deepEqual(s[read](back), s[read](v1), read)
+  assert.deepEqual(s.viewNodes(v2).map(r => r[0]), ['a', 'b', 'c'], 'the undo does not remove v2')
   assert.deepEqual(names(s.history('G')), ['sample', 'v1', 'v2', 'undo v2'])
   assert.equal(s.undo('G'), 'v1')
-  assert.equal(s.viewOf('G', 'main'), null, 'the name is gone')
+  assert.equal(s.viewOf('G', 'main'), null, 'the name is gone: an undo that removes a name makes no view')
+  done()
+})
+
+test('the undo of a drop gives the name back on a copy of its view', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const v1 = s.task('v1', () => { const v = s.makeView('G', { ids: ['a'] }); s.nameView('G', 'main', v); return v })
+  s.task('drop', () => s.dropName('G', 'main'))
+  assert.equal(s.viewOf('G', 'main'), null)
+  const before = s.lastCommit()
+  assert.equal(s.undo('G'), 'drop')
+  const back = s.viewOf('G', 'main')
+  assert.ok(back > v1, 'a new view id')
+  assert.deepEqual(s.viewNodes(back), s.viewNodes(v1))
+  assert.equal(s.view(back).made, before + 1)
+  done()
+})
+
+test('an undo of a task that moved no name makes no view', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const v1 = s.task('v1', () => { const v = s.makeView('G'); s.nameView('G', 'main', v); return v })
+  s.task('add', () => s.addNodes('G', [{ id: 'd' }]))
+  const last = s.task('probe', () => s.makeView('G'))
+  s.undo('G')
+  assert.equal(s.viewOf('G', 'main'), v1, 'the name did not move')
+  assert.throws(() => s.view(last + 1), /no view/, 'the undo made no view')
+  done()
+})
+
+test('newestAfter: the newest view after a view, for a page with no name', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const mk = () => s.task('v', () => s.makeView('G'))
+  const w0 = mk()
+  assert.equal(s.newestAfter('G', w0), w0, 'no name was ever at it')
+  s.task('main', () => s.nameView('G', 'main', w0)); s.task('other', () => s.nameView('G', 'other', w0))
+  assert.equal(s.newestAfter('G', w0), w0, 'a name is at it')
+  const w1 = mk(); s.task('m1', () => s.nameView('G', 'main', w1))
+  assert.equal(s.newestAfter('G', w0), w1, 'the last move away from it gives the newest view, also while other is still at it')
+  const w2 = mk(); s.task('o2', () => s.nameView('G', 'other', w2))
+  assert.equal(s.newestAfter('G', w0), w2, 'the id forks: the latest move away from it wins')
+  const w3 = mk(); s.task('m3', () => s.nameView('G', 'main', w3))
+  assert.equal(s.newestAfter('G', w0), w2, 'a later move of main is not a move away from w0')
+  const w4 = mk(); s.task('o4', () => s.nameView('G', 'other', w4))
+  assert.equal(s.newestAfter('G', w0), w4, 'the name of the last move away, at its view now')
+  s.task('drop', () => s.dropName('G', 'other'))
+  assert.equal(s.newestAfter('G', w0), null, 'that name was dropped')
   done()
 })
 
@@ -262,22 +316,6 @@ test('a view needs a task, and a read of a view checks its id', () => {
   done()
 })
 
-test('the head of a name, and the names that moved after a version, for the pages', () => {
-  const { s, done } = fresh()
-  sample(s)
-  const since = s.history().at(-1).version
-  const v = s.task('v', () => { const w = s.makeView('G'); s.nameView('G', 'main', w); return w })
-  const h = s.nameHead('G', 'main')
-  assert.equal(h.view, v)
-  assert.ok(h.moved > since)
-  assert.equal(s.nameHead('G', 'other'), null)
-  s.undo('G')
-  const gone = s.nameHead('G', 'main')
-  assert.equal(gone.view, null, 'an undo removed the name')
-  assert.ok(gone.moved > h.moved)
-  done()
-})
-
 test('a store of 0.3 gets a view named main for each graph that has positions', () => {
   const { dir, file, s } = fresh()
   sample(s)
@@ -309,34 +347,6 @@ test('an open of the store takes no write lock when there is nothing to migrate'
   assert.ok(Date.now() - t0 < 1000, `the open waited ${Date.now() - t0} ms`)
   s.rollback()
   r.close()  // close deletes the writer rows of r: that write waits for the lock, so it comes after the rollback
-  done()
-})
-
-// The functions byId and applied of page.html: the page shows d, and applies a change to it.
-function pageApplied(d) {
-  const html = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8')
-  const fn = name => new RegExp(`^function ${name}\\(\\w\\) \\{\\n[\\s\\S]*?\\n\\}$`, 'm').exec(html)[0]
-  return new Function('d', `${fn('byId')}\n${fn('applied')}\nconst D = byId(d)\nreturn applied`)(d)
-}
-const byId = d => ({ nodes: d.nodes, edges: d.edges.map(([a, b, label, id]) => [d.nodes[a][0], d.nodes[b][0], label, id]).sort((x, y) => x[3] < y[3] ? -1 : 1) })
-
-test('a page that applies the change from one view to another draws the second view', () => {
-  const { s, done } = fresh()
-  sample(s)
-  const views = [
-    s.task('v1', () => s.makeView('G', { ids: ['a', 'b'], positions: [['a', 1, 2]] })),
-    s.task('v2', () => s.makeView('G', { ids: ['a', 'b', 'c'], positions: [['a', 3, 2], ['c', 0, 0]] })),
-    s.task('v3', () => s.makeView('G', { ids: ['b', 'c'] })),
-    s.task('v4', () => s.makeView('G', { ids: [] })),
-  ]
-  s.task('more', () => { s.addNodes('G', [{ id: 'd', labels: ['Q'] }]); s.addEdges('G', [{ id: 'cd', src: 'c', tgt: 'd' }, { id: 'da', src: 'd', tgt: 'a' }]) })
-  views.push(s.task('v5', () => s.makeView('G', { ids: ['a', 'c', 'd'], positions: [['d', 5, 5]] })))
-  s.task('less', () => s.removeNodes('G', ['b']))
-  views.push(s.task('v6', () => s.makeView('G', { ids: ['a', 'c', 'd'] })))
-  for (const v of views) for (const w of views) {
-    const da = s.drawView(v), db = s.drawView(w)
-    assert.deepEqual(byId(pageApplied(da)(drawChange(da, db))), byId(db), `${v} -> ${w}`)
-  }
   done()
 })
 
@@ -501,46 +511,6 @@ test('a curved edge with no color has the final alpha of a plain GL line, which 
   assert.deepEqual(plainEdge([10, 20, 30, 128], 10), [10, 20, 30, 64], 'a node color with its own alpha')
 })
 
-// show() and warn() of page.html, with a stub of fetch, of the "!" element, of the console and of draw.
-// env.answers: the body of /data for each URL. env.drawn: the views that draw() got.
-function pageShow() {
-  const { html } = pageSource()
-  const fn = re => re.exec(html)[0]
-  return new Function('env', `
-const RETRY_MS = 3000, EventSource = { OPEN: 1 }, hudEl = {}, title = () => '', setTimeout = () => {}, again = () => {}
-const warnEl = env.warnEl, console = { warn: w => env.logged.push(w) }
-const fetch = async url => ({ ok: true, json: async () => env.answers[url] })
-let shownId = -1, shownView = null, stale = false, failures = 0, es = null, G = { ids: [] }
-const draw = d => { env.drawn.push(d.view); G = { ids: d.nodes.map(n => n[0]) } }, fitNext = () => false
-${fn(/^async function show\(url, id\) \{\n[\s\S]*?\n\}$/m)}
-${fn(/^function warn\([^)]*\) \{\n[\s\S]*?\n\}$/m)}
-return { show }`)
-}
-
-test('a page that reads the view that it shows again updates its "!": another program can break the view later', async () => {
-  const w = 'view 5 does not match version 7 of graph G: it has nodes that the version does not have: "z"'
-  const data = warnings => ({ view: 5, moved: 7, graph: 'G', nodes: [['a', null, 0, 0, []]], edges: [], warnings })
-  const env = { warnEl: { hidden: true }, logged: [], drawn: [], answers: { data: data([]) } }
-  const { show } = pageShow()(env)
-  await show('data')
-  assert.deepEqual(env.drawn, [5])
-  assert.equal(env.warnEl.hidden, true)
-  env.answers.data = data([w])
-  await show('data')
-  assert.deepEqual(env.drawn, [5], 'the same move draws nothing again')
-  assert.equal(env.warnEl.hidden, false, 'but it shows the "!"')
-  assert.deepEqual(env.logged, [`quiver: ${w}`])
-  // An answer of an older move can come back late: it changes nothing (ViewNames.tla).
-  env.answers.old = { ...data([]), view: 4, moved: 6 }
-  await show('old')
-  assert.equal(env.warnEl.hidden, false, 'an older answer does not take the "!" away')
-  assert.deepEqual(env.drawn, [5])
-  env.answers.data = data([])
-  await show('data')
-  assert.equal(env.warnEl.hidden, true, 'a view that matches again hides the "!"')
-})
-
-// marks() of page.html with a stub of GL, of the clock and of the timers. cost: the time that each pass takes.
 function pageMarks() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]

@@ -1,0 +1,460 @@
+// Browser test of the real quiver page (caasi/dong3#190): the URL of the page is the fact. The page follows its name, pushes each
+// place that the server sends, shows the hint when it is not at the newest view, and opens a new stream at Back and Forward.
+// Needs npm ci in plugins/quiver and tools/quiver, and the Chromium of Playwright (npx playwright install chromium).
+import { chromium } from 'playwright'
+import { spawn, execFileSync } from 'node:child_process'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-browser-'))
+const DATA = path.join(tmp, 'data'), TLS = path.join(tmp, 'tls')
+execFileSync('bash', [path.join(REPO, 'plugins/wingman/bin/wingman-tls'), TLS, '127.0.0.1'], { stdio: 'ignore' })
+const port = await new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)) }) })
+fs.mkdirSync(DATA, { recursive: true })
+fs.writeFileSync(path.join(DATA, 'config.json'), JSON.stringify({ host: '127.0.0.1', port, tls: { cert: `${TLS}/server.pem`, key: `${TLS}/server-key.pem`, ca: `${TLS}/ca.pem` } }))
+
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+async function until(what, check, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await check()) return
+  assert.fail(`timed out: ${what}`)
+}
+const child = spawn(process.execPath, [path.join(REPO, 'plugins/quiver/server/quiver.mjs')], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, QUIVER_DATA: DATA, QUIVER_GRACE_MS: '20000' } })
+let buf = '', id = 0
+const waiting = new Map()
+child.stdout.on('data', d => { buf += d; for (let i; (i = buf.indexOf('\n')) >= 0;) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); waiting.get(m.id)?.(m); waiting.delete(m.id) } })
+const rpc = (method, params = {}) => new Promise(r => { waiting.set(++id, r); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
+await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'bt', version: '0' } })
+child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+const call = async (name, args) => (await rpc('tools/call', { name, arguments: args })).result
+const run = async code => { const r = await call('run', { code }); if (r.isError) throw new Error(r.content[0].text); return JSON.parse(r.content[0].text).result }
+
+let failed = false
+const results = []
+async function test(name, fn) {
+  try { await fn(); results.push(`ok   ${name}`) } catch (e) { failed = true; results.push(`FAIL ${name}\n     ${e.stack.split('\n').slice(0, 4).join('\n     ')}`) }
+}
+
+// Graph g: names a, b, c with different views, and a view id.
+await run(`yield* task('make', function* () {
+  yield* g.addGraph('g')
+  yield* g.addNodes('g', ['n1', 'n2', 'n3', 'n4', 'n5'].map(id => ({ id, labels: ['L'] })))
+  yield* g.addEdges('g', [{ id: 'e1', src: 'n1', tgt: 'n2' }, { id: 'e2', src: 'n2', tgt: 'n3' }, { id: 'e3', src: 'n3', tgt: 'n4' }])
+  yield* view.show('g', 'a', ['n1', 'n2'])
+  yield* view.place('g', 'a', [['n1', 0, 0], ['n2', 5, 0]])
+  yield* view.show('g', 'b', ['n2', 'n3', 'n4'])
+  yield* view.place('g', 'b', [['n2', 0, 0], ['n3', 5, 0], ['n4', 10, 0]])
+  yield* view.show('g', 'c', ['n1', 'n5'])
+  yield* view.place('g', 'c', [['n1', 0, 0], ['n5', 5, 5]])
+})`)
+const idOf = async name => (await run(`return (yield* view.of('g', '${name}')).value`))
+const A = await idOf('a'), B = await idOf('b'), C = await idOf('c')
+const url = (await call('view', { graph: 'g', name: 'a' })).content[0].text.match(/https:\/\/\S+/)[0]
+const withRef = seg => url.replace('/g/g/a?', `/g/g/${seg}?`)
+
+const browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader'] })
+// Network errors are expected: a route fake fails, and the server answers 409 to a viewport of a place that has no stream yet. Any
+// other error of a page, an uncaught exception or a console error, is a fault of page.html and fails the suite.
+const network = [], faults = []
+const isNetwork = t => t.startsWith('Failed to load resource:')
+// Every page of the suite comes from here, so that no flow escapes the fault check.
+async function newPage() {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true }), page = await ctx.newPage()
+  page.on('pageerror', e => faults.push(String(e)))
+  page.on('console', m => { if (m.type() === 'error') (isNetwork(m.text()) ? network : faults).push(m.text()) })
+  return { ctx, page }
+}
+async function open(u = url) {
+  const { ctx, page } = await newPage()
+  await page.goto(u)
+  await page.waitForFunction(() => window.__quiver?.newest !== undefined && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
+  return { ctx, page }
+}
+const nodesOf = page => page.evaluate(() => [...window.__quiver.G.ids].sort())
+const segOf = page => page.evaluate(() => location.pathname.replace(/^.*\/g\/g\//, ''))
+const hintOf = page => page.evaluate(() => window.__quiver.hint)
+const pagesOf = async () => (await run(`return yield view.pages('g')`)).map(p => [p.name.tag === 'some' ? p.name.value : null, p.view, p.newest.tag === 'some' ? p.newest.value : null, p.pages]).sort()
+const segIs = (page, seg) => page.waitForFunction(s => location.pathname.endsWith(`/g/g/${s}`), seg, { timeout: 8000 })
+const drawnIs = (page, ids) => page.waitForFunction(w => JSON.stringify([...window.__quiver.G.ids].sort()) === w, JSON.stringify(ids), { timeout: 8000 })
+const hintIs = (page, text) => page.waitForFunction(t => window.__quiver.hint === t, text, { timeout: 8000 })
+const refresh = name => run(`return yield* task('refresh ${name}', function* () { return yield view.refresh('g', '${name}') })`)
+const closed = async ctx => { await ctx.close(); await sleep(300) }
+
+await test('the bare name answers 302 to its newest view: the page shows it, with no hint, and keeps nothing in history.state', async () => {
+  const { ctx, page } = await open()
+  assert.equal(await segOf(page), `a/:${A}`)
+  assert.deepEqual(await nodesOf(page), ['n1', 'n2'])
+  assert.equal(await hintOf(page), null)
+  assert.equal(await page.evaluate(() => history.state), null)
+  assert.deepEqual(await pagesOf(), [['a', A, A, 1]])
+  await closed(ctx)
+})
+
+await test('a move of the name: the page at the newest view follows with a new entry; Back shows the older view with the hint, Forward returns', async () => {
+  const { ctx, page } = await open()
+  const n = await page.evaluate(() => history.length)
+  await run(`yield* task('show', function* () { yield view.add('g', 'a', ['n3']) })`)
+  const A2 = await idOf('a')
+  await segIs(page, `a/:${A2}`); await drawnIs(page, ['n1', 'n2', 'n3'])
+  assert.equal(await page.evaluate(() => history.length), n + 1, 'the move pushed a new entry')
+  assert.equal(await hintOf(page), null)
+  await page.goBack()
+  await segIs(page, `a/:${A}`); await drawnIs(page, ['n1', 'n2'])
+  await hintIs(page, 'a newer view of a')
+  await until('the server holds the place of the page', async () => JSON.stringify(await pagesOf()) === JSON.stringify([['a', A, A2, 1]]))
+  const late = JSON.parse((await call('run', { code: `return yield g.count('g')` })).content[0].text)
+  assert.deepEqual(late.behind, [{ graph: 'g', name: { tag: 'some', value: 'a' }, view: A, newest: { tag: 'some', value: A2 }, pages: 1 }])
+  await run(`yield* task('again', function* () { yield view.add('g', 'a', ['n4']) })`)
+  const A3 = await idOf('a')
+  await sleep(500)
+  assert.equal(await segOf(page), `a/:${A}`, 'a page at an older view stays when the name moves')
+  await page.goForward()
+  await segIs(page, `a/:${A2}`); await drawnIs(page, ['n1', 'n2', 'n3'])
+  await hintIs(page, 'a newer view of a')
+  // A click on the hint is an act of the human: the bare name answers 302 to the newest view, as a new entry.
+  await page.click('#hint a')
+  await segIs(page, `a/:${A3}`)
+  await page.waitForFunction(() => window.__quiver?.newest !== undefined && window.__quiver.G.ids.length === 4, null, { timeout: 8000 })
+  assert.equal(await hintOf(page), null)
+  await closed(ctx)
+})
+
+await test('cam.go sends the page to another name and pushes an entry, so Back returns; a fly after the go acts on the new view', async () => {
+  const head = await idOf('a')
+  const { ctx, page } = await open()
+  // The read of the new view is slow, so the fly comes before the draw. The old view has n4 too, at another place.
+  await page.route('**/data?*', r => setTimeout(() => r.continue().catch(() => {}), 600))
+  assert.deepEqual(await run(`return [yield cam.go('g', 'a', 'b'), yield cam.fly('g', 'b', { node: 'n4', zoom: 2 })]`), [{ pages: 1 }, { pages: 1 }])
+  await segIs(page, `b/:${B}`); await drawnIs(page, ['n2', 'n3', 'n4'])
+  await page.waitForFunction(() => Math.abs(window.__quiver.cam.x - 10) < 1.5 && Math.abs(window.__quiver.cam.y) < 1.5, null, { timeout: 5000 })
+  await page.unroute('**/data?*')
+  await page.goBack()
+  await segIs(page, `a/:${head}`); await drawnIs(page, ['n1', 'n2', 'n3', 'n4'])
+  assert.equal(await hintOf(page), null)
+  await closed(ctx)
+})
+
+await test('a node fly that waits for the draw of its view comes before a later fly, not after it', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await page.route(u => u.pathname.endsWith('/data'), r => setTimeout(() => r.continue().catch(() => {}), 600))
+  await run(`yield cam.go('g', 'a', ${B}); yield cam.fly('g', 'a', { node: 'n4', zoom: 2 }); yield cam.fly('g', 'a', { x: 999, y: 999, zoom: 2 })`)
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x - 999) < 1e-6 && Math.abs(c.y - 999) < 1e-6 }, null, { timeout: 8000 })
+  await sleep(1500)
+  const c = await page.evaluate(() => ({ ...window.__quiver.cam }))
+  assert.deepEqual([c.x, c.y], [999, 999], 'the camera stays at the target of the last fly')
+  await page.unroute(u => u.pathname.endsWith('/data'))
+  await closed(ctx)
+})
+
+await test('a new view does not move the camera, and a pan stays over a move of the name', async () => {
+  const { ctx, page } = await open()
+  await page.evaluate(() => { window.__quiver.cam.x = 3; window.__quiver.cam.y = 4 })
+  await refresh('a')
+  const head = await idOf('a')
+  await segIs(page, `a/:${head}`)
+  await sleep(300)
+  assert.deepEqual(await page.evaluate(() => [window.__quiver.cam.x, window.__quiver.cam.y]), [3, 4])
+  await closed(ctx)
+})
+
+await test('a page of one view (:id) shows it, and the hint links to the newest view after the name moved away; /v/<id> redirects', async () => {
+  const before = await idOf('c')
+  const { ctx, page } = await open(withRef(`:${before}`))
+  assert.deepEqual(await nodesOf(page), ['n1', 'n5'])
+  assert.equal(await hintOf(page), null, 'the name c is at this view')
+  await refresh('c')
+  const after = await idOf('c')
+  await hintIs(page, `a newer view: ${after}`)
+  assert.equal(await segOf(page), `:${before}`, 'a page with no name stays')
+  await page.click('#hint a')
+  await segIs(page, `:${after}`)
+  await closed(ctx)
+  const { ctx: ctx2, page: p2 } = await newPage()
+  await p2.goto(url.replace('/g/g/a?', `/g/g/v/${B}?`))
+  await p2.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 15000 })
+  assert.match(p2.url(), new RegExp(`/g/g/:${B}\\?t=`))
+  await closed(ctx2)
+})
+
+await test('a drop of the name shows the hint with no link', async () => {
+  const { ctx, page } = await open(withRef('c'))
+  await run(`yield* task('drop', function* () { yield view.drop('g', 'c') })`)
+  await hintIs(page, 'the name c was dropped')
+  assert.equal(await page.locator('#hint a').count(), 0)
+  await closed(ctx)
+})
+
+await test('a reload keeps the place of the URL; a page at an older view still has the hint', async () => {
+  const head = await idOf('a')
+  const { ctx, page } = await open(withRef(`a/:${A}`))
+  await hintIs(page, 'a newer view of a')
+  await page.reload()
+  await page.waitForFunction(() => window.__quiver?.newest !== undefined, null, { timeout: 15000 })
+  assert.equal(await segOf(page), `a/:${A}`)
+  await hintIs(page, 'a newer view of a')
+  assert.ok(head !== A)
+  await closed(ctx)
+})
+
+await test('a view whose data does not load shows the hint with a reload link', async () => {
+  const { ctx, page } = await newPage()
+  await page.route('**/data?*', r => r.abort())
+  await page.goto(withRef(`a/:${A}`))
+  await hintIs(page, `could not read view ${A}. reload`)
+  await page.unroute('**/data?*')
+  await page.click('#hint a')
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 15000 })
+  await closed(ctx)
+})
+
+await test('a move to a view whose data does not load clears the drawing of the view before it', async () => {
+  const { ctx, page } = await open(withRef('b'))
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await page.route('**/data?*', r => r.abort())
+  await run(`return yield cam.go('g', 'b', ${A})`)
+  await segIs(page, `b/:${A}`)
+  await hintIs(page, `could not read view ${A}. reload`)
+  assert.deepEqual(await nodesOf(page), [], 'the page shows no view: it shows only the view of its URL')
+  await closed(ctx)
+})
+
+await test('while the view of the URL loads, the page shows the bar at the top; the bar goes when the load ends or fails', async () => {
+  const { ctx, page } = await open(withRef('b'))
+  const loading = () => page.evaluate(() => window.__quiver.loading)
+  assert.equal(await loading(), false)
+  const slow = u => u.pathname.endsWith('/data')
+  await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 1500))
+  await run(`return yield cam.go('g', 'b', ${A})`)
+  await segIs(page, `b/:${A}`)
+  assert.equal(await loading(), true, 'the URL moved and its view is not drawn yet')
+  assert.ok(await page.isVisible('#load'))
+  await drawnIs(page, ['n1', 'n2'])
+  assert.equal(await loading(), false)
+  assert.equal(await page.isVisible('#load'), false)
+  await page.unroute(slow)
+  await page.route(slow, r => setTimeout(() => r.abort().catch(() => {}), 800))
+  await run(`return yield cam.go('g', 'b', ${C})`)
+  await segIs(page, `b/:${C}`)
+  assert.equal(await loading(), true)
+  await hintIs(page, `could not read view ${C}. reload`)
+  assert.equal(await loading(), false, 'a load that fails ends the bar too')
+  await page.unroute(slow)
+  await closed(ctx)
+})
+
+await test('two loads that answer in the other order: the page draws the view of its URL, not the late answer', async () => {
+  const [x, y] = await run(`return yield* task('xy', function* () { return [yield view.make('g', { ids: ['n4'] }), yield view.make('g', { ids: ['n5'] })] })`)
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  let slow = null
+  await page.route(u => u.pathname.endsWith(`/:${x}/data`), r => { slow = new Promise(done => setTimeout(() => r.continue().catch(() => {}).then(done), 1500)) })
+  await run(`return yield cam.go('g', 'a', ${x})`)
+  await segIs(page, `a/:${x}`)
+  await run(`return yield cam.go('g', 'a/:${x}', ${y})`)
+  await drawnIs(page, ['n5'])
+  await until('the slow load', () => slow !== null)
+  await slow
+  await sleep(300)
+  assert.deepEqual(await nodesOf(page), ['n5'], 'the late answer of view x is not drawn')
+  await closed(ctx)
+})
+
+// The camera of each frame, for the order of the flies: the page keeps no record of it.
+const track = page => page.evaluate(() => { window.__track = []; const f = () => { window.__track.push([window.__quiver.cam.x, window.__quiver.cam.y]); requestAnimationFrame(f) }; requestAnimationFrame(f) })
+const near = (p, x, y) => Math.abs(p[0] - x) < 1 && Math.abs(p[1] - y) < 1
+await test('the flies of one run play one after another, each in its ms, so the camera tells the story', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await track(page)
+  await run(`yield cam.fly('g', 'a', { x: 100, y: 0, ms: 300, zoom: 2 }); yield cam.fly('g', 'a', { x: -100, y: 0, ms: 300, zoom: 2 }); yield cam.fly('g', 'a', { x: 0, y: 50, ms: 0, zoom: 2 })`)
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x) < 1e-6 && Math.abs(c.y - 50) < 1e-6 }, null, { timeout: 8000 })
+  const t = await page.evaluate(() => window.__track)
+  const first = t.findIndex(p => near(p, 100, 0)), second = t.findIndex(p => near(p, -100, 0))
+  assert.ok(first >= 0 && second > first, `the camera reached (100, 0), then (-100, 0): ${first}, ${second}`)
+  await closed(ctx)
+})
+
+await test('a zoom of the human stops the flies that wait', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await run(`yield cam.fly('g', 'a', { x: 300, y: 0, ms: 1500, zoom: 2 }); yield cam.fly('g', 'a', { x: -300, y: 0, ms: 100, zoom: 2 })`)
+  await sleep(400)
+  await page.mouse.move(200, 200)
+  await page.mouse.wheel(0, -100)
+  await sleep(2000)
+  const c = await page.evaluate(() => ({ ...window.__quiver.cam }))
+  assert.ok(Math.abs(c.x - 300) > 1 && Math.abs(c.x + 300) > 1, `the camera stopped where the human took it: ${c.x}`)
+  await closed(ctx)
+})
+
+await test('a human act while a node fly waits for its load: a later fly plays at once, not after the old load', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  const slow = u => u.pathname.endsWith('/data')
+  await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 4000))
+  await run(`yield cam.go('g', 'a', ${B}); yield cam.fly('g', 'a', { node: 'n4', zoom: 2 })`)
+  await sleep(300)
+  await page.mouse.move(200, 200)
+  await page.mouse.wheel(0, -100)
+  await run(`yield cam.fly('g', 'a', { x: 999, y: 999, ms: 0, zoom: 2 })`)
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x - 999) < 1e-6 && Math.abs(c.y - 999) < 1e-6 }, null, { timeout: 1500 })
+  await page.unroute(slow)
+  await closed(ctx)
+})
+
+await test('in a hidden tab a fly jumps to its target: no backlog of flies plays when the tab shows again', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await page.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }))
+  await run(`yield cam.fly('g', 'a', { x: 100, y: 0, ms: 5000, zoom: 2 }); yield cam.fly('g', 'a', { x: -100, y: 7, ms: 5000, zoom: 2 })`)
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x + 100) < 1e-6 && Math.abs(c.y - 7) < 1e-6 }, null, { timeout: 1500 })
+  await closed(ctx)
+})
+
+await test('in a hidden tab the page keeps only the newest fly: a node fly that waits for its load does not hold a later fly', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await page.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }))
+  const slow = u => u.pathname.endsWith('/data')
+  await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 3000))
+  await run(`yield cam.go('g', 'a', ${B}); yield cam.fly('g', 'a', { node: 'n4', zoom: 2 }); yield cam.fly('g', 'a', { x: 999, y: 999, ms: 5000, zoom: 2 })`)
+  const at999 = () => { const c = window.__quiver.cam; return Math.abs(c.x - 999) < 1e-6 && Math.abs(c.y - 999) < 1e-6 }
+  await page.waitForFunction(at999, null, { timeout: 1000 })
+  await sleep(3500)  // the load ends: the node fly is gone, so the camera stays
+  assert.ok(await page.evaluate(at999), 'the camera stays at the target of the newest fly')
+  await page.unroute(slow)
+  await closed(ctx)
+})
+
+await test('when the tab hides and the newest fly cannot play, the fly that plays still ends at its target', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  const slow = u => u.pathname.endsWith('/data')
+  await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 1500))
+  // The coordinate fly plays; the node fly for B waits for its load, and the page goes on to A, so the node fly cannot play.
+  await run(`yield cam.fly('g', 'a', { x: 100, y: 0, zoom: 3, ms: 5000 }); yield cam.go('g', 'a', ${B}); yield cam.fly('g', 'a', { node: 'n4', zoom: 10 }); yield cam.go('g', 'a', ${A})`)
+  await sleep(300)
+  await page.evaluate(() => {
+    window.requestAnimationFrame = () => 0
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x - 100) < 1e-6 && Math.abs(c.k - 3) < 1e-6 }, null, { timeout: 1500, polling: 100 })
+  await page.unroute(slow)
+  await closed(ctx)
+})
+
+await test('a fly that plays when the tab hides jumps to its target, and the flies after it jump too', async () => {
+  const { ctx, page } = await open()
+  await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
+  await run(`yield cam.fly('g', 'a', { x: 100, y: 0, ms: 5000, zoom: 2 })`)
+  await sleep(300)
+  // A real background tab runs no animation frame: hold them, then hide the tab.
+  await page.evaluate(() => {
+    window.requestAnimationFrame = () => 0
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await run(`yield cam.fly('g', 'a', { x: -100, y: 7, ms: 5000, zoom: 2 })`)
+  // The default polling of waitForFunction is by animation frame, which the test holds.
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x + 100) < 1e-6 && Math.abs(c.y - 7) < 1e-6 }, null, { timeout: 1500, polling: 100 })
+  await closed(ctx)
+})
+
+await test('the viewport of the page is stored on its stream: cam.viewport reads it at its place', async () => {
+  const { ctx, page } = await open()
+  await until('the viewport', async () => (await run(`return yield cam.viewport('g', 'a')`)).tag === 'some')
+  const vp = (await run(`return yield cam.viewport('g', 'a')`)).value
+  const cam = await page.evaluate(() => ({ ...window.__quiver.cam }))
+  assert.deepEqual([vp.x, vp.y, vp.zoom], [cam.x, cam.y, cam.k])
+  await closed(ctx)
+})
+
+await test('a viewport POST that is in flight when an at moves the page is sent again to the new place', async () => {
+  const { ctx, page } = await open()
+  await until('the viewport', async () => (await run(`return yield cam.viewport('g', 'a')`)).tag === 'some')
+  const posts = []
+  page.on('response', r => { if (r.url().includes('/viewport')) posts.push(r.status()) })
+  await page.route(u => u.pathname.endsWith('/viewport'), r => setTimeout(() => r.continue().catch(() => {}), 1000))
+  await page.setViewportSize({ width: 900, height: 700 })
+  await sleep(500)  // the timer of 300 ms has fired: the POST is in flight
+  const moved = await refresh('a')
+  await segIs(page, `a/:${moved}`)
+  const k = await page.evaluate(() => window.__quiver.cam.k)
+  await until('the new viewport at the new place', async () => {
+    const vp = await run(`return yield cam.viewport('g', 'a/:${moved}')`)
+    return vp.tag === 'some' && Math.abs(vp.value.width - 900 / k) < 1e-6
+  })
+  assert.deepEqual(posts, [409, 204], 'the refused POST is sent again')
+  await closed(ctx)
+})
+
+await test('a refused viewport POST that comes back after a newer one does not replace it', async () => {
+  const { ctx, page } = await open()
+  await until('the viewport', async () => (await run(`return yield cam.viewport('g', 'a')`)).tag === 'some')
+  const X = Number(new URL(page.url()).pathname.split(':').pop())
+  await page.route(u => u.pathname.endsWith(`/a/:${X}/viewport`), r => setTimeout(() => r.continue().catch(() => {}), 1500))
+  const drag = async dx => { await page.mouse.move(400, 300); await page.mouse.down(); await page.mouse.move(400 + dx, 300, { steps: 4 }); await page.mouse.up() }
+  await drag(100)
+  await sleep(400)  // the POST to the old place is on its way
+  const moved = await refresh('a')
+  await segIs(page, `a/:${moved}`)
+  await drag(-250)  // a newer viewport goes to the new place before the 409 of the old POST comes back
+  await sleep(2500)
+  const x = await page.evaluate(() => window.__quiver.cam.x)
+  assert.equal((await run(`return yield cam.viewport('g', 'a')`)).value.x, x, 'the server has the camera of the page')
+  await closed(ctx)
+})
+
+// The daemon stops while the page is open, and the name moves: the browser opens the stream again with its Last-Event-ID, and the
+// first at moves the page. The viewport must reach the stream at the new place.
+await test('a stream that opens again at a new place gets the viewport of the page', async () => {
+  const { ctx, page } = await open()
+  await until('the viewport', async () => (await run(`return yield cam.viewport('g', 'a')`)).tag === 'some')
+  const daemon = execFileSync('ps', ['-ww', '-eo', 'pid=,args=']).toString().split('\n').find(l => l.includes(`${DATA}/daemon/daemon-v`))
+  process.kill(Number(daemon.trim().split(/\s+/)[0]), 'SIGKILL')
+  await sleep(300)
+  const moved = await refresh('a')
+  await segIs(page, `a/:${moved}`)
+  // A 409 can come on the way, when the stream opens before the move: the page then sends its camera again (b31ca62).
+  const x = await page.evaluate(() => window.__quiver.cam.x)
+  await until('the camera of the page at the new place', async () => (await run(`return yield cam.viewport('g', 'a/:${moved}')`)).value?.x === x)
+  await closed(ctx)
+})
+
+await test('a coordinate fly that comes before the first draw plays after it: the first fit does not replace it', async () => {
+  const { ctx, page } = await newPage()
+  const slow = u => u.pathname.endsWith('/data')
+  await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 2000))
+  await page.goto(url)
+  await page.waitForFunction(() => window.__quiver?.newest !== undefined, null, { timeout: 8000 })
+  assert.equal(await page.evaluate(() => window.__quiver.G.ids.length), 0, 'the fly comes before the first draw')
+  await run(`yield cam.fly('g', 'a', { x: 999, y: 999, zoom: 3, ms: 300 })`)
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return window.__quiver.G.ids.length > 0 && Math.abs(c.x - 999) < 1e-6 && Math.abs(c.y - 999) < 1e-6 && Math.abs(c.k - 3) < 1e-6 }, null, { timeout: 6000 })
+  await page.unroute(slow)
+  await closed(ctx)
+})
+
+const last = await open()
+console.log(results.join('\n'))
+console.log('network errors (expected):', network.length)
+console.log('page faults:', faults.length ? faults : 'none')
+if (faults.length) failed = true
+// The end of the session: the stream of the open page fails, the daemon answers 404 to its new try, and the browser closes it for good.
+child.stdin.end()
+await test('a page whose session ended shows the hint "quiver is not running"', async () => {
+  await hintIs(last.page, 'quiver is not running. reload')
+})
+console.log(results.at(-1))
+if (faults.length) failed = true
+await browser.close()
+await sleep(1500)
+fs.rmSync(tmp, { recursive: true, force: true })
+for (const p of execFileSync('ps', ['-eo', 'pid=,args=']).toString().split('\n')) if (p.includes(`${DATA}/daemon/daemon-v`)) process.kill(Number(p.trim().split(/\s/)[0]))
+process.exit(failed ? 1 : 0)
