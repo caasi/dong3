@@ -1,6 +1,7 @@
 /-
 The checks of tools/quiver/alloy/views.als that expect no counterexample, proved for every size:
-`viewWellFormed`, `writeKeepsView`, `namesWellFormed`, `undoCopyIsLegal` and `refreshFollowsRules`.
+`viewWellFormed`, `writeKeepsView`, `namesWellFormed`, `undoCopyIsLegal` (with `copyViewRules`) and
+`refreshFollowsRules`.
 The checks that expect a counterexample have no Lean counterpart. The rows and the write come from Versions:
 `Versions.writeSatisfiable` shows that the write hypothesis of Q1b can hold.
 -/
@@ -77,14 +78,22 @@ theorem namesWellFormed (vi : ViewInfo G W) (mem : NameRow G N W → Prop)
     obtain ⟨-, hg, hm⟩ := rules r mr
     exact ⟨hg, Nat.le_trans hm hf⟩
 
-/-- Q2b `undoCopyIsLegal`. -/
-theorem undoCopyIsLegal (vi : ViewInfo G W) (old copy : NameRow G N W) (t u : Nat)
-    (ro : rowRules vi old) (ha : alive old.nfrom old.nupto t) (htu : t < u)
-    (hf : copy.nfrom = u) (hv : copy.view = old.view) (hg : copy.ng = old.ng) :
+/-- Q2b `undoCopyIsLegal`, the name row: the copied row points to a new view id of the same graph, made by the
+undo at u (#190). The Alloy check also has the time t < u at which the old row was alive: the copied view is
+made at u, so the row needs no t. The view needs it: `copyViewRules` has `w.made ≤ u`. -/
+theorem undoCopyIsLegal (vi : ViewInfo G W) (old copy : NameRow G N W) (u : Nat)
+    (ro : rowRules vi old) (hf : copy.nfrom = u) (hvg : vi.vg copy.view = vi.vg old.view) (hm : vi.made copy.view = u)
+    (hg : copy.ng = old.ng) :
     vi.vg copy.view = copy.ng ∧ vi.made copy.view ≤ copy.nfrom := by
-  obtain ⟨-, sg, ve⟩ := ro
-  refine ⟨by rw [hv, hg]; exact sg, ?_⟩
-  have := ha.1; rw [hv, hf]; omega
+  obtain ⟨-, sg, -⟩ := ro
+  exact ⟨by rw [hvg, hg]; exact sg, by rw [hm, hf]; exact Nat.le_refl u⟩
+
+/-- Q2b `undoCopyIsLegal`, the copied view: the old view with only `made` new keeps the view rules when the
+old view was made before the undo. -/
+theorem copyViewRules (rs : Rows G K E) (w : View G K P) (u : Nat) (hw : viewRules rs w) (hu : w.made ≤ u) :
+    viewRules rs { w with made := u } := by
+  obtain ⟨hv, hk, hp⟩ := hw
+  exact ⟨Nat.le_trans hv hu, hk, hp⟩
 
 /-- `refresh[old, new]`, with the domain restriction of pos written out. -/
 def refresh (rs : Rows G K E) (old new : View G K P) : Prop :=

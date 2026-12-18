@@ -5,8 +5,8 @@ module quiverViews
 --   well-formed picture (its nodes, its positions, and the edges between its nodes), also after later
 --   writes to the graph?
 -- Question 2: a view name is a row with a validity interval, like a node row. With which rules does a
---   name, at every version, point to exactly one view of its own graph, and does an undo of a move keep
---   that true?
+--   name, at every version, point to exactly one view of its own graph, and does an undo of a move, which
+--   points the name to a copy of its older view, keep that true?
 -- Question 3: view.refresh makes a view at a newer version from the ids of an older view. Which ids
 --   can it keep?
 
@@ -92,11 +92,17 @@ check sameGraphNeeded { ((all r: NameRow | interval[r] and viewExists[r]) and no
 check viewExistsNeeded { ((all r: NameRow | interval[r] and sameGraph[r]) and noOverlap) implies all r: NameRow | viewExists[r] } for 4 expect 1
 
 -- Q2b: an undo of a move at version u copies back the row that was alive at version t < u. The copy
--- starts at u and points to the same view. The rules hold for every row but the copy: is the copy legal?
+-- starts at u and points to a copy of the old view: a new view, made at u, with the graph, the version, the
+-- ids and the positions of the old view (#190: an old id never becomes the head of a name again). The rules
+-- hold for every row but the copy, and for every view but the copied view: are the copy and its view legal?
+pred copyOf[cw, w: View, u: Ver] { cw.vg = w.vg and cw.at = w.at and cw.ids = w.ids and cw.pos = w.pos and cw.made = u }
 assert undoCopyIsLegal {
   all disj old, copy: NameRow, t, u: Ver |
-    ((all r: NameRow - copy | rowRules[r]) and nameAliveAt[old, t] and lt[t, u] and copy.nfrom = u and copy.view = old.view and copy.ng = old.ng)
-      implies (sameGraph[copy] and viewExists[copy])
+    ((all r: NameRow - copy | rowRules[r]) and nameAliveAt[old, t] and lt[t, u] and copy.nfrom = u
+      and copy.view != old.view and copyOf[copy.view, old.view, u] and copy.ng = old.ng
+      and lte[old.view.at, old.view.made] and old.view.ids in keysAt[old.view.vg, old.view.at] and old.view.pos.Pos in old.view.ids)
+      implies (sameGraph[copy] and viewExists[copy] and lte[copy.view.at, copy.view.made]
+        and copy.view.ids in keysAt[copy.view.vg, copy.view.at] and copy.view.pos.Pos in copy.view.ids)
 }
 check undoCopyIsLegal for 4 expect 0
 
@@ -116,11 +122,12 @@ pred viewOfRemovedNode {
   some w: View, k: w.ids, v: Ver | lt[w.at, v] and k not in keysAt[w.vg, v]
 }
 run viewOfRemovedNode for 4 expect 1
--- A name that moves to a newer view, then back to the older view (an undo), in three versions.
+-- A name that moves to a newer view, then to a copy of the older view (an undo), in three versions.
 pred nameMovesBack {
   rowsWellFormed and viewRules and nameRules
   some disj a, b, c: NameRow | a.ng = b.ng and b.ng = c.ng and a.name = b.name and b.name = c.name
-    and a.nupto = b.nfrom and b.nupto = c.nfrom and c.view = a.view and b.view != a.view
+    and a.nupto = b.nfrom and b.nupto = c.nfrom and b.view != a.view
+    and c.view != a.view and c.view != b.view and copyOf[c.view, a.view, c.nfrom]
 }
 run nameMovesBack for 4 expect 1
 -- Two views of the same ids with different positions (two layouts of one set of nodes).
