@@ -1,10 +1,11 @@
 {
   "name": "quiver-dev-tools",
   "private": true,
-  "description": "Dev tests of the quiver plugin that need packages: the property-based test of view deltas",
+  "description": "Dev tests of the quiver plugin that need packages: the property-based tests of the store, and the browser test",
   "license": "MIT",
   "type": "module",
   "devDependencies": {
-    "fast-check": "^4.11.0"
+    "fast-check": "^4.11.0",
+    "playwright": "^1.66.0"
   }
 }

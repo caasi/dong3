@@ -10,6 +10,13 @@
   #text { pointer-events: none; }
   #hud { position: fixed; left: 8px; top: 8px; padding: 4px 8px; background: #0009; border-radius: 4px; white-space: pre; pointer-events: none; }
   #warn { color: #ffb020; font-weight: bold; margin-right: 6px; }
+  #hint { position: fixed; right: 8px; top: 8px; padding: 4px 8px; background: #000c; border: 1px solid #ffb020; border-radius: 4px; color: #ffb020; }
+  #hint a { color: #ffd060; }
+  /* The bar of a load: the URL has moved, and the drawing is still the view before it. */
+  #load { position: fixed; left: 0; top: 0; width: 100%; height: 2px; overflow: hidden; pointer-events: none; }
+  #load::after { content: ''; position: absolute; top: 0; left: -30%; width: 30%; height: 100%; background: #ffb020; animation: load 1s ease-in-out infinite; }
+  @keyframes load { to { left: 100%; } }
+  @media (prefers-reduced-motion: reduce) { #load::after { animation: none; left: 0; width: 100%; } }
   #mini { position: fixed; right: 8px; bottom: 8px; width: 180px; height: 180px; background: #000a; border: 1px solid #333; border-radius: 4px; touch-action: none; }
 </style>
 </head>
@@ -17,20 +24,31 @@
 <canvas id="gl"></canvas>
 <canvas id="text"></canvas>
 <canvas id="mini"></canvas>
+<div id="hint" role="status" hidden></div>
+<div id="load" role="progressbar" aria-label="Loading the view" hidden></div>
 <div id="hud"><span id="warn" role="img" aria-label="This view does not match its graph. Ask the agent for the details." hidden>!</span><span id="hudText">quiver: {{GRAPH}}</span></div>
 <script>
 'use strict'
-// The page shows a view of a graph: the view that a name points to (NAME, and the page follows the name),
-// or one view (VIEW). The human can only pan and zoom. The agent makes views, moves names and can move the
-// camera (an SSE "fly"). A pan or a zoom by the human stops a fly. The page sends its viewport, so the agent
-// can read it.
-const GRAPH = '{{GRAPH}}', NAME = '{{NAME}}' || null, VIEW = {{VIEW}} || null
+// The URL of the page is the fact (#190): the page shows the view of its URL, /g/<graph>/<name>/:<id> or /g/<graph>/:<id>, and
+// nothing else. The server holds the place of the stream of the page and decides every change of it: when the name moves, or when
+// the agent sends the page elsewhere (cam.go), the stream says at {to, newest}, and the page pushes to as a new entry of the history.
+// The page keeps one value: newest, the newest view of its name, from the last at. It shows the hint when its view is not newest.
+// The human pans and zooms; Back, Forward, a reload, a typed URL and a click on the hint are the acts of the human, and each one
+// opens a new stream for the new URL. The agent can move the camera (an SSE "fly"); a pan or a zoom by the human stops a fly. The
+// page sends its viewport, so the agent can read it.
+const GRAPH = '{{GRAPH}}'
 const token = new URLSearchParams(location.search).get('t')
 const q = `?t=${encodeURIComponent(token)}`
-const api = sub => `${location.pathname.replace(/\/$/, '')}/${sub}${q}`
 // The daemon strips the session prefix, so the page finds the root of the graph in its own path.
-const viewData = id => `${location.pathname.slice(0, location.pathname.indexOf('/g/'))}/g/${GRAPH}/v/${id}/data${q}`
-const title = () => NAME ? `${GRAPH} / ${NAME}${shownView ? ` (view ${shownView})` : ''}` : `${GRAPH} / view ${VIEW}`
+const ROOT = location.pathname.slice(0, location.pathname.indexOf('/g/'))
+// The server answers 404 for a path that is not a place, so each URL of this document is a place.
+const placeOf = pathname => { const m = /\/g\/[^/]+\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname); return { name: m[1] ?? null, view: Number(m[2]) } }
+const segOf = p => `${p.name == null ? '' : `${p.name}/`}:${p.view}`
+const pathOf = p => `${ROOT}/g/${GRAPH}/${segOf(p)}`
+const here = () => placeOf(location.pathname)
+const api = sub => `${pathOf(here())}/${sub}${q}`
+let newest, es = null, unread = null  // newest: undefined before the first at. unread: the view whose data did not load
+const title = () => { const p = here(); return p.name == null ? `${GRAPH} / view ${p.view}` : `${GRAPH} / ${p.name} (view ${p.view})` }
 const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hudText'), warnEl = document.getElementById('warn')
 const gl = cv.getContext('webgl2', { antialias: true })
 const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
@@ -218,7 +236,7 @@ function setupGL() {
 setupGL()
 // Without preventDefault the browser never gives the context back.
 cv.addEventListener('webglcontextlost', e => e.preventDefault())
-cv.addEventListener('webglcontextrestored', () => { setupGL(); shownId = -1; shownView = null; again() })
+cv.addEventListener('webglcontextrestored', () => { setupGL(); show() })
 
 // --- the graph
 let G = { ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
@@ -298,47 +316,27 @@ let hasFit = false
 // The camera fits the next view on the first draw, and when the page shows no node, so that the nodes that
 // come are on the screen. A full read and a change in place use the same rule.
 const fitNext = () => !hasFit || !G.ids.length
-// shownId: the id of the move of the name that the page shows (0 for a page of one view). Two moves start
-// two loads, and their answers can come back in either order: an answer is drawn only when its id is newer
-// than shownId, so an older view never replaces a newer one (tools/quiver/tla/ViewNames.tla).
-let shownId = -1, shownView = null
-// What the page shows, by id: the base of the change that a "moved" event carries (ViewDeltas.tla).
-let D = null
-// The browser counts an event as seen when it arrives, not when its read succeeds. A read that failed
-// leaves the page behind the id that the browser sends back: the page is stale, and reads the head of its
-// name (or its view) again when the stream opens, and after a pause while the stream stays open. Only a read
-// of the head that started after the last failure ends it: the head is at least as new as the failed read.
-let stale = false, failures = 0, es = null
-const RETRY_MS = 3000
-const again = () => show(api('data'))
-// url: the data of a view, or of the name (it gives the id of the move). id: the id of the move event.
-// view null: the name has no view (an undo removed it).
-async function show(url, id) {
-  const seen = failures
-  let d
-  try {
-    if (url == null) d = { view: null, nodes: [], edges: [] }
-    else {
-      const r = await fetch(url)
-      if (!r.ok) { hudEl.textContent = `quiver: ${title()}: HTTP ${r.status}`; throw new Error(`HTTP ${r.status}`) }
-      d = await r.json()
-    }
-  } catch {
-    stale = true; failures++
-    if (es?.readyState === EventSource.OPEN) setTimeout(() => { if (stale) again() }, RETRY_MS)
-    return
-  }
-  if (id == null && failures === seen) stale = false
-  const at = id ?? d.moved
-  if (at < shownId) return
-  // A read of the move that the page shows draws nothing new, but it still updates the "!": another program can
-  // break the view after the first read. An answer of an older move changes nothing.
-  warn(d.warnings)
-  if (at === shownId) return
-  shownId = at
-  if (d.view === shownView && G.ids.length) return
-  shownView = d.view
-  draw(d, fitNext())
+// Two loads can be in flight (two at events, or an at and a Back), and their answers can come back in either order: only the
+// answer of the newest load is drawn, so an older view never replaces the view of the URL.
+let loads = 0
+// drawnAt: the place whose answer is drawn, its view or the empty page of a load that failed. A fly to a node waits for it.
+let drawnAt = null
+// The page keeps the drawing before it until the answer comes, so it does not flash empty at each move, and a fly that plays goes
+// on over it. The bar at the top says that the drawing is not the view of the URL yet.
+const loadEl = document.getElementById('load')
+async function show() {
+  const n = ++loads, p = here()
+  loadEl.hidden = false
+  let d = null
+  try { const r = await fetch(`${pathOf(p)}/data${q}`); if (r.ok) d = await r.json() } catch {}
+  if (n !== loads) return
+  loadEl.hidden = true
+  unread = d ? null : p.view
+  hint()
+  // A view that does not load leaves an empty page, not the view before it: the page shows only the view of its URL.
+  if (d) { warn(d.warnings); draw(d, fitNext()) } else { warn(); draw({ nodes: [], edges: [] }, false) }
+  drawnAt = p
+  nextFly()
 }
 // The warnings of the drawn view: the view does not match its graph (store.mjs, mismatch), and the page draws what
 // it can. The screen shows only a "!": the agent has the details in the result of its run, and DevTools has them here.
@@ -409,7 +407,6 @@ function draw(d, fit) {
   }
   if (!n) b = [-1, -1, 1, 1]
   G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: m / 2 + curveWs.length, lines: m / 2, points: np, discs: disc.length / 3, curves: curveWs.length, bounds: b, placed }
-  D = byId(d)
   drawMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
@@ -428,7 +425,11 @@ function fitView() {
 }
 const toWorld = (sx, sy) => [cam.x + (sx - innerWidth / 2) / cam.k, cam.y - (sy - innerHeight / 2) / cam.k]
 const toScreen = (wx, wy) => [innerWidth / 2 + (wx - cam.x) * cam.k, innerHeight / 2 - (wy - cam.y) * cam.k]
-function human() { flying = null; moved() }
+// The flies of the agent play one after another, in the order that they came, so a run can show a path with the camera. An act of
+// the human (a pan, a zoom, a key, Back) ends the fly that plays and removes the flies that wait.
+let queue = []
+function stopFlies() { flying = null; queue = [] }
+function human() { stopFlies(); moved() }
 
 // --- drawing
 // The size of a point in CSS px: it grows with the zoom, from 2 to 14.
@@ -440,11 +441,11 @@ function dirty() { if (!pending) { pending = true; requestAnimationFrame(frame) 
 function frame(t) {
   pending = false
   if (flying) {
-    const u = Math.min(1, (t - flying.t0) / 700), e = u < 0.5 ? 2 * u * u : 1 - (-2 * u + 2) ** 2 / 2
+    const u = Math.max(0, Math.min(1, (t - flying.t0) / flying.ms)), e = u < 0.5 ? 2 * u * u : 1 - (-2 * u + 2) ** 2 / 2
     cam.x = flying.from.x + (flying.to.x - flying.from.x) * e
     cam.y = flying.from.y + (flying.to.y - flying.from.y) * e
     cam.k = Math.exp(Math.log(flying.from.k) + (Math.log(flying.to.k) - Math.log(flying.from.k)) * e)
-    if (u < 1) dirty(); else { flying = null; moved() }
+    if (u < 1) dirty(); else { flying = null; moved(); nextFly() }
   }
   const dpr = devicePixelRatio, W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr)
   for (const c of [cv, tc]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H }
@@ -480,7 +481,7 @@ function frame(t) {
   drawViewRect()
   frames++
   if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
-  hudEl.textContent = `quiver: ${title()}${NAME && shownView == null ? '  (the name has no view)' : ''}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+  hudEl.textContent = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
 }
 
 // The pairs of nodes that have hidden edges, each with those edges, in marked.list, their marks in the tick buffers,
@@ -660,62 +661,99 @@ addEventListener('resize', () => { moved(); dirty() })
 let sendTimer = null
 function moved() {
   clearTimeout(sendTimer)
-  // Each caller (resize, pan, fly, load, the open of the stream) goes through this one place.
+  // Each caller (resize, pan, fly, the first draw, the open of a stream) goes through this one place.
   if (!hasFit) return
   const v = { x: cam.x, y: cam.y, zoom: cam.k, width: innerWidth / cam.k, height: innerHeight / cam.k }
-  sendTimer = setTimeout(() => fetch(api('viewport'), { method: 'POST', body: JSON.stringify(v) }).catch(() => {}), 300)
+  sendTimer = setTimeout(() => sendViewport(v), 300)
+}
+// The URL goes with the viewport: the server stores it on the streams at the place of the URL. An at can move the stream while the
+// POST is on its way, and the server answers 409 for the old place: the page then sends its camera of now to its URL of now. Not
+// the refused value: a newer viewport can be at the server already, and the old one would replace it.
+function sendViewport(v) {
+  const url = api('viewport')
+  fetch(url, { method: 'POST', body: JSON.stringify(v) }).then(r => { if (r.status === 409 && api('viewport') !== url) moved() }).catch(() => {})
 }
 
-// --- events from the session
-// The stream starts after the first read, from the move that it read: a move between the read and the open
-// of the stream comes as an event. Each "moved" event has the id of the move, and when the stream drops
-// (a phone locks) the browser sends the last id back, so the server sends the newest move that the page
-// missed. A page of a name that is visible again also reads the name, because a stream can stop without a
-// drop. A view never changes, so a page of one view reads it once.
+// --- the stream and the hint
+const hintEl = document.getElementById('hint')
+const link = (text, href) => { const a = document.createElement('a'); a.textContent = text; a.href = href; return a }
+// The hint says what the page is not: at the newest view, able to read its view, or connected. A click on a link of the hint is an
+// act of the human: it loads the URL of the link.
+function hint() {
+  const p = here(), reload = () => link('reload', location.href)
+  let parts = null
+  if (es?.readyState === EventSource.CLOSED) parts = ['quiver is not running. ', reload()]
+  else if (unread === p.view) parts = [`could not read view ${p.view}. `, reload()]
+  else if (newest === undefined || newest === p.view) parts = null
+  else if (newest === null) parts = [p.name == null ? 'the name was dropped' : `the name ${p.name} was dropped`]
+  else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${GRAPH}/${p.name}${location.search}`)]
+  else parts = [link(`a newer view: ${newest}`, `${pathOf({ name: null, view: newest })}${location.search}`)]
+  hintEl.replaceChildren(...parts ?? [])
+  hintEl.hidden = !parts
+}
+// The browser opens the stream again by itself after an error, with the SSE id of the last event in Last-Event-ID: the server
+// then sends the place of the page in the first event. A stream that the server ends for good is CLOSED: the hint says so.
 function listen() {
-  es = new EventSource(`${api('events')}&since=${Math.max(shownId, 0)}`)
-  // The server takes a viewport only from a page that has an open event stream (409 before it): so send
-  // the viewport when the stream opens, also after a reconnect, when the server forgot the viewport.
-  es.addEventListener('open', () => { if (stale) again(); moved() })
-  es.onmessage = m => {
+  es?.close()
+  newest = undefined
+  const s = es = new EventSource(api('events'))
+  let first = false
+  s.onerror = () => { if (s === es) hint() }
+  // The server keeps the viewport on the stream, so each stream that opens, also again after an error, gets it. It goes after the
+  // first at, not at open: that at can move the page (Last-Event-ID), and the stream is at the new place then.
+  s.onopen = () => { first = true }
+  s.onmessage = m => {
+    if (s !== es) return
     const ev = JSON.parse(m.data)
-    if (ev.kind === 'moved') {
-      const id = Number(m.lastEventId)
-      if (id <= shownId) return
-      // The change applies only to the view that it starts from. Else (a missed event, a load in flight)
-      // the page reads the whole view.
-      // A page that showed no node fits the camera to the new nodes, as a full read does.
-      if (ev.change && D && ev.from === shownView) { shownId = id; shownView = ev.view; warn(ev.warnings); draw(applied(ev.change), fitNext()) }
-      else show(ev.view == null ? null : viewData(ev.view), id)
-    } else if (ev.kind === 'fly') {
-      let to = ev
-      if (ev.node != null) {
-        const i = G.ids.indexOf(ev.node)
-        if (i < 0) return
-        to = { x: G.x[i], y: G.y[i] }
-      }
-      flying = { t0: performance.now(), from: { ...cam }, to: { x: to.x, y: to.y, k: ev.zoom ?? Math.max(cam.k, 2) } }; dirty()
-    }
+    if (ev.kind === 'fly') return flyTo(ev)
+    // at: show `to`, a new entry of the history when it is not the URL; then the newest view, and the hint.
+    const moves = segOf(ev.to) !== segOf(here())
+    if (moves) history.pushState(null, '', `${pathOf(ev.to)}${location.search}`)
+    newest = ev.newest
+    if (moves) show(); else hint()
+    if (first) { first = false; moved() }
   }
 }
-// The view that the page shows, by id: the base of a change.
-function byId(d) {
-  return { nodes: new Map(d.nodes.map(v => [v[0], v])), edges: new Map(d.edges.map(([a, b, label, id, look]) => [id, [id, d.nodes[a][0], d.nodes[b][0], label, look]])) }
+// The target of a fly is absolute, so in a hidden tab, where nobody sees the path, only the newest fly decides where the camera
+// ends: the page drops the others.
+function flyTo(ev) {
+  if (document.hidden) queue = []
+  queue.push({ ev, place: here() }); nextFly()
 }
-// The view that a change gives, in the shape of /data: nodes by id, edges as two node indexes.
-function applied(c) {
-  const nodes = new Map(D.nodes), edges = new Map(D.edges)
-  for (const id of c.drop) nodes.delete(id)
-  for (const n of c.nodes) nodes.set(n[0], n)
-  for (const id of c.cut) edges.delete(id)
-  for (const e of c.edges) edges.set(e[0], e)
-  const rows = [...nodes.values()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
-  const index = new Map(rows.map((n, i) => [n[0], i]))
-  return { nodes: rows, edges: [...edges.values()].map(([id, src, tgt, label, look]) => [index.get(src), index.get(tgt), label, id, look]) }
+// Starts the flies at the head of the queue while no fly plays. Every fly waits for the first draw, because the first draw fits the
+// camera and would replace the target. A fly to a node reads the position of the node in the view of its place, so it waits until
+// that view is drawn (show calls nextFly). It does not play when the page shows another place by then: the node can be at another
+// position there. In a hidden tab no frame runs, so a fly jumps to its target.
+function nextFly() {
+  while (!flying && queue.length && drawnAt) {
+    const { ev, place } = queue[0]
+    let to = ev
+    if (ev.node != null) {
+      const at = segOf(here()) === segOf(place)
+      // Only show() sets drawnAt, and it calls nextFly at its end: each change of the URL (an at, Back) starts a show().
+      if (at && segOf(drawnAt ?? {}) !== segOf(place)) return
+      const i = at ? G.ids.indexOf(ev.node) : -1
+      queue.shift()
+      if (i < 0) continue
+      to = { x: G.x[i], y: G.y[i] }
+    } else queue.shift()
+    const target = { x: to.x, y: to.y, k: ev.zoom }, ms = document.hidden ? 0 : ev.ms ?? 700
+    if (ms > 0) { flying = { t0: performance.now(), ms, from: { ...cam }, to: target }; dirty() }
+    else { cam.x = target.x; cam.y = target.y; cam.k = target.k; moved(); dirty() }
+  }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (NAME || stale)) again() })
-again().finally(listen)
-window.__quiver = { cam, get G() { return G }, get stale() { return stale }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+// When the tab hides, the fly that plays would wait for a frame that does not come: it jumps to its target. Then the page keeps
+// only the newest fly of the queue, as flyTo does, and nextFly jumps it.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return
+  if (flying) { const t = flying.to; flying = null; cam.x = t.x; cam.y = t.y; cam.k = t.k; moved(); dirty() }
+  queue = queue.slice(-1); nextFly()
+})
+// Back and Forward: an act of the human. The page closes its stream and opens one for the URL of the entry.
+addEventListener('popstate', () => { stopFlies(); listen(); show() })
+show()
+listen()
+window.__quiver = { cam, get G() { return G }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return !loadEl.hidden }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
 </html>
