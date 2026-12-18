@@ -467,6 +467,36 @@ test('the page puts each loop of a node in the widest free angle around the node
   assert.ok(Math.abs(out[4] - PI / 4) < 1e-9 && Math.abs(out[5] - 5 * PI / 4) < 1e-9, `a node with only loops: ${out[4]}, ${out[5]}`)
 })
 
+test('the minimap holds the graph and the whole viewport, and draws the dots again when a copy would be too faint or too blurred', () => {
+  const { MS, MINI_STEP } = pageConsts()
+  const { frameXY, frameOf, miniFrame, dotsStale, restStale } = pageFns(['frameXY', 'frameOf', 'miniFrame', 'dotsStale', 'restStale'])
+  const bounds = [-100, -100, 100, 100], fit = frameOf(...bounds)
+  const inside = (f, x, y) => { const [mx, my] = frameXY(f, x, y); return mx >= 0.05 * MS - 1e-9 && mx <= 0.95 * MS + 1e-9 && my >= 0.05 * MS - 1e-9 && my <= 0.95 * MS + 1e-9 }
+  // A viewport is two corners: the top left [ax, ay] and the bottom right [bx, by] in world units (y up).
+  for (const [what, view] of [['inside the graph', [-50, 40, 50, -40]], ['larger than the graph', [-600, 400, 600, -400]], ['past one side', [150, 50, 350, -50]], ['far from the graph', [5000, 5100, 5200, 4900]]]) {
+    const f = miniFrame(bounds, view)
+    for (const [x, y] of [[view[0], view[1]], [view[2], view[3]], [bounds[0], bounds[1]], [bounds[2], bounds[3]]]) assert.ok(inside(f, x, y), `${what}: (${x}, ${y}) is in the minimap`)
+  }
+  assert.deepEqual(miniFrame(bounds, [-50, 40, 50, -40]), fit, 'a viewport inside the graph gives the frame of the graph')
+  const at = k => ({ k, cx: 0, cy: 0 }), out = at(fit.k / 4)
+  assert.equal(dotsStale(fit, null), true, 'no image since the load')
+  assert.equal(dotsStale(fit, fit), false, 'the image of the frame')
+  assert.equal(dotsStale(at(out.k * (MINI_STEP + 0.01)), out), false, 'a copy a little smaller than its image: kept while the camera moves')
+  assert.equal(dotsStale(at(out.k * (MINI_STEP - 0.01)), out), true, 'a copy too small: faint')
+  assert.equal(dotsStale(at(out.k / (MINI_STEP + 0.01)), out), false, 'a copy a little larger than its image: kept while the camera moves')
+  assert.equal(dotsStale(at(out.k / (MINI_STEP - 0.01)), out), true, 'a copy too large: blurred')
+  // At rest, only the image of the frame itself is sharp.
+  assert.equal(restStale(fit, null), true, 'no image')
+  assert.equal(restStale(fit, fit), false, 'the image of the frame')
+  assert.equal(restStale(fit, at(fit.k / 1.25)), true, 'another scale: after a + from the fit')
+  const wide = miniFrame(bounds, [-600, 400, 600, -400]), panned = miniFrame(bounds, [-570, 420, 630, -380])
+  assert.equal(panned.k, wide.k, 'a pan with the viewport larger than the graph keeps the scale')
+  assert.equal(restStale(panned, wide), true, 'and moves the center: the copy lands between pixels')
+  const fly = { t0: 0, ms: 700, from: {}, to: {} }
+  assert.equal(restStale(panned, wide, fly), false, 'a fly that plays is not a rest: the end of the fly calls moved again')
+  assert.equal(restStale(fit, null, fly), false, 'also with no image: the next draw makes it')
+})
+
 // The constants of page.html (const NAME = number), and the text of the page with its constants as code. vals:
 // other values for some constants, so a test can find a copy that has a number in place of a constant.
 function pageConsts() {
