@@ -21,7 +21,8 @@
 //
 // Views (plan 024, 0.4.0, the Alloy model tools/quiver/alloy/views.als): a view is a list of node ids with
 // positions, pinned to a version of its graph. A view never changes and is never removed. A view name of a
-// graph is a row like a node row, so a move of a name is a write of the graph, and undo moves it back.
+// graph is a row like a node row, so a move of a name is a write of the graph, and undo moves it back: to a
+// copy of the older view, a new id (revert).
 // The code keeps the three rules of the model: the ids of a view are nodes of its version, a name points
 // only to a view of its own graph, and the view exists when the name moves to it.
 import { DatabaseSync } from 'node:sqlite'
@@ -220,22 +221,6 @@ const lookRows = text => text == null ? [] : JSON.parse(text)
 function lookColumn(db) {
   if (db.prepare("SELECT 1 FROM pragma_table_info('view_node') WHERE name = 'look'").get()) return
   try { db.exec('ALTER TABLE view_node ADD COLUMN look TEXT') } catch (e) { if (!/duplicate column/.test(e.message)) throw e }
-}
-
-// The change from one drawn view to another, for a page that shows the first ({nodes, edges} of drawView):
-// the nodes that are new or changed and the ids of the nodes that went; the same for the edges, as
-// [id, src, tgt, label, look]. A change of a look only is a change. The page applies it in place (page.html, applied).
-export function drawChange(da, db) {
-  const nodeKey = n => JSON.stringify(n)
-  const edgeRows = d => new Map(d.edges.map(([i, j, label, id, look]) => [id, [id, d.nodes[i][0], d.nodes[j][0], label, look]]))
-  const na = new Map(da.nodes.map(n => [n[0], nodeKey(n)])), nb = new Set(db.nodes.map(n => n[0]))
-  const ea = edgeRows(da), eb = edgeRows(db)
-  return {
-    nodes: db.nodes.filter(n => na.get(n[0]) !== nodeKey(n)),
-    drop: da.nodes.map(n => n[0]).filter(id => !nb.has(id)),
-    edges: [...eb.values()].filter(e => JSON.stringify(ea.get(e[0])) !== JSON.stringify(e)),
-    cut: [...ea.keys()].filter(id => !eb.has(id)),
-  }
 }
 
 // owner: the session that opens the store. Each session has its own connection to the same file.
@@ -593,6 +578,18 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       const cols = COLS[table].join(', ')
       q(`INSERT INTO ${table} (${cols}, v0) SELECT ${cols}, ? FROM ${table} WHERE ${col} = ? AND v0 < ? AND v1 >= ? AND v1 <> ?`).run(v, id, c, c, v)
     }
+    // A page follows the newest id of its name, and a page at an older id shows the hint (#190). If an undo
+    // gave a name its older id again, a page that the human left at that id would look new. So each name
+    // that the undo moves goes to a copy of its older view: only id and made are new, as in git revert.
+    if (scope.startsWith('hom:')) return
+    for (const r of q('SELECT rowid, view FROM vname WHERE graph = ? AND v0 = ? AND v1 IS NULL').all(id, v))
+      q('UPDATE vname SET view = ? WHERE rowid = ?').run(copyView(r.view), r.rowid)
+  }
+  function copyView(w) {
+    const copy = Number(q('INSERT INTO view (graph, at, made) SELECT graph, at, ? FROM view WHERE id = ?').run(v, w).lastInsertRowid)
+    q('INSERT INTO view_node (view, id, x, y, look) SELECT ?, id, x, y, look FROM view_node WHERE view = ?').run(copy, w)
+    q('INSERT INTO view_edge (view, id, look) SELECT ?, id, look FROM view_edge WHERE view = ?').run(copy, w)
+    return copy
   }
 
   // --- reads
@@ -849,14 +846,17 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       const [w, a] = at(opts.version)
       return q(`SELECT view FROM vname WHERE graph = ? AND name = ? AND ${w}`).get(graph, nm, ...a)?.view ?? null
     },
-    names: ofGraph(graph => q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
-    allNames: read(() => q('SELECT graph, name, view FROM vname WHERE v1 IS NULL ORDER BY graph, name').all().map(r => ({ graph: r.graph, name: r.name, view: r.view }))),
-    // For the pages: the view of a name, and the version of its last change. A name that an undo removed
-    // gives view null. A name that never had a view gives null.
-    nameHead(graph, nm) {
-      const r = q('SELECT view, v0, v1 FROM vname WHERE graph = ? AND name = ? ORDER BY v0 DESC LIMIT 1').get(name('a graph id', graph), viewName(nm))
-      return !r ? null : r.v1 == null ? { view: r.view, moved: r.v0 } : { view: null, moved: r.v1 }
+    // For a page of a view id with no name (#190): the newest view after view w. The name that moved away from w last
+    // gives its view now, or null when that name was dropped. No such move gives w. One statement, so one snapshot: a
+    // commit of another session cannot come between the move and the view of the name.
+    newestAfter(graph, w) {
+      name('a graph id', graph); viewId(w); flush()
+      const r = q(`SELECT (SELECT h.view FROM vname h WHERE h.graph = m.graph AND h.name = m.name AND h.v1 IS NULL) AS view
+        FROM vname m WHERE m.graph = ? AND m.view = ? AND m.v1 IS NOT NULL ORDER BY m.v1 DESC LIMIT 1`).get(graph, w)
+      return r ? r.view ?? null : w
     },
+    names: ofGraph(graph =>q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
+    allNames: read(() => q('SELECT graph, name, view FROM vname WHERE v1 IS NULL ORDER BY graph, name').all().map(r => ({ graph: r.graph, name: r.name, view: r.view }))),
     // For the page: the nodes of a view with their first label, position and look, and the edges of its version
     // whose two ends are in the view, as two node indexes, with their looks. One read transaction for the reads.
     // warnings: the mismatch of the view and its version. The page draws what it can and shows the warnings.
@@ -880,7 +880,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         view: row.id, graph: row.graph, version: row.at,
         nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y, lookRows(n.look)]),
         // An end in view_node that the version does not have is not drawn, so its edge is not either. mismatch
-        // names that node in warnings. Else the page and drawChange read a node that is not there.
+        // names that node in warnings. Else the page reads a node that is not there.
         edges: edges.filter(e => index.has(e.src) && index.has(e.tgt)).map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id, lookRows(e.look)]),
         ...check ? { warnings } : {},
       }
@@ -901,8 +901,6 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       seq: q('SELECT coalesce(max(seq), 0) AS v FROM commits WHERE seq <> ?').get(notOpen()).v,
       rows: q('SELECT seq, owner, scopes FROM commits WHERE seq > ? AND seq <> ? ORDER BY seq').all(since, notOpen()).map(r => ({ seq: r.seq, owner: r.owner, scopes: JSON.parse(r.scopes) })),
     }),
-    // The latest version that wrote a graph, or 0: the id of the last event of its page.
-    headOf,
     // The commits, oldest first: { version, name, undo?: the version that it takes back, undone }.
     history: read(target => {
       const scope = scopeOfTarget(target), sel = 'SELECT c.seq, c.name, c.undo, EXISTS (SELECT 1 FROM commits u WHERE u.undo = c.seq) AS undone'
