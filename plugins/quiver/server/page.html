@@ -36,19 +36,19 @@
 // The human pans and zooms; Back, Forward, a reload, a typed URL and a click on the hint are the acts of the human, and each one
 // opens a new stream for the new URL. The agent can move the camera (an SSE "fly"); a pan or a zoom by the human stops a fly. The
 // page sends its viewport, so the agent can read it.
-const GRAPH = '{{GRAPH}}'
 const token = new URLSearchParams(location.search).get('t')
 const q = `?t=${encodeURIComponent(token)}`
 // The daemon strips the session prefix, so the page finds the root of the graph in its own path.
 const ROOT = location.pathname.slice(0, location.pathname.indexOf('/g/'))
-// The server answers 404 for a path that is not a place, so each URL of this document is a place.
-const placeOf = pathname => { const m = /\/g\/[^/]+\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname); return { name: m[1] ?? null, view: Number(m[2]) } }
-const segOf = p => `${p.name == null ? '' : `${p.name}/`}:${p.view}`
-const pathOf = p => `${ROOT}/g/${GRAPH}/${segOf(p)}`
+// The server answers 404 for a path that is not a place, so each URL of this document is a place. The graph is part of the place:
+// a cam.go can send the page to another graph, and the document stays.
+const placeOf = pathname => { const m = /\/g\/([^/]+)\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname); return { graph: m[1], name: m[2] ?? null, view: Number(m[3]) } }
+const segOf = p => `${p.graph}/${p.name == null ? '' : `${p.name}/`}:${p.view}`
+const pathOf = p => `${ROOT}/g/${segOf(p)}`
 const here = () => placeOf(location.pathname)
 const api = sub => `${pathOf(here())}/${sub}${q}`
 let newest, es = null, unread = null  // newest: undefined before the first at. unread: the view whose data did not load
-const title = () => { const p = here(); return p.name == null ? `${GRAPH} / view ${p.view}` : `${GRAPH} / ${p.name} (view ${p.view})` }
+const title = () => { const p = here(); return p.name == null ? `${p.graph} / view ${p.view}` : `${p.graph} / ${p.name} (view ${p.view})` }
 const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hudText'), warnEl = document.getElementById('warn')
 const gl = cv.getContext('webgl2', { antialias: true })
 const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
@@ -326,6 +326,7 @@ let drawnAt = null
 const loadEl = document.getElementById('load')
 async function show() {
   const n = ++loads, p = here()
+  document.title = `quiver: ${p.graph}`
   loadEl.hidden = false
   let d = null
   try { const r = await fetch(`${pathOf(p)}/data${q}`); if (r.ok) d = await r.json() } catch {}
@@ -686,8 +687,8 @@ function hint() {
   else if (unread === p.view) parts = [`could not read view ${p.view}. `, reload()]
   else if (newest === undefined || newest === p.view) parts = null
   else if (newest === null) parts = [p.name == null ? 'the name was dropped' : `the name ${p.name} was dropped`]
-  else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${GRAPH}/${p.name}${location.search}`)]
-  else parts = [link(`a newer view: ${newest}`, `${pathOf({ name: null, view: newest })}${location.search}`)]
+  else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${p.graph}/${p.name}${location.search}`)]
+  else parts = [link(`a newer view: ${newest}`, `${pathOf({ graph: p.graph, name: null, view: newest })}${location.search}`)]
   hintEl.replaceChildren(...parts ?? [])
   hintEl.hidden = !parts
 }
@@ -731,7 +732,7 @@ function nextFly() {
     if (ev.node != null) {
       const at = segOf(here()) === segOf(place)
       // Only show() sets drawnAt, and it calls nextFly at its end: each change of the URL (an at, Back) starts a show().
-      if (at && segOf(drawnAt ?? {}) !== segOf(place)) return
+      if (at && segOf(drawnAt) !== segOf(place)) return
       const i = at ? G.ids.indexOf(ev.node) : -1
       queue.shift()
       if (i < 0) continue

@@ -204,7 +204,7 @@ await test('run builds a graph from CSV and a view named main; the bare name ans
   assert.ok(data.edges.every(e => typeof e[3] === 'string'), 'each edge has its id')
   const ev = events(sub(mainA, 'events'))
   await until('the first at', () => ev.ats().length)
-  const fly = await a.call('run', { code: `return yield cam.fly('g1', 'main', { node: 'c', zoom: 2 })` })
+  const fly = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { node: 'c', zoom: 2 })` })
   assert.deepEqual(JSON.parse(fly.content[0].text).result, { pages: 1 })
   await until('the fly', () => ev.all().length === 2)
   assert.deepEqual(ev.all(), [
@@ -229,7 +229,7 @@ await test('run builds a graph from CSV and a view named main; the bare name ans
 
 await test('the agent reads the viewport that a page sent, for each selector, and none for a graph with no page', async () => {
   const post = (url, o) => request(sub(url, 'viewport'), { method: 'POST', body: JSON.stringify(o) })
-  const vpOf = async sel => JSON.parse((await a.call('run', { code: `return yield cam.viewport('g1', ${JSON.stringify(sel)})` })).content[0].text).result
+  const vpOf = async sel => JSON.parse((await a.call('run', { code: `return yield cam.viewport(${JSON.stringify(`/g/g1/${sel}`)})` })).content[0].text).result
   const box = { x: 1, y: 2, zoom: 3, width: 4, height: 5 }
   const id = Number(mainA.split('/:').at(-1).split('?')[0])
   assert.equal((await post(mainA, box)).status, 409, 'no page is open at this place')
@@ -334,17 +334,17 @@ await test('a run error comes back as a tool error, and the graph does not chang
 
 await test('cam.fly refuses a zoom that is not a positive number, and an ms below 0', async () => {
   for (const z of [0, -1]) {
-    const r = await a.call('run', { code: `return yield cam.fly('g1', 'main', { x: 0, y: 0, zoom: ${z} })` })
+    const r = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { x: 0, y: 0, zoom: ${z} })` })
     assert.ok(r.isError, `zoom ${z}`)
     assert.match(r.content[0].text, /zoom must be a number above 0/)
   }
   for (const [ms, why] of [[-1, /ms must be a finite number of 0 or more/], ['Infinity', /ms is Infinity, which JSON cannot carry/]]) {
-    const r = await a.call('run', { code: `return yield cam.fly('g1', 'main', { x: 0, y: 0, zoom: 1, ms: ${ms} })` })
+    const r = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { x: 0, y: 0, zoom: 1, ms: ${ms} })` })
     assert.ok(r.isError, `ms ${ms}`)
     assert.match(r.content[0].text, why)
   }
   // The result has the same keys with or without a page (edsl.d.ts).
-  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('no-page', 'main', { x: 0, y: 0, zoom: 1 })` })).content[0].text).result, { pages: 0 })
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('/g/no-page/main', { x: 0, y: 0, zoom: 1 })` })).content[0].text).result, { pages: 0 })
 })
 
 await test('another session cannot write the graph of this session', async () => {
@@ -429,10 +429,10 @@ await test('in one run, each commit moves the streams before the next op: a writ
   const ev = events(sub(placeUrl('gr', `main/:${r0}`), 'events'))
   await until('the first event', () => ev.ats().length)
   const r = await runOk(`const w = yield* task('add', function* () { return yield view.add('gr', 'main', ['b']) })
-    const pages = yield view.pages('gr'), go = yield cam.go('gr', 'main/:' + w, 'main'), fly = yield cam.fly('gr', 'main', { node: 'b', zoom: 2 })
+    const pages = yield view.pages('gr'), go = yield cam.go('/g/gr/main/:' + w, '/g/gr/main'), fly = yield cam.fly('/g/gr/main', { node: 'b', zoom: 2 })
     return { w, pages, go, fly }`)
   await until('the fly', () => ev.all().some(e => e.kind === 'fly'))
-  assert.deepEqual(r.pages, [{ name: { tag: 'some', value: 'main' }, view: r.w, newest: { tag: 'some', value: r.w }, pages: 1 }])
+  assert.deepEqual(r.pages, [{ path: `/g/gr/main/:${r.w}`, name: { tag: 'some', value: 'main' }, view: r.w, newest: { tag: 'some', value: r.w }, pages: 1 }])
   assert.deepEqual(r.go, { pages: 1 }, 'the page is at the new view when the go selects it')
   assert.deepEqual(ev.all().map(e => e.kind === 'at' ? ['at', e.to.view] : [e.kind]), [['at', r0], ['at', r.w], ['at', r.w], ['fly']],
     'the move comes before the go and the fly')
@@ -456,11 +456,12 @@ await test('a stream that opens again with a Last-Event-ID starts at its place, 
     [`/${head}/1`, [null, head, head], 'a place with no name'],
     ['garbage', [null, older, head], 'a header that is not a place: the URL'],
     [`v/${older}/0`, [null, older, head], 'v is not a name'],
-    [`main/${foreign}/1`, [null, older, head], 'a view of another graph: the URL'],
+    [`main/${foreign}/1`, ['main', foreign, foreign], 'a view of another graph: a cam.go sent the page there, and the browser opens the stream again at its first URL'],
   ]) {
     const ev = events(url, { lastId })
     await until('the first event', () => ev.ats().length)
     assert.deepEqual(atsOf(ev), [want], why)
+    assert.equal(ev.ats()[0].to.graph, want[1] === foreign ? 'gy' : 'g1', why)
     await closeAll(ev)
   }
 })
@@ -500,7 +501,7 @@ await test('the result of a run has behind for a page of a graph that the run us
   const atHead = events(sub(placeUrl('g1', `main/:${head}`), 'events'))
   const late = [events(sub(placeUrl('g1', `main/:${older}`), 'events')), events(sub(placeUrl('g1', `main/:${older}`), 'events'))]
   await until('the first events', () => [atHead, ...late].every(ev => ev.ats().length))
-  const row = { graph: 'g1', name: { tag: 'some', value: 'main' }, view: older, newest: { tag: 'some', value: head }, pages: 2 }
+  const row = { graph: 'g1', path: `/g/g1/main/:${older}`, name: { tag: 'some', value: 'main' }, view: older, newest: { tag: 'some', value: head }, pages: 2 }
   const r = await runAll(`return yield g.count('g1')`)
   assert.deepEqual(r.behind, [row], 'one row for the place of the two pages')
   assert.deepEqual(Object.keys(r), ['behind', 'result', 'logs'])
@@ -517,10 +518,46 @@ await test('the result of a run has behind for a page of a graph that the run us
   await runOk(`yield* task('clean', function* () { yield view.drop('g1', 'tmp2') })`)
   const pages = (await runOk(`return yield view.pages('g1')`)).sort((x, y) => x.view - y.view)
   const { graph, ...place } = row
-  assert.deepEqual(pages, [place, { name: { tag: 'some', value: 'main' }, view: head, newest: { tag: 'some', value: head }, pages: 1 }])
+  assert.deepEqual(pages, [place, { path: `/g/g1/main/:${head}`, name: { tag: 'some', value: 'main' }, view: head, newest: { tag: 'some', value: head }, pages: 1 }])
   await closeAll(...late)
   assert.equal('behind' in await runAll(`return yield g.count('g1')`), false, 'the late pages closed')
   await closeAll(atHead)
+})
+
+await test('cam.go sends a page to another graph: the page then follows the name of that graph, also after its stream opens again', async () => {
+  const head = await newestOf('g1', 'main'), url = sub(placeUrl('g1', `main/:${head}`), 'events')
+  const ev = events(url)
+  await until('the first event', () => ev.ats().length)
+  const box = { x: 1, y: 2, zoom: 3, width: 4, height: 5 }
+  assert.equal((await request(sub(placeUrl('g1', `main/:${head}`), 'viewport'), { method: 'POST', body: JSON.stringify(box) })).status, 204)
+  const g0 = await newestOf('gy', 'main')
+  const r = await runAll(`return yield cam.go('/g/g1/main', '/g/gy/main')`)
+  assert.deepEqual(r.result, { pages: 1 })
+  assert.equal('behind' in r, false, 'the page is at the newest view of gy')
+  await until('the go', () => ev.ats().length === 2)
+  assert.deepEqual(ev.ats()[1].to, { graph: 'gy', name: 'main', view: g0 })
+  assert.deepEqual(await runOk(`return yield view.pages('g1')`), [], 'the page left g1')
+  assert.deepEqual((await runOk(`return yield view.pages('gy')`)).map(p => [p.path, p.pages]), [[`/g/gy/main/:${g0}`, 1]])
+  assert.deepEqual(await runOk(`return yield cam.viewport('/g/gy/main')`), { tag: 'some', value: box }, 'the stream keeps its viewport')
+  await runOk(`yield* task('r', function* () { yield view.refresh('g1', 'main') })`)
+  const g1 = await runOk(`return yield* task('r', function* () { return yield view.refresh('gy', 'main') })`)
+  await until('the move of gy', () => ev.ats().length === 3)
+  await sleep(300)
+  assert.deepEqual(atsOf(ev).slice(2), [['main', g1, g1]], 'a move of g1 does not reach it, a move of gy does')
+  // The browser opens a dropped stream again at the URL that it first had, in g1, with the SSE id of the last event.
+  const lastId = ev.ats().at(-1).id
+  await closeAll(ev)
+  const again = events(url, { lastId })
+  await until('its first event', () => again.ats().length)
+  assert.deepEqual(again.ats()[0].to, { graph: 'gy', name: 'main', view: g1 }, 'it stays in gy')
+  // A go to a place with no name: the page then follows no name. The only op of the run is the cam op, so its places
+  // must mark g1 as used for behind to name the page there.
+  const back = await runAll(`return yield cam.go('/g/gy/main', '/g/g1/:${older}')`)
+  assert.deepEqual(back.result, { pages: 1 })
+  assert.deepEqual(back.behind?.map(b => [b.graph, b.path, b.name]), [['g1', `/g/g1/:${older}`, { tag: 'none' }]], 'the go used g1')
+  await until('the go back', () => again.ats().length === 2)
+  assert.deepEqual(again.ats()[1].to, { graph: 'g1', name: null, view: older })
+  await closeAll(again)
 })
 
 await test('cam.go sends the pages of a selector to a place, keeps their viewport, and gives the number of pages', async () => {
@@ -531,25 +568,25 @@ await test('cam.go sends the pages of a selector to a place, keeps their viewpor
   await until('the first events', () => [p1, p2, p3].every(ev => ev.ats().length))
   const box = { x: 1, y: 2, zoom: 3, width: 4, height: 5 }
   assert.equal((await request(sub(placeUrl('g1', `main/:${head}`), 'viewport'), { method: 'POST', body: JSON.stringify(box) })).status, 204)
-  const go = (from, to) => runOk(`return yield cam.go('g1', ${JSON.stringify(from)}, ${JSON.stringify(to)})`)
-  assert.deepEqual(await go(`main/:${older}`, head), { pages: 1 }, 'a view id: the page keeps its name')
+  const go = (from, to) => runOk(`return yield cam.go(${JSON.stringify(`/g/g1/${from}`)}, ${JSON.stringify(`/g/g1/${to}`)})`)
+  assert.deepEqual(await go(`main/:${older}`, `main/:${head}`), { pages: 1 }, 'name/:id')
   assert.deepEqual(await go(`:${older}`, 'other'), { pages: 1 }, 'a name: its newest view, and the page follows that name')
   assert.deepEqual(await go('main', `other/:${head}`), { pages: 2 }, 'name/:id, for each page of main at any view')
-  assert.deepEqual(await go('nobody', head), { pages: 0 })
+  assert.deepEqual(await go('nobody', `main/:${head}`), { pages: 0 })
   await until('the gos', () => p1.ats().length === 2 && p2.ats().length === 3 && p3.ats().length === 2)
   assert.deepEqual(atsOf(p1), [['main', head, head], ['other', head, older]])
   assert.deepEqual(atsOf(p2), [['main', older, head], ['main', head, head], ['other', head, older]])
   assert.deepEqual(atsOf(p3), [[null, older, head], ['other', older, older]], 'main moved away from older last, so its newest view is the view of main, also while other is at older')
-  assert.deepEqual(await runOk(`return yield cam.viewport('g1', 'other/:${head}')`), { tag: 'some', value: box }, 'a go keeps the stream, so it keeps the viewport')
-  for (const to of [`':999999'`, `':${foreign}'`, '999999', String(foreign), `'nobody'`, `'v/:${head}'`]) {
-    const r = await a.call('run', { code: `return yield cam.go('g1', 'main', ${to})` })
+  assert.deepEqual(await runOk(`return yield cam.viewport('/g/g1/other/:${head}')`), { tag: 'some', value: box }, 'a go keeps the stream, so it keeps the viewport')
+  for (const to of ['/g/g1/:999999', `/g/g1/:${foreign}`, `/g/g1/main/:${foreign}`, '/g/g1/nobody', `/g/g1/v/:${head}`, `/g/nograph/main`]) {
+    const r = await a.call('run', { code: `return yield cam.go('/g/g1/main', ${JSON.stringify(to)})` })
     assert.ok(r.isError, `cam.go to ${to} is an error`)
-    assert.match(r.content[0].text, /is not a view of graph g1|no view named nobody|is not a view name/)
+    assert.match(r.content[0].text, /is not a view of graph g1|no view named nobody|is not a place|no view named main in graph nograph/)
   }
-  assert.ok((await a.call('run', { code: `return yield cam.fly('g1', ':999999', { x: 0, y: 0, zoom: 1 })` })).isError, 'cam.fly refuses it too')
+  assert.ok((await a.call('run', { code: `return yield cam.fly('/g/g1/:999999', { x: 0, y: 0, zoom: 1 })` })).isError, 'cam.fly refuses it too')
   // A page reads only committed views, so each cam op refuses to run inside a task: with a view id of the task, and also with a
   // name, whose pages would get the camera of the committed view.
-  for (const op of [`cam.go('g1', 'main', yield view.make('g1'))`, `cam.go('g1', 'main', 'main')`, `cam.fly('g1', 'main', { x: 0, y: 0, zoom: 1 })`, `cam.viewport('g1', 'main')`]) {
+  for (const op of [`cam.go('/g/g1/main', '/g/g1/:' + (yield view.make('g1')))`, `cam.go('/g/g1/main', '/g/g1/main')`, `cam.fly('/g/g1/main', { x: 0, y: 0, zoom: 1 })`, `cam.viewport('/g/g1/main')`]) {
     const open = await a.call('run', { code: `return yield* task('t', function* () { return yield ${op} })` })
     assert.ok(open.isError, op)
     assert.match(JSON.parse(open.content[0].text).error, /^Error: cam\.\w+ cannot run inside a task: a page reads only committed views, so call the cam op after the task ends$/, op)

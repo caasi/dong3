@@ -55,7 +55,7 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   yield* g.removeNodes('G', new Set(['a']))
   // @ts-expect-error undefined in a list
   yield* g.removeNodes('G', ['a', undefined])
-  const vp = yield* cam.viewport('G', 'main')
+  const vp = yield* cam.viewport('/g/G/main')
   // @ts-expect-error the value of an Option needs a check of the tag
   vp.value.width
   // @ts-expect-error a plain yield gives unknown
@@ -68,11 +68,19 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   // @ts-expect-error an option that you give is not undefined: leave it out
   yield* g.nodes('G', { label: undefined })
   // @ts-expect-error the same for an option of the camera
-  yield* cam.fly('G', 'main', { node: 'a', zoom: 1, ms: undefined })
+  yield* cam.fly('/g/G/main', { node: 'a', zoom: 1, ms: undefined })
   // @ts-expect-error a fly needs its zoom: the target of a fly is absolute
-  yield* cam.fly('G', 'main', { node: 'a' })
+  yield* cam.fly('/g/G/main', { node: 'a' })
   // @ts-expect-error a node and a point together: the op refuses it, so the type does too
-  yield* cam.fly('G', 'main', { node: 'a', zoom: 1, x: 1, y: 2 })
+  yield* cam.fly('/g/G/main', { node: 'a', zoom: 1, x: 1, y: 2 })
+  // @ts-expect-error a place is a path that starts with /g/
+  yield* cam.go('G', '/g/G/main')
+  const vw: ViewId = yield* view.make('G')
+  yield* cam.go('/g/G/main', \`/g/G/main/:\${vw}\`)
+  const pl: Place = \`/g/G/:\${vw}\`
+  yield* cam.fly(pl, { x: 0, y: 0, zoom: 1 })
+  // @ts-expect-error + gives a string, not a place
+  yield* cam.go('/g/G/main', '/g/G/main/:' + vw)
   // @ts-expect-error a where value is a string, a number or a boolean
   yield* g.nodes('G', { where: { k: [1] } })
   // @ts-expect-error undefined in a prop, at any depth
@@ -96,7 +104,7 @@ test('a run with lang ts: a type error stops the run before any op, with the lin
   const label: string | undefined = undefined
   const named = yield* g.nodes('G', label === undefined ? {} : { label })
   const opt: { ms?: number } = {}
-  yield* cam.fly('G', 'main', { node: 'a', zoom: 2, ...opt })
+  yield* cam.fly('/g/G/main', { node: 'a', zoom: 2, ...opt })
   const w = yield* view.of('G', 'main')
   if (w.tag === 'none' || named.length !== 1) return 'none'
   const info = yield* view.get('G', w.value)
