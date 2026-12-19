@@ -58,9 +58,10 @@ See [plugins/wingman/skills/wingman/README.md](plugins/wingman/skills/wingman/RE
 
 Explore property graphs together with a Claude Code session. The agent changes the graphs and the camera. You pan and zoom a WebGL page. quiver is a prototype, and the plan is in [docs/superpowers/plans/024-quiver.md](docs/superpowers/plans/024-quiver.md).
 
-It has two tools:
+It has three tools:
 
 - `run` runs code that the agent writes, in a QuickJS sandbox. The code builds graphs and maps between graphs (homomorphisms) in a SQLite file, imports CSV files, makes views and lays them out, and moves the camera of the pages. Each `task` is one unit of undo, and makes a new version of the graphs that it wrote. The agent can read an older version, and can undo a task of a session that ended.
+- `reference` gives the agent the types and the rules of one namespace of the eDSL (`g`, `view`, `io` or `cam`). Claude Code cuts the description of a tool that loads upfront after 4,096 characters, so the description of `run` stays under that limit and the long text is here.
 - `view` gives the URL of a token-gated page for a view name of a graph (`main` by default), or for one view, on the LAN or the tailnet. Several sessions share one port.
 
 A page shows a view, not the whole graph. A view is a subgraph with positions in the coordinates of the graph, pinned to a version of the graph, and it never changes. The camera of a page looks at these coordinates. A view name points to a view, as a git branch points to a commit. A page of a name follows the name: when the agent moves the name, also from another session, the page draws the new view with WebGL2. An undo of the move moves the name back. You can pan and zoom, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
