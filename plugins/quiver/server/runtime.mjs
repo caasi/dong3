@@ -12,7 +12,7 @@ import { getQuickJS, shouldInterruptAfterDeadline } from 'quickjs-emscripten'
 // result of the run in the sandbox, where the real types are still visible, and refuses with the
 // place of the value. A null is refused too: an absent value is a case of a sum type (some, none).
 const PRELUDE = names => `
-// An op is also iterable, so yield* op gives its result too: the types (edsl.d.ts) can type yield*, not yield.
+// An op is also iterable, so yield* op gives its result too: the types (edsl/) can type yield*, not yield.
 function* __once() { return yield this }
 const __op = name => (...args) => ({ op: name, args, [Symbol.iterator]: __once })
 const some = value => ({ tag: 'some', value })

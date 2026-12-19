@@ -21,7 +21,8 @@ import readline from 'node:readline'
 import { spawn } from 'node:child_process'
 import { openStore } from './store.mjs'
 import { runCode } from './runtime.mjs'
-import { makeOps, REFERENCE, some, none, placeOut } from './ops.mjs'
+import { INSTRUCTIONS, NAMESPACE_LIST, NAMESPACES, REFERENCE_DESCRIPTION, RUN_DESCRIPTION, TOPICS } from './reference.mjs'
+import { makeOps, some, none, placeOut } from './ops.mjs'
 import { compileTs } from './typecheck.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -519,11 +520,11 @@ async function run(code, lang) {
 
 // The version of the package, so that the MCP server and the plugin cannot disagree.
 const VERSION = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version
-const mcp = new Server({ name: 'quiver', version: VERSION }, { capabilities: { tools: {} } })
+const mcp = new Server({ name: 'quiver', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS })
 
 const TOOLS = [{
   name: 'run',
-  description: `Run eDSL code on the graphs of quiver (a property graph store with pages on the LAN). ${REFERENCE}`,
+  description: RUN_DESCRIPTION,
   inputSchema: {
     type: 'object',
     properties: {
@@ -531,6 +532,14 @@ const TOOLS = [{
       lang: { type: 'string', enum: ['js', 'ts'], description: 'Optional. "ts": the code is TypeScript, and the host checks its types before the run. The default is "js".' },
     },
     required: ['code'],
+  },
+}, {
+  name: 'reference',
+  description: REFERENCE_DESCRIPTION,
+  inputSchema: {
+    type: 'object',
+    properties: { topic: { type: 'string', enum: NAMESPACES, description: `The namespace: ${NAMESPACE_LIST}.` } },
+    required: ['topic'],
   },
 }, {
   name: 'view',
@@ -552,6 +561,10 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   try {
     if (req.params.name === 'view') return text(await view(req.params.arguments ?? {}))
+    if (req.params.name === 'reference') {
+      const topic = TOPICS.get((req.params.arguments ?? {}).topic)
+      return topic === undefined ? { ...text(`topic must be one of: ${NAMESPACES.join(', ')}`), isError: true } : text(topic)
+    }
     if (req.params.name === 'run') {
       const { code, lang = 'js' } = req.params.arguments ?? {}
       // A refused argument is a failed run too: the agent reads one shape for each failure.
