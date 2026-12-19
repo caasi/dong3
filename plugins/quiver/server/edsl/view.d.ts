@@ -17,5 +17,5 @@ declare namespace view {
   function nodes(graph: string, ref: Ref, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
   function nodeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { radius: number | None; color: Color | None; title: string | None }][]>  // the nodes that have a look; a field has the shape of NodeLook, so {id, ...look} writes it back
   function edgeLooks(graph: string, ref: Ref, o?: Page): Op<[id: string, look: { width: number | None; color: Color | None; title: string | None }][]>  // the edges that have a look; a field has the shape of EdgeLook
-  function pages(graph: string): Op<{ path: Place; name: Option<string>; view: ViewId; newest: Option<ViewId>; pages: number }[]>  // one row for each place that has an open page; path: the place, for a cam op; name: none for a page of one view; newest: none when the name was dropped
+  function pages(graph: string): Op<{ path: Place; name: Option<string>; view: ViewId; newest: Option<ViewId>; pages: number }[]>  // one row for each place that has an open page; path: the place, for a cam op; name: none for a page of one view; newest: none when the name was dropped, and for a page of one view the newest view that descends from its view
 }
