@@ -239,24 +239,48 @@ test('an undo of a task that moved no name makes no view', () => {
   done()
 })
 
-test('newestAfter: the newest view after a view, for a page with no name', () => {
+// A page with no name follows the newest descendant of its view: the parent links of the views (the Alloy model
+// tools/quiver/alloy/parent.als), as the parents of git commits. A name is a branch name: view.name and a drop do not
+// change the chain.
+test('newestDescendant: the newest view that descends from a view, for a page with no name', () => {
   const { s, done } = fresh()
   sample(s)
-  const mk = () => s.task('v', () => s.makeView('G'))
-  const w0 = mk()
-  assert.equal(s.newestAfter('G', w0), w0, 'no name was ever at it')
-  s.task('main', () => s.nameView('G', 'main', w0)); s.task('other', () => s.nameView('G', 'other', w0))
-  assert.equal(s.newestAfter('G', w0), w0, 'a name is at it')
-  const w1 = mk(); s.task('m1', () => s.nameView('G', 'main', w1))
-  assert.equal(s.newestAfter('G', w0), w1, 'the last move away from it gives the newest view, also while other is still at it')
-  const w2 = mk(); s.task('o2', () => s.nameView('G', 'other', w2))
-  assert.equal(s.newestAfter('G', w0), w2, 'the id forks: the latest move away from it wins')
-  const w3 = mk(); s.task('m3', () => s.nameView('G', 'main', w3))
-  assert.equal(s.newestAfter('G', w0), w2, 'a later move of main is not a move away from w0')
-  const w4 = mk(); s.task('o4', () => s.nameView('G', 'other', w4))
-  assert.equal(s.newestAfter('G', w0), w4, 'the name of the last move away, at its view now')
+  const mk = parent => s.task('v', () => s.makeView('G', { parent }))
+  const w0 = mk(null)
+  assert.equal(s.newestDescendant(w0), w0, 'no child')
+  const w1 = mk(w0), w2 = mk(w1)
+  assert.equal(s.newestDescendant(w0), w2, 'a chain gives its end')
+  const w3 = mk(w0)
+  assert.equal(s.newestDescendant(w0), w3, 'a fork: the newest view of all branches')
+  assert.equal(s.newestDescendant(w2), w2, 'a sibling branch is not newer')
+  const w4 = mk(w1)
+  assert.equal(s.newestDescendant(w2), w2, 'a second child of w1 is not a descendant of w2')
+  assert.equal(s.newestDescendant(w1), w4)
+  s.task('names', () => { s.nameView('G', 'main', w2); s.nameView('G', 'main', w0); s.nameView('G', 'other', w4) })
   s.task('drop', () => s.dropName('G', 'other'))
-  assert.equal(s.newestAfter('G', w0), null, 'that name was dropped')
+  assert.equal(s.newestDescendant(w0), w4, 'view.name and a drop do not change the chain')
+  done()
+})
+
+test('newestDescendant: the copy of an undo is a child of the head before the undo, or of the view where the name was dropped', () => {
+  const { s, done } = fresh()
+  sample(s)
+  const a = s.task('a', () => { const w = s.makeView('G'); s.nameView('G', 'main', w); s.nameView('G', 'other', w); return w })
+  const b = s.task('b', () => { const w = s.makeView('G', { parent: a }); s.nameView('G', 'main', w); return w })
+  const c = s.task('c', () => { const w = s.makeView('G', { parent: a }); s.nameView('G', 'other', w); return w })
+  s.task('both', () => {
+    s.nameView('G', 'main', s.makeView('G', { parent: b }))
+    s.nameView('G', 'other', s.makeView('G', { parent: c }))
+  })
+  const [hm, ho] = [s.viewOf('G', 'main'), s.viewOf('G', 'other')]
+  s.undo('G')
+  const [m, o] = [s.viewOf('G', 'main'), s.viewOf('G', 'other')]
+  assert.deepEqual([s.newestDescendant(hm), s.newestDescendant(ho)], [m, o], 'one undo copies for each name, and each copy is a child of the head of its name')
+  assert.deepEqual(s.viewNodes(m), s.viewNodes(b))
+  s.task('drop', () => s.dropName('G', 'main'))
+  s.undo('G')
+  const back = s.viewOf('G', 'main')
+  assert.equal(s.newestDescendant(m), back, 'the undo of a drop: the copy is a child of the view where the name was dropped')
   done()
 })
 
@@ -365,6 +389,24 @@ test('a store of 0.6 gets the look column at its open, and its views keep their 
   const again = openStore(file)
   assert.deepEqual(again.viewNodeLooks(v), [['a', [['radius', 2]]]], 'a second open adds no column')
   again.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a store of 0.9 gets the parent column at its open: its views have no parent, and a new view can have one', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-010-'))
+  const file = path.join(dir, 'quiver.db')
+  const s0 = openStore(file)
+  s0.task('g', () => { s0.addGraph('G'); s0.addNodes('G', [{ id: 'a' }]) })
+  const old = s0.task('v', () => s0.makeView('G'))
+  s0.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('DROP INDEX view_parent; ALTER TABLE view DROP COLUMN parent')
+  raw.close()
+  const s = openStore(file)
+  assert.equal(s.newestDescendant(old), old)
+  const w = s.task('w', () => s.makeView('G', { parent: old }))
+  assert.equal(s.newestDescendant(old), w)
+  s.close()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

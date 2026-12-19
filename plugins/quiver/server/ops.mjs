@@ -427,7 +427,8 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
   // A write on a ref: f gets the rows of the old view ([[id, x, y, look]], x and y null for a node with no position),
   // the version of the new view, and all rows of the old view, and gives the rows of the new one. A name gives a view of the newest
   // version, with the old nodes that the newest version still has, and moves to it. An id keeps its version
-  // and moves no name. The new view is made also when it has the same rows: its id is the result.
+  // and moves no name. The new view is made also when it has the same rows: its id is the result. Its parent is the old
+  // view, as a git commit on a branch (a name) or on a detached HEAD (an id).
   // f changes no look: a node keeps the look that it had in the old view, and the looks of the old edges go to
   // the new view (makeView drops an edge that left). looks and edges: the items of the agent, merged over the
   // old looks (lookOf).
@@ -442,7 +443,7 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
     } else version = s.view(old).version
     const next = f(rows, version, all)
     const had = new Map(all.map(row => [row[0], row[3]]))
-    const w = makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null),
+    const w = makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null), parent: old,
       ...looksOf(next.map(row => [row[0], row[1], row[2], had.get(row[0]) ?? []]), looks, edges, old == null ? [] : s.viewEdgeLooks(old, ALL)) })
     if (typeof r === 'string') s.nameView(graph, r, w)
     return w
@@ -530,10 +531,10 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
     // A name: the nodes of its view that the newest version still has (rewrite). An id: the same, as a new view of the newest version.
     'view.refresh': (graph, r) => {
       if (typeof r === 'string') return rewrite(graph, r, rows => rows)
-      const all = rowsOf(viewOfRef(graph, r))
+      const old = viewOfRef(graph, r), all = rowsOf(old)
       const alive = new Set(s.present(graph, all.map(row => row[0])))
       const rows = all.filter(row => alive.has(row[0]))
-      return makeView(graph, { ids: rows.map(row => row[0]), positions: rows.filter(row => row[1] != null), ...looksOf(rows, [], [], s.viewEdgeLooks(viewOfRef(graph, r), ALL)) })
+      return makeView(graph, { ids: rows.map(row => row[0]), positions: rows.filter(row => row[1] != null), parent: old, ...looksOf(rows, [], [], s.viewEdgeLooks(old, ALL)) })
     },
     'view.name': (graph, name, view) => s.nameView(graph, name, view),
     'view.drop': (graph, name) => s.dropName(graph, name),

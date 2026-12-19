@@ -133,6 +133,28 @@ test('a write on a name makes a view of the newest version and moves the name; a
   done()
 })
 
+// A page with no name follows the newest descendant of its view (store.mjs, newestDescendant). A write on a ref makes a
+// child of the view of the ref, as a git commit on a branch or on a detached HEAD. view.make starts no chain, also with
+// from, and view.name moves a name with no new view, as git branch -f.
+test('a write on a name or an id makes a child of the view of the ref; view.make and view.name make none', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const v1 = s.task('show', () => ops['view.show']('G', 'main', ['a']))
+  const v2 = s.task('add', () => ops['view.add']('G', 'main', ['b']))
+  assert.equal(s.newestDescendant(v1), v2, 'a write on a name')
+  const d = s.task('detached', () => ops['view.place']('G', v1, [['a', 1, 1]]))
+  assert.equal(s.newestDescendant(v1), d, 'a write on an id: a fork')
+  assert.equal(s.newestDescendant(v2), v2, 'a sibling is not newer')
+  const r = s.task('refresh', () => ops['view.refresh']('G', d))
+  assert.equal(s.newestDescendant(d), r, 'view.refresh on an id')
+  const m = s.task('make', () => ops['view.make']('G', { from: r }))
+  assert.equal(s.newestDescendant(r), r, 'view.make with from is not a child')
+  s.task('name', () => ops['view.name']('G', 'main', m))
+  const n = s.task('look', () => ops['view.look']('G', 'main', { nodes: [{ id: 'a', radius: 2 }] }))
+  assert.deepEqual([s.newestDescendant(v2), s.newestDescendant(m)], [v2, n], 'view.name moves the branch: the next write is a child of m')
+  done()
+})
+
 test('view.drop removes a name, and an undo gives it back on a copy of its view; view.names() lists the names of all graphs', () => {
   const { s, ops, done } = fresh()
   s.task('g', () => { ops['g.addGraph']('G'); ops['g.addGraph']('H'); ops['g.addNodes']('G', [{ id: 'a' }]) })

@@ -36,9 +36,10 @@
 <script>
 'use strict'
 // The URL of the page is the fact (#190): the page shows the view of its URL, /g/<graph>/<name>/:<id> or /g/<graph>/:<id>, and
-// nothing else. The server holds the place of the stream of the page and decides every change of it: when the name moves, or when
+// nothing else. The server holds the place of the stream of the page and decides every change of it: when a name moves, or when
 // the agent sends the page elsewhere (cam.go), the stream says at {to, newest}, and the page pushes to as a new entry of the history.
-// The page keeps one value: newest, the newest view of its name, from the last at. It shows the hint when its view is not newest.
+// The page keeps one value: newest, from the last at: the newest view of its name, or with no name, the newest view that descends
+// from its view. It shows the hint when its view is not newest.
 // The human pans and zooms; Back, Forward, a reload, a typed URL and a click on the hint are the acts of the human, and each one
 // opens a new stream for the new URL. The agent can move the camera (an SSE "fly"); a pan or a zoom by the human stops a fly. The
 // page sends its viewport, so the agent can read it.
@@ -750,7 +751,7 @@ function hint() {
   if (es?.readyState === EventSource.CLOSED) parts = ['quiver is not running. ', reload()]
   else if (unread === p.view) parts = [`could not read view ${p.view}. `, reload()]
   else if (newest === undefined || newest === p.view) parts = null
-  else if (newest === null) parts = [p.name == null ? 'the name was dropped' : `the name ${p.name} was dropped`]
+  else if (newest === null) parts = [`the name ${p.name} was dropped`]
   else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${p.graph}/${p.name}${location.search}`)]
   else parts = [link(`a newer view: ${newest}`, `${pathOf({ graph: p.graph, name: null, view: newest })}${location.search}`)]
   hintEl.replaceChildren(...parts ?? [])
