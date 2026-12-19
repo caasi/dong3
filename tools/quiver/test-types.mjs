@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Checks the types of the eDSL (plugins/quiver/server/edsl.d.ts) and the run with lang 'ts' (typecheck.mjs).
+// Checks the types of the eDSL (plugins/quiver/server/edsl/) and the run with lang 'ts' (typecheck.mjs).
 // Usage: node --test tools/quiver/test-types.mjs   (needs npm ci in plugins/quiver)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -7,14 +7,19 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const SERVER = path.join(REPO, 'plugins/quiver/server')
 const { openStore } = await import(path.join(SERVER, 'store.mjs'))
-const { makeOps, REFERENCE } = await import(path.join(SERVER, 'ops.mjs'))
+const { makeOps } = await import(path.join(SERVER, 'ops.mjs'))
+const { RUN_DESCRIPTION, TOPICS } = await import(path.join(SERVER, 'reference.mjs'))
 const { runCode } = await import(path.join(SERVER, 'runtime.mjs'))
 const { compileTs } = await import(path.join(SERVER, 'typecheck.mjs'))
-const DTS = fs.readFileSync(path.join(SERVER, 'edsl.d.ts'), 'utf8')
+// The directory, not NAMESPACES of reference.mjs: a file that NAMESPACES leaves out must fail these tests.
+const EDSL = new Map(fs.readdirSync(path.join(SERVER, 'edsl')).map(f => [f.replace(/\.d\.ts$/, ''), fs.readFileSync(path.join(SERVER, 'edsl', f), 'utf8')]))
+const OPS = [...EDSL].filter(([name]) => name !== 'types' && name !== 'run').flatMap(([ns, text]) => [...text.matchAll(/function (\w+)\(/g)].map(m => [ns, m[1]]))
 
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ts-'))
@@ -26,13 +31,37 @@ function fresh() {
 }
 
 test('each op has a type, and each type is an op', () => {
-  const declared = [...DTS.matchAll(/declare namespace (\w+) \{\n([\s\S]*?)\n\}/g)].flatMap(([, ns, body]) => [...body.matchAll(/function (\w+)\(/g)].map(m => `${ns}.${m[1]}`))
+  const declared = OPS.map(([ns, fn]) => `${ns}.${fn}`)
   const ops = Object.keys(makeOps(null, null)).filter(k => k.includes('.'))
   assert.deepEqual(declared.sort(), ops.sort())
 })
 
-test('REFERENCE gives the types', () => {
-  assert.ok(REFERENCE.includes(DTS.slice(DTS.indexOf('\n') + 1).trim()), 'the declarations, without the first comment line')
+test('each line of edsl/ is in the description of run or in a topic', () => {
+  const texts = [RUN_DESCRIPTION, ...TOPICS.values()]
+  const lines = [...EDSL.values()].flatMap(text => text.split('\n')).filter(l => l.trim() !== '')
+  const missing = lines.filter(l => !texts.some(t => t.includes(l)))
+  assert.deepEqual(missing, [])
+})
+
+test('each file of edsl/ declares only its own part: some and none in types.d.ts, task and log in run.d.ts', () => {
+  const parts = text => [...text.matchAll(/\bdeclare\s+(\w+)\s+(\w+)/g)].map(m => `${m[1]} ${m[2]}`)
+  for (const [name, text] of EDSL) {
+    const own = name === 'types' ? ['function some', 'const none'] : name === 'run' ? ['function task', 'function log'] : [`namespace ${name}`]
+    assert.deepEqual(parts(text), own, `${name}.d.ts`)
+  }
+})
+
+test('the types of each text check alone: types.d.ts with the file of one namespace, or with run.d.ts', () => {
+  const tsc = path.join(path.dirname(createRequire(path.join(SERVER, 'typecheck.mjs')).resolve('typescript/package.json')), 'bin', 'tsc')
+  const file = name => path.join(SERVER, 'edsl', `${name}.d.ts`)
+  for (const name of [...new Set(OPS.map(([ns]) => ns)), 'run']) {
+    const r = spawnSync(process.execPath, [tsc, '--noEmit', '--noResolve', '--strict', '--lib', 'es2024', '--types', '', '--pretty', 'false', file('types'), file(name)], { encoding: 'utf8' })
+    assert.equal(r.status, 0, `${name}: ${r.stdout}${r.stderr}`)
+  }
+})
+
+test('each op is in the topic of its namespace', () => {
+  for (const [ns, fn] of OPS) assert.ok(TOPICS.get(ns)?.includes(`function ${fn}(`), `${ns}.${fn}`)
 })
 
 test('the types refuse the misuse of options, null, sets and the old shapes', async () => {

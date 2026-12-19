@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const PLUGIN = path.join(REPO, 'plugins/quiver')
+const { NAMESPACES } = await import(path.join(PLUGIN, 'server/reference.mjs'))
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-test-'))
 const DATA = path.join(tmp, 'data'), TLS = path.join(tmp, 'tls')
 // The CA script of wingman: the test needs a CA, and quiver uses a CA that the user already has.
@@ -103,9 +104,11 @@ function session(data = DATA, extra = {}) {
   return {
     child, stderr: () => stderr,
     async init() {
-      await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
+      const r = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+      return r.result
     },
+    tools: async () => (await rpc('tools/list')).result.tools,
     call: async (name, args = {}) => (await rpc('tools/call', { name, arguments: args })).result,
     end: () => child.stdin.end(),
   }
@@ -118,8 +121,29 @@ async function test(name, fn) {
 }
 
 const a = session(), b = session()
-await a.init(); await b.init()
+const initA = await a.init(); await b.init()
 let urlA, urlB
+
+await test('the text of the server fits the limits of Claude Code, and the tool reference gives one namespace', async () => {
+  assert.ok(initA.instructions.length <= 4096, `instructions: ${initA.instructions.length}`)
+  const tools = await a.tools()
+  assert.deepEqual(['run', 'reference', 'view'].filter(n => !tools.some(t => t.name === n)), [])
+  for (const t of tools) assert.ok(t.description.length <= 4096, `${t.name}: ${t.description.length}`)
+  const paragraphs = { g: ['Graphs', 'Words', 'Homomorphisms', 'Undo', 'Stored data'], view: ['Views', 'Pages of a view', 'Looks', 'Warnings'], io: ['Files'], cam: ['Pages', 'Places', 'Camera'] }
+  for (const topic of NAMESPACES) {
+    const r = await a.call('reference', { topic })
+    assert.ok(!r.isError && r.content[0].text.includes(`declare namespace ${topic}`), topic)
+    const rules = r.content[0].text.split('\nRules:\n')[1].split('\n')
+    assert.deepEqual(rules.map(line => line.match(/^([A-Z][a-z ]+): \S/)?.[1]), paragraphs[topic], `${topic}: the paragraphs of its rules`)
+  }
+  assert.match(tools.find(t => t.name === 'run').description, /call the quiver tool reference/)
+  const rules = initA.instructions.split('\n- ').slice(1)
+  const markers = ['Start each write from the newest view', 'only when the user names its id', 'the result of the run has behind', 'tell the user which page', 'is behind with cam.go only when the user agrees', 'has warnings']
+  assert.ok(initA.instructions.split('\n')[0].includes('call it before the first run'))
+  assert.deepEqual(rules.map(rule => markers.filter(m => rule.includes(m))), markers.map(m => [m]), 'one agent rule for each marker, in this order')
+  const bad = await a.call('reference', { topic: 'x' })
+  assert.equal(bad.isError, true)
+})
 
 await test('idle until the first view call', async () => {
   await sleep(300)
@@ -343,7 +367,7 @@ await test('cam.fly refuses a zoom that is not a positive number, and an ms belo
     assert.ok(r.isError, `ms ${ms}`)
     assert.match(r.content[0].text, why)
   }
-  // The result has the same keys with or without a page (edsl.d.ts).
+  // The result has the same keys with or without a page (edsl/).
   assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('/g/no-page/main', { x: 0, y: 0, zoom: 1 })` })).content[0].text).result, { pages: 0 })
 })
 
