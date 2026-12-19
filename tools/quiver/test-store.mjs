@@ -385,6 +385,16 @@ test('the log since a version names each later commit, also an undo', () => {
   done()
 })
 
+test('the log names the graphs of the views that each commit made, also for a task that only made views', () => {
+  const { s, done } = fresh()
+  s.task('a', () => { s.addGraph('G'); s.addGraph('H') })
+  const before = s.logSince(0).seq
+  s.task('views', () => { s.makeView('G'); s.makeView('G'); s.makeView('H') })
+  s.task('b', () => s.addNodes('G', [{ id: 'n' }]))
+  assert.deepEqual(s.logSince(before).rows.map(r => [r.scopes, r.views.sort()]), [[[], ['G', 'H']], [['G'], []]])
+  done()
+})
+
 test('a close with an open task still frees the claims of the session', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-store-')), file = path.join(dir, 'quiver.db')
   const a = openStore(file, { id: 'A', pid: process.pid })
@@ -755,6 +765,10 @@ test('the plans read a whole graph only as an outer loop, a list by its ids, and
     s.checkHom('h')
     const w = s.task('view', () => s.makeView('G', { ids: ['a', 'b'] }))
     s.task('name', () => s.nameView('G', 'main', w))
+    s.task('move', () => s.nameView('G', 'main', s.makeView('G', { ids: ['a'], parent: w })))
+    s.undo('G')
+    s.newestDescendant(w)
+    s.logSince(0)
     s.viewProblems(w)
     s.edgesAmong('G', ['a', 'b'])
     s.present('G', ['a', 'b'])

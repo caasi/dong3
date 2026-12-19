@@ -1,4 +1,4 @@
-// A run with lang 'ts': the code is checked against the types of the eDSL (edsl.d.ts) with tsc, and the
+// A run with lang 'ts': the code is checked against the types of the eDSL (the files of edsl/) with tsc, and the
 // JavaScript that tsc writes is run. A type error stops the run before any op, so no write happens.
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -8,7 +8,8 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const DTS = path.join(HERE, 'edsl.d.ts')
+const EDSL = path.join(HERE, 'edsl')
+const DTS = fs.readdirSync(EDSL).filter(f => f.endsWith('.d.ts')).map(f => path.join(EDSL, f))
 // The package exports no path to its CLI, so the path comes from its package.json. It is found at the first
 // TypeScript run, not at import: a store without the package still runs JavaScript.
 const findTsc = () => {
@@ -45,7 +46,7 @@ export async function compileTs(code, { timeoutMs = 30000, tsc = findTsc() } = {
     const src = path.join(dir, 'run.ts')
     fs.writeFileSync(src, `${HEAD}${code}\n}\n`)
     // es2024: QuickJS 0.32 has its methods (toSorted, findLast, Object.groupBy, measured); es2022 refused them.
-    const args = [tsc, '--strict', '--noUncheckedIndexedAccess', '--exactOptionalPropertyTypes', '--target', 'es2024', '--lib', 'es2024', '--types', '', '--noEmitOnError', '--pretty', 'false', '--rootDir', dir, '--outDir', path.join(dir, 'out'), DTS, src]
+    const args = [tsc, '--strict', '--noUncheckedIndexedAccess', '--exactOptionalPropertyTypes', '--target', 'es2024', '--lib', 'es2024', '--types', '', '--noEmitOnError', '--pretty', 'false', '--rootDir', dir, '--outDir', path.join(dir, 'out'), ...DTS, src]
     const out = await tsc_(args, timeoutMs)
     if (out.killed) throw new Error(`the type check took longer than ${timeoutMs / 1000} s`)
     if (out.code !== 0) {

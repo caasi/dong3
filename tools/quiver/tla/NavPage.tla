@@ -12,6 +12,7 @@
 \* event tells the page where to be.
 \* The page keeps one value: the newest id that it knows. It shows the hint when that is not the id of its URL.
 \* Code: sendAt, openPlace, notify and go in plugins/quiver/server/quiver.mjs (the server), listen and hint in page.html (the page).
+\* A page with no name (/:<id>) follows the newest descendant of its id, not a name: tools/quiver/tla/NavParent.tla.
 \* The model has one tab, one name and no graph: a place is one id. The test of the code is tools/quiver/test-daemon.mjs and
 \* tools/quiver/test-browser.mjs.
 EXTENDS Integers, Sequences

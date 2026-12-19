@@ -21,7 +21,8 @@ import readline from 'node:readline'
 import { spawn } from 'node:child_process'
 import { openStore } from './store.mjs'
 import { runCode } from './runtime.mjs'
-import { makeOps, REFERENCE, some, none, placeOut } from './ops.mjs'
+import { INSTRUCTIONS, NAMESPACE_LIST, NAMESPACES, REFERENCE_DESCRIPTION, RUN_DESCRIPTION, TOPICS } from './reference.mjs'
+import { makeOps, some, none, placeOut } from './ops.mjs'
 import { compileTs } from './typecheck.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -50,19 +51,21 @@ let running = null   // { id, token, app, sock, ctl, version, cfg, url, also }
 let runs = Promise.resolve()  // one run at a time in a session: the store has one connection
 // The open event streams of the pages (#190, the model NavPage.tla in the design of #190). The URL of a page is the fact:
 // the page shows the view of its URL. The server holds the place of each stream and decides every change of it: a move of
-// a name takes the streams of that name at the old view to the new view, and a cam.go takes the streams that it selects.
-// A stream: { graph, name (null: the page follows no name), view, newest (the newest view in the last event: null when the
-// name was dropped), res, vp, vpAt, ping }.
+// a name takes the streams of that name at the old view to the new view, a new descendant of a view takes the streams with no
+// name at their newest view to it, and a cam.go takes the streams that it selects. A stream: { graph, name, view, newest (the newest view in the last event: null when the name was
+// dropped), res, vp, vpAt, ping }.
 const streams = new Set()
 const NO_VIEWPORT = { kind: 'none' }
 const streamsOf = graph => [...streams].filter(st => st.graph === graph)
 
-// The newest view of the place of a stream: of its name, or for a page with no name the view after its own (store.mjs).
-const newestOf = st => st.name != null ? reader().viewOf(st.graph, st.name) : reader().newestAfter(st.graph, st.view)
+// The newest view of the place of a stream: of its name, or for a page with no name the newest descendant of its view (store.mjs).
+const newestOf = st => st.name != null ? reader().viewOf(st.graph, st.name) : reader().newestDescendant(st.view)
 // The one event: at {to, newest}. The SSE id gives the place after the event, and whether it was the newest view: the browser
 // sends it again in Last-Event-ID when the stream opens again, and the place of the page comes from it (openPlace).
-function sendAt(st) {
-  st.newest = newestOf(st)
+// newest: the read that placed the stream (notify, openPlace, go), so that a commit of another session between two reads
+// cannot leave the stream behind: the next notify would see no change.
+function sendAt(st, newest = newestOf(st)) {
+  st.newest = newest
   const eid = `${st.name ?? ''}/${st.view}/${st.newest === st.view ? 1 : 0}`
   st.res.write(`id: ${eid}\ndata: ${JSON.stringify({ kind: 'at', to: { graph: st.graph, name: st.name, view: st.view }, newest: st.newest })}\n\n`)
 }
@@ -79,20 +82,21 @@ function placesOf(graph) {
   return [...rows.values()]
 }
 
-// The commits after the last one sent, of this session or of another one, can move a name of their graphs. The reader
-// connection sees the commits of every other connection in PRAGMA data_version, also those of this session: it is checked
-// each second while a page is open, and after each run. A stream of a name that was at the newest view goes to the new
-// one (NavPage.tla, SrvMove); every other stream of the graph gets the new newest view, so that its hint is right.
+// The commits after the last one sent, of this session or of another one, can move a name of their graphs, or make a view
+// of them. The reader connection sees the commits of every other connection in PRAGMA data_version, also those of this
+// session: it is checked each second while a page is open, and after each run. The move of a stream is SrvMove of
+// NavPage.tla, and of NavParent.tla for a stream with no name. Every other stream of the graph also gets the new newest
+// view, so that its hint is right.
 let watcher = null, sentSeq = null
 function notify() {
   if (sentSeq == null || !streams.size) return
   const log = reader().logSince(sentSeq), graphs = new Set()
-  for (const row of log.rows) for (const g of row.scopes) if (!g.startsWith('hom:')) graphs.add(g)
+  for (const row of log.rows) for (const g of [...row.scopes, ...row.views]) if (!g.startsWith('hom:')) graphs.add(g)
   for (const g of graphs) for (const st of streamsOf(g)) {
     const n = newestOf(st)
     if (n === st.newest) continue
-    if (st.name != null && st.view === st.newest && n != null) st.view = n
-    sendAt(st)
+    if (st.view === st.newest && n != null) st.view = n
+    sendAt(st, n)
   }
   sentSeq = log.seq
 }
@@ -166,17 +170,19 @@ function refuseBody(req, res, j) {
 // graph since then (the spike model of 0.9, LeiAnyGraph). The token gives every graph of the session, so this gives no access
 // that a typed URL does not give.
 const LEI = /^([A-Za-z0-9_-]{0,64})\/([1-9][0-9]{0,15})\/([01])$/
+// It gives [place, newest]: newest is undefined when openPlace did not read it, so that sendAt reads it.
 function openPlace(graph, place, header) {
   const m = LEI.exec(header ?? '')
-  if (!m || m[1] === 'v') return place
+  if (!m || m[1] === 'v') return [place, undefined]
   const view = Number(m[2])
   let v = null
   try { v = reader().view(view) } catch {}
-  if (v == null) return place
+  if (v == null) return [place, undefined]
   const at = { graph: v.graph, name: m[1] || null, view }
+  if (m[3] !== '1') return [at, undefined]
   // A page that was at the newest view goes to the newest view now: a reconnect replays no move (NavPage.tla, LeiAt).
-  if (m[3] === '1') at.view = newestOf(at) ?? view
-  return at
+  const newest = newestOf(at)
+  return [{ ...at, view: newest ?? view }, newest]
 }
 async function handle(req, res) {
   if (!running) { res.writeHead(404).end(); return }
@@ -209,10 +215,11 @@ async function handle(req, res) {
     res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(reader().drawView(view)))
   } else if (route === 'GET /events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', ...HEADERS })
-    const st = { ...openPlace(graph, { graph, name: pageName, view }, req.headers['last-event-id']), newest: null, res, vp: NO_VIEWPORT, vpAt: 0, ping: setInterval(() => res.write(': ping\n\n'), 15000) }
+    const [place, newest] = openPlace(graph, { graph, name: pageName, view }, req.headers['last-event-id'])
+    const st = { ...place, newest: null, res, vp: NO_VIEWPORT, vpAt: 0, ping: setInterval(() => res.write(': ping\n\n'), 15000) }
     streams.add(st)
     watchCommits()
-    sendAt(st)
+    sendAt(st, newest)
     req.on('close', () => { clearInterval(st.ping); streams.delete(st) })
   } else if (route === 'POST /viewport') {
     const j = await readJson(req, 1024)
@@ -463,11 +470,12 @@ function viewport(p) {
 // that is down is not counted. The camera stays: a page fits a view only at its first draw, and when it shows no node.
 function go(from, to) {
   const hit = selected(from), t = { ...to }
+  let newest
   if (t.view == null) {
-    t.view = reader().viewOf(t.graph, t.name)
+    t.view = newest = reader().viewOf(t.graph, t.name)
     if (t.view == null) throw new Error(`no view named ${t.name} in graph ${t.graph}`)
   } else ownView(t.graph, t.view)
-  for (const st of hit) { st.graph = t.graph; st.name = t.name; st.view = t.view; sendAt(st) }
+  for (const st of hit) { st.graph = t.graph; st.name = t.name; st.view = t.view; sendAt(st, newest) }
   return { pages: hit.length }
 }
 
@@ -519,11 +527,11 @@ async function run(code, lang) {
 
 // The version of the package, so that the MCP server and the plugin cannot disagree.
 const VERSION = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version
-const mcp = new Server({ name: 'quiver', version: VERSION }, { capabilities: { tools: {} } })
+const mcp = new Server({ name: 'quiver', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS })
 
 const TOOLS = [{
   name: 'run',
-  description: `Run eDSL code on the graphs of quiver (a property graph store with pages on the LAN). ${REFERENCE}`,
+  description: RUN_DESCRIPTION,
   inputSchema: {
     type: 'object',
     properties: {
@@ -533,8 +541,16 @@ const TOOLS = [{
     required: ['code'],
   },
 }, {
+  name: 'reference',
+  description: REFERENCE_DESCRIPTION,
+  inputSchema: {
+    type: 'object',
+    properties: { topic: { type: 'string', enum: NAMESPACES, description: `The namespace: ${NAMESPACE_LIST}.` } },
+    required: ['topic'],
+  },
+}, {
   name: 'view',
-  description: 'Give the URL of a page that shows a view of a graph: the view that a name points to (the page follows the name), or one view by its id. The first call starts the page server of this session.',
+  description: 'Give the URL of a page that shows a view of a graph: the view that a name points to (the page follows the name), or one view by its id (while the page is at the newest view, it follows the views that writes make from it). The first call starts the page server of this session.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -552,6 +568,10 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   try {
     if (req.params.name === 'view') return text(await view(req.params.arguments ?? {}))
+    if (req.params.name === 'reference') {
+      const topic = TOPICS.get((req.params.arguments ?? {}).topic)
+      return topic === undefined ? { ...text(`topic must be one of: ${NAMESPACES.join(', ')}`), isError: true } : text(topic)
+    }
     if (req.params.name === 'run') {
       const { code, lang = 'js' } = req.params.arguments ?? {}
       // A refused argument is a failed run too: the agent reads one shape for each failure.

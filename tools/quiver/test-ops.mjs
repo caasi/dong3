@@ -133,6 +133,28 @@ test('a write on a name makes a view of the newest version and moves the name; a
   done()
 })
 
+// A page with no name follows the newest descendant of its view (store.mjs, newestDescendant). A write on a ref makes a
+// child of the view of the ref, as a git commit on a branch or on a detached HEAD. view.make starts no chain, also with
+// from, and view.name moves a name with no new view, as git branch -f.
+test('a write on a name or an id makes a child of the view of the ref; view.make and view.name make none', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const v1 = s.task('show', () => ops['view.show']('G', 'main', ['a']))
+  const v2 = s.task('add', () => ops['view.add']('G', 'main', ['b']))
+  assert.equal(s.newestDescendant(v1), v2, 'a write on a name')
+  const d = s.task('detached', () => ops['view.place']('G', v1, [['a', 1, 1]]))
+  assert.equal(s.newestDescendant(v1), d, 'a write on an id: a fork')
+  assert.equal(s.newestDescendant(v2), v2, 'a sibling is not newer')
+  const r = s.task('refresh', () => ops['view.refresh']('G', d))
+  assert.equal(s.newestDescendant(d), r, 'view.refresh on an id')
+  const m = s.task('make', () => ops['view.make']('G', { from: r }))
+  assert.equal(s.newestDescendant(r), r, 'view.make with from is not a child')
+  s.task('name', () => ops['view.name']('G', 'main', m))
+  const n = s.task('look', () => ops['view.look']('G', 'main', { nodes: [{ id: 'a', radius: 2 }] }))
+  assert.deepEqual([s.newestDescendant(v2), s.newestDescendant(m)], [v2, n], 'view.name moves the branch: the next write is a child of m')
+  done()
+})
+
 test('view.drop removes a name, and an undo gives it back on a copy of its view; view.names() lists the names of all graphs', () => {
   const { s, ops, done } = fresh()
   s.task('g', () => { ops['g.addGraph']('G'); ops['g.addGraph']('H'); ops['g.addNodes']('G', [{ id: 'a' }]) })
@@ -376,12 +398,12 @@ test('a where value that is not a scalar is refused, and the error names no null
   done()
 })
 
-// Each param of each op in edsl.d.ts: the depth-aware split keeps a nested { a, b } as one param.
+// Each param of each op in edsl/: the depth-aware split keeps a nested { a, b } as one param.
 function declaredParams() {
-  const dts = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/edsl.d.ts'), 'utf8')
+  const dir = path.join(REPO, 'plugins/quiver/server/edsl')
   const out = new Map()
-  for (const [, ns, body] of dts.matchAll(/declare namespace (\w+) \{\n([\s\S]*?)\n\}/g))
-    for (const [, name, params] of body.matchAll(/function (\w+)\((.*)\): Op</g)) {
+  for (const ns of fs.readdirSync(dir).map(f => f.replace(/\.d\.ts$/, '')).filter(n => n !== 'types' && n !== 'run'))
+    for (const [, name, params] of fs.readFileSync(path.join(dir, `${ns}.d.ts`), 'utf8').matchAll(/function (\w+)\((.*)\): Op</g)) {
       const parts = []; let depth = 0, cur = ''
       for (const ch of params) {
         if ('{[(<'.includes(ch)) depth++
@@ -394,7 +416,7 @@ function declaredParams() {
   return out
 }
 
-test('each op has a shape for each param that edsl.d.ts declares, and the optional ones match', () => {
+test('each op has a shape for each param that edsl/ declares, and the optional ones match', () => {
   const { SHAPES } = ops_module
   const declared = declaredParams()
   assert.deepEqual([...Object.keys(SHAPES)].sort(), [...declared.keys()].sort())
@@ -449,7 +471,7 @@ test('a prop value that is an Option is refused: the store keeps values, not Opt
   done()
 })
 
-test('SHAPES and edsl.d.ts give each argument the same keys, optional keys and leaf types', async () => {
+test('SHAPES and edsl/ give each argument the same keys, optional keys and leaf types', async () => {
   // tsc compares them: for each object of a param, an assertion on keyof and on each optional key.
   const { compileTs } = await import(path.join(REPO, 'plugins/quiver/server/typecheck.mjs'))
   const lines = [], labels = []
@@ -476,7 +498,7 @@ test('SHAPES and edsl.d.ts give each argument the same keys, optional keys and l
   const code = `type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false\n${lines.join('\n')}`
   try { await compileTs(code) } catch (e) {
     const bad = [...e.message.matchAll(/line (\d+),/g)].map(m => labels[Number(m[1]) - 2])
-    assert.fail(`edsl.d.ts and SHAPES differ: ${bad.join('; ') || e.message}`)
+    assert.fail(`edsl/ and SHAPES differ: ${bad.join('; ') || e.message}`)
   }
 })
 

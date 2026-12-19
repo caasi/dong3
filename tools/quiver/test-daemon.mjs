@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const PLUGIN = path.join(REPO, 'plugins/quiver')
+const { NAMESPACES } = await import(path.join(PLUGIN, 'server/reference.mjs'))
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-test-'))
 const DATA = path.join(tmp, 'data'), TLS = path.join(tmp, 'tls')
 // The CA script of wingman: the test needs a CA, and quiver uses a CA that the user already has.
@@ -103,9 +104,11 @@ function session(data = DATA, extra = {}) {
   return {
     child, stderr: () => stderr,
     async init() {
-      await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
+      const r = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+      return r.result
     },
+    tools: async () => (await rpc('tools/list')).result.tools,
     call: async (name, args = {}) => (await rpc('tools/call', { name, arguments: args })).result,
     end: () => child.stdin.end(),
   }
@@ -118,8 +121,29 @@ async function test(name, fn) {
 }
 
 const a = session(), b = session()
-await a.init(); await b.init()
+const initA = await a.init(); await b.init()
 let urlA, urlB
+
+await test('the text of the server fits the limits of Claude Code, and the tool reference gives one namespace', async () => {
+  assert.ok(initA.instructions.length <= 4096, `instructions: ${initA.instructions.length}`)
+  const tools = await a.tools()
+  assert.deepEqual(['run', 'reference', 'view'].filter(n => !tools.some(t => t.name === n)), [])
+  for (const t of tools) assert.ok(t.description.length <= 4096, `${t.name}: ${t.description.length}`)
+  const paragraphs = { g: ['Graphs', 'Words', 'Homomorphisms', 'Undo', 'Stored data'], view: ['Views', 'Pages of a view', 'Looks', 'Warnings'], io: ['Files'], cam: ['Pages', 'Places', 'Camera'] }
+  for (const topic of NAMESPACES) {
+    const r = await a.call('reference', { topic })
+    assert.ok(!r.isError && r.content[0].text.includes(`declare namespace ${topic}`), topic)
+    const rules = r.content[0].text.split('\nRules:\n')[1].split('\n')
+    assert.deepEqual(rules.map(line => line.match(/^([A-Z][a-z ]+): \S/)?.[1]), paragraphs[topic], `${topic}: the paragraphs of its rules`)
+  }
+  assert.match(tools.find(t => t.name === 'run').description, /call the quiver tool reference/)
+  const rules = initA.instructions.split('\n- ').slice(1)
+  const markers = ['Start each write from the newest view', 'only when the user names its id', 'the result of the run has behind', 'tell the user which page', 'is behind with cam.go only when the user agrees', 'has warnings']
+  assert.ok(initA.instructions.split('\n')[0].includes('call it before the first run'))
+  assert.deepEqual(rules.map(rule => markers.filter(m => rule.includes(m))), markers.map(m => [m]), 'one agent rule for each marker, in this order')
+  const bad = await a.call('reference', { topic: 'x' })
+  assert.equal(bad.isError, true)
+})
 
 await test('idle until the first view call', async () => {
   await sleep(300)
@@ -343,7 +367,7 @@ await test('cam.fly refuses a zoom that is not a positive number, and an ms belo
     assert.ok(r.isError, `ms ${ms}`)
     assert.match(r.content[0].text, why)
   }
-  // The result has the same keys with or without a page (edsl.d.ts).
+  // The result has the same keys with or without a page (edsl/).
   assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('/g/no-page/main', { x: 0, y: 0, zoom: 1 })` })).content[0].text).result, { pages: 0 })
 })
 
@@ -389,7 +413,7 @@ await test('a read of a view that does not match its graph gives the data and wa
 let older, foreign  // an older view of g1 main, and a view of another graph (gy)
 const closeAll = async (...evs) => { for (const ev of evs) ev.req.destroy(); await sleep(200) }
 
-await test('a move of the name takes the streams of the name at the old view to the new view; the other streams stay and get the new newest view', async () => {
+await test('a move of the name takes the streams at the newest view to the new view, with a name or with none; the other streams stay and get the new newest view', async () => {
   const m0 = older = await newestOf('g1', 'main')
   await runOk(`yield* task('gy', function* () { yield g.addGraph('gy'); yield view.show('gy', 'main', []) })`)
   foreign = await newestOf('gy', 'main')
@@ -399,28 +423,34 @@ await test('a move of the name takes the streams of the name at the old view to 
   const m1 = await runOk(`return yield* task('r1', function* () { return yield view.refresh('g1', 'main') })`)
   await until('the move', () => atHead.ats().length === 2)
   // A page that the human left at m0 with Back: its stream opens at its URL.
-  const back = events(sub(placeUrl('g1', `main/:${m0}`), 'events'))
-  await until('its first event', () => back.ats().length)
+  const back = events(sub(placeUrl('g1', `main/:${m0}`), 'events')), aloneBack = events(sub(placeUrl('g1', `:${m0}`), 'events'))
+  await until('its first event', () => back.ats().length && aloneBack.ats().length)
   const m2 = await runOk(`return yield* task('r2', function* () { return yield view.refresh('g1', 'main') })`)
-  await until('the second move', () => atHead.ats().length === 3 && back.ats().length === 2 && alone.ats().length === 3)
+  await until('the second move', () => atHead.ats().length === 3 && back.ats().length === 2 && alone.ats().length === 3 && aloneBack.ats().length === 2)
   assert.deepEqual(atsOf(atHead), [['main', m0, m0], ['main', m1, m1], ['main', m2, m2]], 'the page at the newest view follows the name')
   assert.deepEqual(atHead.ats().map(e => e.id), [`main/${m0}/1`, `main/${m1}/1`, `main/${m2}/1`])
   assert.deepEqual(atsOf(back), [['main', m0, m1], ['main', m0, m2]], 'a page at an older view stays, and learns the newest view')
   assert.deepEqual(back.ats().map(e => e.id), [`main/${m0}/0`, `main/${m0}/0`])
-  assert.deepEqual(atsOf(alone), [[null, m0, m0], [null, m0, m1], [null, m0, m2]], 'a page with no name stays: its newest view is the view of the name that moved away from it')
+  assert.deepEqual(atsOf(alone), [[null, m0, m0], [null, m1, m1], [null, m2, m2]], 'a page with no name at the newest view follows: the write on the name makes a child of its view')
+  assert.deepEqual(alone.ats().map(e => e.id), [`/${m0}/1`, `/${m1}/1`, `/${m2}/1`])
+  assert.deepEqual(atsOf(aloneBack), [[null, m0, m1], [null, m0, m2]], 'a page with no name at an older view stays, and learns the newest view')
   assert.deepEqual(atsOf(gy), [['main', foreign, foreign]], 'a page of another graph gets nothing')
-  await closeAll(atHead, alone, gy, back)
+  await closeAll(atHead, alone, gy, back, aloneBack)
 })
 
-await test('a page follows the moves of another session', async () => {
+await test('a page follows the moves of another session, and a page with no name follows a task of it that only made a view', async () => {
   await runOk(`yield* task('gb', function* () { yield g.addGraph('gb'); yield view.name('gb', 'main', yield view.make('gb')) })`, b)
   const b0 = await newestOf('gb', 'main')
-  const ev = events(sub(placeUrl('gb', `main/:${b0}`), 'events'))
-  await until('the first event', () => ev.ats().length)
+  const ev = events(sub(placeUrl('gb', `main/:${b0}`), 'events')), alone = events(sub(placeUrl('gb', `:${b0}`), 'events'))
+  await until('the first events', () => ev.ats().length && alone.ats().length)
   const b1 = await runOk(`return yield* task('r', function* () { return yield view.refresh('gb', 'main') })`, b)
-  await until('the move of session b', () => ev.ats().length === 2)
+  await until('the move of session b', () => ev.ats().length === 2 && alone.ats().length === 2)
   assert.deepEqual(atsOf(ev), [['main', b0, b0], ['main', b1, b1]])
-  await closeAll(ev)
+  const d = await runOk(`return yield* task('detached', function* () { return yield view.refresh('gb', ${b1}) })`, b)
+  await until('the view of session b', () => alone.ats().length === 3)
+  assert.deepEqual(atsOf(alone), [[null, b0, b0], [null, b1, b1], [null, d, d]], 'the task changed no graph, and the watcher still finds its view')
+  assert.deepEqual(atsOf(ev), [['main', b0, b0], ['main', b1, b1]], 'the name did not move')
+  await closeAll(ev, alone)
 })
 
 await test('in one run, each commit moves the streams before the next op: a write, then view.pages, cam.go and cam.fly see the new view', async () => {
@@ -454,6 +484,8 @@ await test('a stream that opens again with a Last-Event-ID starts at its place, 
     [`main/${older}/1`, ['main', head, head], 'it was at the newest view: it goes to the newest view now, and no move is replayed'],
     [`main/${older}/0`, ['main', older, head], 'it was not: it stays at its view'],
     [`/${head}/1`, [null, head, head], 'a place with no name'],
+    [`/${older}/1`, [null, head, head], 'a place with no name that was at the newest view: it goes to the newest view after its view now'],
+    [`/${older}/0`, [null, older, head], 'a place with no name that was not: it stays at its view'],
     ['garbage', [null, older, head], 'a header that is not a place: the URL'],
     [`v/${older}/0`, [null, older, head], 'v is not a name'],
     [`main/${foreign}/1`, ['main', foreign, foreign], 'a view of another graph: a cam.go sent the page there, and the browser opens the stream again at its first URL'],
@@ -468,30 +500,58 @@ await test('a stream that opens again with a Last-Event-ID starts at its place, 
 
 await test('an undo moves the name to a copy of the older view, and a page at the newest view follows it', async () => {
   const before = await newestOf('g1', 'main')
-  const ev = events(sub(placeUrl('g1', `main/:${before}`), 'events'))
-  await until('the first event', () => ev.ats().length)
+  const ev = events(sub(placeUrl('g1', `main/:${before}`), 'events')), alone = events(sub(placeUrl('g1', `:${before}`), 'events'))
+  await until('the first event', () => ev.ats().length && alone.ats().length)
   const fresh = await runOk(`return yield* task('r3', function* () { return yield view.refresh('g1', 'main') })`)
   await runOk(`return yield g.undo('g1')`)
   const copy = await newestOf('g1', 'main')
-  await until('the undo', () => ev.ats().length === 3)
+  await until('the undo', () => ev.ats().length === 3 && alone.ats().length === 3)
   assert.ok(copy > fresh, `a new view id: ${copy}`)
   assert.deepEqual(atsOf(ev), [['main', before, before], ['main', fresh, fresh], ['main', copy, copy]])
+  assert.deepEqual(atsOf(alone), [[null, before, before], [null, fresh, fresh], [null, copy, copy]], 'a page with no name follows the undo too')
   const nodes = async id => JSON.parse((await request(sub(placeUrl('g1', `:${id}`), 'data'))).body).nodes
   assert.deepEqual(await nodes(copy), await nodes(before), 'the copy shows what the older view showed')
-  await closeAll(ev)
+  await closeAll(ev, alone)
 })
 
-await test('a drop of the name gives newest null to a page of the name and to a page of its view with no name', async () => {
+await test('a page with no name follows the newest descendant of its view: a sibling branch is not newer, and view.name does not take it', async () => {
+  await runOk(`yield* task('g2', function* () { yield g.addGraph('g2'); const w = yield view.show('g2', 'main', []); yield view.name('g2', 'other', w) })`)
+  const w0 = await newestOf('g2', 'main')
+  const alone = events(sub(placeUrl('g2', `:${w0}`), 'events'))
+  await until('the first event', () => alone.ats().length)
+  const o1 = await runOk(`return yield* task('o', function* () { return yield view.refresh('g2', 'other') })`)
+  await until('the write on other', () => alone.ats().length === 2)
+  const m1 = await runOk(`return yield* task('m', function* () { return yield view.refresh('g2', 'main') })`)
+  const late = events(sub(placeUrl('g2', `:${w0}`), 'events'))
+  await until('its first event', () => late.ats().length)
+  assert.deepEqual(atsOf(alone), [[null, w0, w0], [null, o1, o1]], 'it follows the child o1, and m1 on the other branch is not newer than o1')
+  assert.deepEqual(atsOf(late), [[null, w0, m1]], 'a page opened at w0 later: the newest descendant of w0')
+  const w2 = await runOk(`return yield* task('n', function* () { return yield view.make('g2') })`)
+  const shared = events(sub(placeUrl('g2', `:${w2}`), 'events'))
+  await until('its first event', () => shared.ats().length)
+  await runOk(`yield* task('name', function* () { yield view.name('g2', 'other', ${w2}) })`)
+  const d = await runOk(`return yield* task('detached', function* () { return yield view.refresh('g2', ${w2}) })`)
+  await until('the write on the id', () => shared.ats().length === 2)
+  assert.deepEqual(atsOf(shared), [[null, w2, w2], [null, d, d]], 'view.name gives no event; a write on the id makes a child')
+  await closeAll(alone, late, shared)
+})
+
+await test('a drop of the name gives newest null to a page of the name; a page of its view with no name stays at its view', async () => {
   await runOk(`yield* task('gd', function* () { yield g.addGraph('gd'); yield view.show('gd', 'main', []) })`)
   const d0 = await newestOf('gd', 'main')
   const named = events(sub(placeUrl('gd', `main/:${d0}`), 'events')), alone = events(sub(placeUrl('gd', `:${d0}`), 'events'))
   await until('the first events', () => named.ats().length && alone.ats().length)
   await runOk(`yield* task('drop', function* () { yield view.drop('gd', 'main') })`)
-  await until('the drop', () => named.ats().length === 2 && alone.ats().length === 2)
+  await until('the drop', () => named.ats().length === 2)
   assert.deepEqual(atsOf(named), [['main', d0, d0], ['main', d0, null]])
   assert.equal(named.ats()[1].id, `main/${d0}/0`)
-  assert.deepEqual(atsOf(alone), [[null, d0, d0], [null, d0, null]])
+  assert.deepEqual(atsOf(alone), [[null, d0, d0]], 'a drop does not change the chain: no event')
   assert.ok(await noView(placeUrl('gd', 'main')), 'the bare name of a dropped name: 404')
+  await runOk(`return yield g.undo('gd')`)
+  const copy = await newestOf('gd', 'main')
+  await until('the undo', () => named.ats().length === 3 && alone.ats().length === 2)
+  assert.deepEqual(atsOf(named), [['main', d0, d0], ['main', d0, null], ['main', d0, copy]], 'the page of the name stays, and its hint links to the copy')
+  assert.deepEqual(atsOf(alone), [[null, d0, d0], [null, copy, copy]], 'the copy is a child of the view where the name was dropped')
   await closeAll(named, alone)
 })
 
@@ -576,7 +636,7 @@ await test('cam.go sends the pages of a selector to a place, keeps their viewpor
   await until('the gos', () => p1.ats().length === 2 && p2.ats().length === 3 && p3.ats().length === 2)
   assert.deepEqual(atsOf(p1), [['main', head, head], ['other', head, older]])
   assert.deepEqual(atsOf(p2), [['main', older, head], ['main', head, head], ['other', head, older]])
-  assert.deepEqual(atsOf(p3), [[null, older, head], ['other', older, older]], 'main moved away from older last, so its newest view is the view of main, also while other is at older')
+  assert.deepEqual(atsOf(p3), [[null, older, head], ['other', older, older]], 'the writes on main made descendants of older, so its newest view is head, also while other is at older')
   assert.deepEqual(await runOk(`return yield cam.viewport('/g/g1/other/:${head}')`), { tag: 'some', value: box }, 'a go keeps the stream, so it keeps the viewport')
   for (const to of ['/g/g1/:999999', `/g/g1/:${foreign}`, `/g/g1/main/:${foreign}`, '/g/g1/nobody', `/g/g1/v/:${head}`, `/g/nograph/main`]) {
     const r = await a.call('run', { code: `return yield cam.go('/g/g1/main', ${JSON.stringify(to)})` })

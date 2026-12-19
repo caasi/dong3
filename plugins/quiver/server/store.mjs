@@ -23,6 +23,8 @@
 // positions, pinned to a version of its graph. A view never changes and is never removed. A view name of a
 // graph is a row like a node row, so a move of a name is a write of the graph, and undo moves it back: to a
 // copy of the older view, a new id (revert).
+// A view records its parent, as a git commit does (0.11, the Alloy model tools/quiver/alloy/parent.als): the view that
+// a write started from. A name is a branch name: a move with view.name or a drop does not change the chain.
 // The code keeps the three rules of the model: the ids of a view are nodes of its version, a name points
 // only to a view of its own graph, and the view exists when the name moves to it.
 import { DatabaseSync } from 'node:sqlite'
@@ -86,8 +88,10 @@ CREATE TABLE IF NOT EXISTS hom_edge (
   hom TEXT NOT NULL, from_id TEXT NOT NULL, to_id TEXT NOT NULL, v0 INTEGER NOT NULL, v1 INTEGER, CHECK (v1 IS NULL OR v0 < v1));
 CREATE UNIQUE INDEX IF NOT EXISTS hom_edge_head ON hom_edge(hom, from_id) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS hom_edge_v1 ON hom_edge(hom, v1);
--- A view: made by the commit "made", pinned to version "at" of its graph. Its rows never change.
-CREATE TABLE IF NOT EXISTS view (id INTEGER PRIMARY KEY AUTOINCREMENT, graph TEXT NOT NULL, at INTEGER NOT NULL, made INTEGER NOT NULL);
+-- A view: made by the commit "made", pinned to version "at" of its graph, from the view "parent". Its rows never change.
+CREATE TABLE IF NOT EXISTS view (id INTEGER PRIMARY KEY AUTOINCREMENT, graph TEXT NOT NULL, at INTEGER NOT NULL, made INTEGER NOT NULL,
+  parent INTEGER REFERENCES view(id));
+CREATE INDEX IF NOT EXISTS view_made ON view(made);
 CREATE TABLE IF NOT EXISTS view_node (view INTEGER NOT NULL REFERENCES view(id), id TEXT NOT NULL, x REAL, y REAL, PRIMARY KEY (view, id)) WITHOUT ROWID;
 -- The look of an edge of a view (0.7). An edge of a view comes from its version, so only an edge with a look has a row.
 CREATE TABLE IF NOT EXISTS view_edge (view INTEGER NOT NULL REFERENCES view(id), id TEXT NOT NULL, look TEXT NOT NULL, PRIMARY KEY (view, id)) WITHOUT ROWID;
@@ -223,6 +227,13 @@ function lookColumn(db) {
   try { db.exec('ALTER TABLE view_node ADD COLUMN look TEXT') } catch (e) { if (!/duplicate column/.test(e.message)) throw e }
 }
 
+// 0.11 adds the parent of a view, as lookColumn adds the look. A view of an older store has no parent.
+function parentColumn(db) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('view') WHERE name = 'parent'").get())
+    try { db.exec('ALTER TABLE view ADD COLUMN parent INTEGER REFERENCES view(id)') } catch (e) { if (!/duplicate column/.test(e.message)) throw e }
+  db.exec('CREATE INDEX IF NOT EXISTS view_parent ON view(parent) WHERE parent IS NOT NULL')
+}
+
 // owner: the session that opens the store. Each session has its own connection to the same file.
 // from: the file of a store of 0.2, copied once into a new file.
 // migrate: false for a connection that only reads (the pages): the migrations write, and their BEGIN IMMEDIATE
@@ -235,6 +246,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;')
     db.exec(SCHEMA)
     lookColumn(db)
+    parentColumn(db)
     if (migrate) {
       if (from) copyOld(db, from, owner)
       viewsFromPositions(db, owner)
@@ -573,6 +585,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   // version made, and copy the rows of version c - 1 that are not at the head.
   function revert(scope, c) {
     const [tables, id] = tablesOf(scope)
+    const heads = scope.startsWith('hom:') ? null : new Map(q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL').all(id).map(r => [r.name, r.view]))
     for (const [table, col] of tables) {
       q(`UPDATE ${table} SET v1 = ? WHERE ${col} = ? AND v1 IS NULL AND v0 >= ?`).run(v, id, c)
       const cols = COLS[table].join(', ')
@@ -580,13 +593,17 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     }
     // A page follows the newest id of its name, and a page at an older id shows the hint (#190). If an undo
     // gave a name its older id again, a page that the human left at that id would look new. So each name
-    // that the undo moves goes to a copy of its older view: only id and made are new, as in git revert.
-    if (scope.startsWith('hom:')) return
-    for (const r of q('SELECT rowid, view FROM vname WHERE graph = ? AND v0 = ? AND v1 IS NULL').all(id, v))
-      q('UPDATE vname SET view = ? WHERE rowid = ?').run(copyView(r.view), r.rowid)
+    // that the undo moves goes to a copy of its older view: only id and made are new, as in git revert. The parent of
+    // the copy is the head of the name that the undo ends, or for the undo of a drop, the view where the name was dropped.
+    if (!heads) return
+    for (const r of q('SELECT rowid, name, view FROM vname WHERE graph = ? AND v0 = ? AND v1 IS NULL').all(id, v))
+      q('UPDATE vname SET view = ? WHERE rowid = ?').run(copyView(r.view, heads.get(r.name) ?? r.view), r.rowid)
   }
-  function copyView(w) {
-    const copy = Number(q('INSERT INTO view (graph, at, made) SELECT graph, at, ? FROM view WHERE id = ?').run(v, w).lastInsertRowid)
+  // INSERT ... VALUES, not INSERT ... SELECT: with foreign keys on, the plan of an INSERT ... SELECT into view scans the
+  // tables that refer to view.
+  function copyView(w, parent) {
+    const { graph, at } = viewRow(w)
+    const copy = Number(q('INSERT INTO view (graph, at, made, parent) VALUES (?, ?, ?, ?)').run(graph, at, v, parent).lastInsertRowid)
     q('INSERT INTO view_node (view, id, x, y, look) SELECT ?, id, x, y, look FROM view_node WHERE view = ?').run(copy, w)
     q('INSERT INTO view_edge (view, id, look) SELECT ?, id, look FROM view_edge WHERE view = ?').run(copy, w)
     return copy
@@ -700,8 +717,9 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     // looks: [[node id, look]]. edges: [[edge id, look]], each an edge of the version with its two ends in
     // the view, else an error. carried: [[edge id, look]] from an older view: an edge that is not in this
     // view loses its look with no error, as a node that the newest version removed leaves a view.
+    // parent: the view of the same graph that the write started from (ops.mjs), or null.
     // A view claims nothing: no other session can change it.
-    makeView(graph, { ids, version, positions = [], looks = [], edges = [], carried = [] } = {}) {
+    makeView(graph, { ids, version, positions = [], looks = [], edges = [], carried = [], parent = null } = {}) {
       name('a graph id', graph)
       if (!open.length) throw new Error('a write must run in a task')
       if (version != null && (!Number.isInteger(version) || version < 1 || version > v)) throw new Error(`version must be an earlier version: ${JSON.stringify(version)}`)
@@ -741,7 +759,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       // As a hom: a task that did not write the graph yet pins the view to the head of the graph, a version
       // that g.history(graph) lists. The content is the same as at the version of this task.
       const pin = version ?? (written.has(graph) ? v : headOf(graph))
-      const id = Number(q('INSERT INTO view (graph, at, made) VALUES (?, ?, ?)').run(graph, pin, v).lastInsertRowid)
+      const id = Number(q('INSERT INTO view (graph, at, made, parent) VALUES (?, ?, ?, ?)').run(graph, pin, v, parent).lastInsertRowid)
       const ins = q('INSERT OR IGNORE INTO view_node (view, id, x, y, look) VALUES (?, ?, ?, ?, ?)')
       for (const n of ids) { const p = pos.get(n); ins.run(id, n, p?.[0] ?? null, p?.[1] ?? null, lookText(look.get(n) ?? [])) }
       const insEdge = q('INSERT INTO view_edge (view, id, look) VALUES (?, ?, ?)')
@@ -846,14 +864,11 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       const [w, a] = at(opts.version)
       return q(`SELECT view FROM vname WHERE graph = ? AND name = ? AND ${w}`).get(graph, nm, ...a)?.view ?? null
     },
-    // For a page of a view id with no name (#190): the newest view after view w. The name that moved away from w last
-    // gives its view now, or null when that name was dropped. No such move gives w. One statement, so one snapshot: a
-    // commit of another session cannot come between the move and the view of the name.
-    newestAfter(graph, w) {
-      name('a graph id', graph); viewId(w); flush()
-      const r = q(`SELECT (SELECT h.view FROM vname h WHERE h.graph = m.graph AND h.name = m.name AND h.v1 IS NULL) AS view
-        FROM vname m WHERE m.graph = ? AND m.view = ? AND m.v1 IS NOT NULL ORDER BY m.v1 DESC LIMIT 1`).get(graph, w)
-      return r ? r.view ?? null : w
+    // For a page of a view id with no name: the newest view that descends from view w, or w. A sibling branch is not newer.
+    newestDescendant(w) {
+      viewId(w); flush()
+      return q(`WITH RECURSIVE d(id) AS (SELECT ? UNION ALL SELECT c.id FROM view c INDEXED BY view_parent JOIN d ON c.parent = d.id)
+        SELECT max(id) AS id FROM d`).get(w).id
     },
     names: ofGraph(graph =>q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
     allNames: read(() => q('SELECT graph, name, view FROM vname WHERE v1 IS NULL ORDER BY graph, name').all().map(r => ({ graph: r.graph, name: r.name, view: r.view }))),
@@ -899,7 +914,10 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     // The commits after version "since", for the events of the pages. seq: the latest version.
     logSince: since => ({
       seq: q('SELECT coalesce(max(seq), 0) AS v FROM commits WHERE seq <> ?').get(notOpen()).v,
-      rows: q('SELECT seq, owner, scopes FROM commits WHERE seq > ? AND seq <> ? ORDER BY seq').all(since, notOpen()).map(r => ({ seq: r.seq, owner: r.owner, scopes: JSON.parse(r.scopes) })),
+      // views: the graphs of the views that the commit made. A task that only made views has no scope, and its views can
+      // be new descendants for a page with no name (newestDescendant).
+      rows: q(`SELECT seq, owner, scopes, (SELECT json_group_array(DISTINCT graph) FROM view WHERE made = c.seq) AS views
+        FROM commits c WHERE seq > ? AND seq <> ? ORDER BY seq`).all(since, notOpen()).map(r => ({ seq: r.seq, owner: r.owner, scopes: JSON.parse(r.scopes), views: JSON.parse(r.views) })),
     }),
     // The commits, oldest first: { version, name, undo?: the version that it takes back, undone }.
     history: read(target => {
