@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 import soundfile as sf
@@ -49,11 +49,26 @@ def joined(texts):
     return out
 
 
-def whole(raw):
+def glossary(header):
+    """The terms of the X-Wingman-Glossary header (percent-encoded JSON list of strings; backends.md). A header that does
+    not parse gives no terms and one log line: the request still runs, as if the header was not there."""
+    if not header:
+        return []
+    try:
+        terms = json.loads(unquote(header))
+        if isinstance(terms, list) and all(isinstance(t, str) for t in terms):
+            return [t for t in terms if t.strip()]
+    except ValueError:
+        pass
+    print("asr: the X-Wingman-Glossary header is not a JSON list of strings; no glossary for this request", flush=True)
+    return []
+
+
+def whole(raw, terms=()):
     audio, sr = sf.read(io.BytesIO(raw), dtype="float32")
     # One call stops at max_new_tokens on long audio: cut at quiet points.
     parts = [c for c, _ in split_audio_into_chunks(audio, sr, max_chunk_sec=30)] if len(audio) > 30 * sr else [audio]
-    return joined(asr.transcribe(audio=(p, sr), language=args.language)[0].text for p in parts)
+    return joined(asr.transcribe(audio=(p, sr), context=", ".join(terms), language=args.language)[0].text for p in parts)
 
 
 def sweeper():
@@ -66,14 +81,17 @@ def sweeper():
                 del streams[k]
 
 
-def step(what, sid, raw):
-    """One request of a stream. The caller holds the lock."""
+def step(what, sid, raw, terms=()):
+    """One request of a stream. The caller holds the lock. The terms go into the state when the stream starts."""
     if what == "cancel":
         streams.pop(sid, None)
         return None
     if what == "stream":
-        s = streams.setdefault(sid, {"state": asr.init_streaming_state(language=args.language, chunk_size_sec=args.chunk_sec),
-                                     "pieces": 0})
+        if sid not in streams:
+            streams[sid] = {"state": asr.init_streaming_state(context=", ".join(terms), language=args.language,
+                                                              chunk_size_sec=args.chunk_sec),
+                            "pieces": 0}
+        s = streams[sid]
         s["at"] = time.monotonic()
         s["pieces"] += 1
         asr.streaming_transcribe(pcm(raw), s["state"])
@@ -93,17 +111,18 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         what = u.path.strip("/")
+        terms = glossary(self.headers.get("X-Wingman-Glossary"))
         t0 = time.perf_counter()
         if what == "":
             with infer:
-                text = convert(whole(raw).strip())
+                text = convert(whole(raw, terms).strip())
             print(f"asr {(len(raw) - 44) / 2 / SR:.1f}s audio in {time.perf_counter() - t0:.2f}s: {text}", flush=True)
             return self.answer(200, "text/plain; charset=utf-8", text)
         sid = parse_qs(u.query).get("id", [""])[0]
         if what not in ("stream", "finish", "cancel") or not ID.fullmatch(sid):
             return self.answer(404)
         with infer:
-            out = step(what, sid, raw)
+            out = step(what, sid, raw, terms)
         if what == "cancel":
             return self.answer(204)
         if what == "stream":
