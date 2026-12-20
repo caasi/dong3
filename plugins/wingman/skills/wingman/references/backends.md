@@ -36,6 +36,7 @@ The configuration value `asr.url` is the full URL that wingman sends each uttera
 | `POST <asr_url>` | One utterance as a WAV file: 16 kHz, mono, 16-bit PCM | `200` with the text as `text/plain; charset=utf-8` |
 
 - Each request holds one complete utterance. The page cuts the utterances (by the energy of the signal, or by push-to-talk).
+- Optional header: `X-Wingman-Glossary`, on each ASR request, also on `/stream` and `/finish` of the streaming contract. Its value is a JSON list of strings, in the order that the README gives, encoded with `encodeURIComponent` (percent-encoding of the UTF-8 bytes). The list holds the words that the recognition must spell right. wingman sends no header when the list is empty. A backend can ignore the header: the contract does not need it. The header still counts toward the header limit of the HTTP server of the backend. A backend that uses it decodes the value (`urllib.parse.unquote`, then `json.loads`). Both reference backends use it.
 - Any status other than `200` is an error. The page shows the error.
 - An empty body in the response sends nothing to the session.
 
@@ -153,6 +154,7 @@ It keeps a Whisper-family model loaded with Hugging Face Transformers. Install `
 | `--device` | `cuda` (default), `mps` (Apple Silicon) or `cpu`. `mps` is not measured: if it fails, use `cpu`. On a CPU, recognition is slow. |
 | `--language` | Whisper language code, for example `en` or `zh`. Without it, the model detects the language. Detection on short clips can give the wrong language. |
 | `--opencc` | OpenCC conversion for the text, for example `s2twp` (Simplified Chinese to Taiwan Traditional Chinese) |
+| `--prompt-tokens` | The most tokens of the glossary that go to the model as a prompt (`prompt_ids`). Default `90`. `0` sends no prompt. The backend keeps the longest prefix of the list whose prompt is at most this long. The last words are cut first. The prompt and the text share the 448 decoder positions of Whisper. In a test on a 46-minute file (2026-11-04), a prompt of 90 tokens worked and a prompt of 205 tokens made Breeze-ASR-25 stop early. For an utterance longer than 30 s, when `condition_on_prev_tokens` is off, transformers decodes each 30 s segment with the prompt in front. `asr.py` does not set it, so the generation config of the model decides. It is off for Breeze-ASR-25. |
 
 ```bash
 python -I backends/asr.py --model openai/whisper-large-v3 --port 52148 --language en
@@ -176,6 +178,8 @@ It keeps Qwen3-ASR loaded with vLLM, and obeys the ASR contract and the streamin
 ```bash
 python -I backends/asr_qwen.py --model Qwen/Qwen3-ASR-1.7B --port 52148 --opencc s2twp
 ```
+
+The glossary goes to the model as its `context`, a text of the words with `, ` between them. A stream takes the glossary of its first piece.
 
 Each decode step of a stream decodes all the audio of the utterance so far again. So a step takes more time as the utterance gets longer. Measured on an RTX 4060 Ti (16 GB), with 1-second pieces of 5, 10 and 20 seconds of audio: a step took 215 ms on average and 395 ms at most. The process used 6.6 GB of GPU memory, next to 7.4 GB that another process held. vLLM refused to start next to that 7.4 GB with `--gpu-memory-utilization` 0.3 to 0.45 and its default batch settings. The backend therefore sets `max_num_batched_tokens` to 2048 and turns off CUDA graphs (`enforce_eager`). Which of these two settings is necessary was not measured.
 
