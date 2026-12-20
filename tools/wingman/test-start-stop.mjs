@@ -1008,9 +1008,46 @@ try {
   await until('the ASR is failed when its command does not start', () => readyOf(evN).at(-1)?.asr?.tag === 'failed', 5000)
   assert.ok(!(await r4.call('stop')).isError)
   evN.req.destroy()
+  await daemonGone('after the command that does not start')
+  // A venv whose python links to a removed Python: no spawn, and the note names the link and the version.
+  const lostVenv = path.join(tmp, 'lost-venv')
+  fs.mkdirSync(path.join(lostVenv, 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(lostVenv, 'pyvenv.cfg'), 'home = /usr/bin\nversion = 3.12.3\n')  // as python -m venv writes it
+  const lostPy = path.join(lostVenv, 'bin', 'python'), lostTarget = path.join(tmp, 'removed-python3.12')
+  fs.symlinkSync(lostTarget, lostPy)
+  fs.symlinkSync('python', path.join(lostVenv, 'bin', 'python3'))  // a chain: the note names its missing end
+  const lostCmd = [process.execPath, '-e', 'setTimeout(() => {}, 60000)', path.join(lostVenv, 'bin', 'python3')]
+  withCfg({ url: urlOf(asrPortG), command: lostCmd }, { url: urlOf(ttsPort) })
+  const r5 = session(path.join(tmp, 'proj-psi'), undefined, undefined, READY_ENV)
+  all.push(r5)
+  await r5.init()
+  const startLost = (await r5.call('start')).content[0].text
+  const [, idR5, tokR5] = URL_RE.exec(startLost)
+  const evV = sse(`${base}/${idR5}/events?t=${tokR5}`)
+  await until('the ASR is failed when an argument links to a missing file', () => readyOf(evV).at(-1)?.asr?.tag === 'failed', 5000)
+  const lostNote = `asr: wingman does not start the backend. ${path.join(lostVenv, 'bin', 'python3')} links to ${lostTarget}, which does not exist. It is the Python of the venv ${lostVenv}, which needs Python 3.12. Run \`uv python install 3.12\` and \`uv venv --allow-existing --managed-python --python 3.12 ${lostVenv}\``
+  assert.ok(startLost.includes(lostNote), `the start reply names the link, the version and the repair:\n${startLost}`)
+  assert.ok(!procs().some(p => p.args === lostCmd.join(' ')), 'no backend process with the broken link')
+  assert.ok(!(await r5.call('stop')).isError)
+  evV.req.destroy()
+  await daemonGone('after the broken link')
+  // The incident: the TTS backend never answers, so the ASR would wait 120 s for it. A broken link does not wait.
+  fs.writeFileSync(path.join(lostVenv, 'pyvenv.cfg'), 'home = /usr/bin\nversion_info = 3.12.3\n')  // as uv writes it
+  const ttsSilent = [process.execPath, '-e', 'setTimeout(() => {}, 60000)', 'silent-tts']
+  const directCmd = [process.execPath, '-e', 'setTimeout(() => {}, 60000)', lostPy]
+  withCfg({ url: urlOf(asrPortG), command: directCmd }, { url: urlOf(await freePort()), command: ttsSilent })
+  const r6 = session(path.join(tmp, 'proj-omega'), undefined, undefined, { ...READY_ENV, WINGMAN_TTS_FIRST_MS: '60000' })
+  all.push(r6)
+  await r6.init()
+  const waitFrom = Date.now()
+  const startWait = (await r6.call('start')).content[0].text
+  const directNote = lostNote.replace(`${path.join(lostVenv, 'bin', 'python3')} links`, `${lostPy} links`)
+  assert.ok(startWait.includes(directNote), `with a TTS backend that does not answer, the start reply still names the broken link:\n${startWait}`)
+  assert.ok(Date.now() - waitFrom < 15000, `the start reply does not wait for the TTS backend: ${Date.now() - waitFrom} ms`)
+  assert.ok(!(await r6.call('stop')).isError)
   fs.writeFileSync(cfgPath, cfgText)
   await daemonGone('after the ready tests')
-  console.log('ok: the ready state: in the register reply and in /events of a new page, off to starting to up, back to up soon after an end or a reload, failed for a backend that nobody restarts, failed after the give-up, failed for a command that does not start')
+  console.log('ok: the ready state: in the register reply and in /events of a new page, off to starting to up, back to up soon after an end or a reload, failed for a backend that nobody restarts, failed after the give-up, failed for a command that does not start, failed with no spawn for a venv whose python link is broken, and its note in the start reply also when the TTS backend does not answer')
 
   // Rule 15, the register race (Restart.tla with Regs = 1): a session that registers during the await of answers() in
   // the ensure of a restart timer. The ASR URL here goes to a server that accepts each connection and never answers,

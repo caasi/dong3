@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 13
+const DAEMON_VERSION = 14
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -220,6 +220,7 @@ const ensure = name => waits(name, async () => {
 async function waitsForTts() {
   const asr = commandLine('asr')
   if (!asr || !commandLine('tts')) return false
+  if (brokenLinks('asr').length) return false  // nothing will start: the note goes in the reply now, not after the wait
   if (procs().some(p => p.args === asr) || await answers(cfg.tts.url)) return false
   return !await answers(cfg.asr.url)  // last: an ASR URL that does not answer takes the timeout of answers()
 }
@@ -240,6 +241,40 @@ const ensureAsr = now => waits('asr', async () => {
   return `asr: starts when the TTS backend answers. Log: ${path.join(DATA, 'daemon.log')}`
 })
 
+// An argument of a backend command that is a link to a missing file, as a list of notes (empty: no such argument).
+// A system upgrade can remove the Python that a venv links to (Ubuntu 26.04 removed /usr/bin/python3.12). Then a
+// script that gets the python as an argument starts, fails at once, and the restarts hide the cause.
+// Synchronous, so that ensureNow() keeps the spawn in the step after its await.
+function missingLink(arg) {
+  if (!path.isAbsolute(arg) || fs.existsSync(arg)) return []
+  try { fs.readlinkSync(arg) } catch { return [] }  // not a link: spawn() reports a missing command
+  const venv = path.dirname(path.dirname(arg))
+  const note = `${arg} links to ${missingEnd(arg)}, which does not exist.`
+  const version = path.basename(arg).startsWith('python') ? venvVersion(venv) : { tag: 'none' }
+  if (version.tag === 'none') return [note]
+  return [note, `It is the Python of the venv ${venv}, which needs Python ${version.value}. Run \`uv python install ${version.value}\` and \`uv venv --allow-existing --managed-python --python ${version.value} ${venv}\` (README, "A venv lost its Python").`]
+}
+
+const brokenLinks = name => (cfg[name]?.command ?? []).map(expand).flatMap(missingLink)
+
+// The first missing file of a chain of links: a venv links python3 to python, and python to the Python.
+// The limit stops a loop of links.
+function missingEnd(link) {
+  let at = link
+  for (let hop = 0; hop < 40; hop++) {
+    try { at = path.resolve(path.dirname(at), fs.readlinkSync(at)) } catch { return at }
+  }
+  return at
+}
+
+// The minor version of the Python of a venv, from its pyvenv.cfg. none: the directory is not a venv.
+function venvVersion(venv) {
+  let text
+  try { text = fs.readFileSync(path.join(venv, 'pyvenv.cfg'), 'utf8') } catch { return { tag: 'none' } }
+  const m = /^version(?:_info)? = (\d+\.\d+)/m.exec(text)  // uv writes version_info, python -m venv writes version
+  return m ? { tag: 'some', value: m[1] } : { tag: 'none' }
+}
+
 // Everything after the await is synchronous, and spawn() returns only after the exec of the
 // child (measured: ps shows the new command line at once). So two sessions that register together
 // start a backend once, and the scan of the exit sees every backend that an ensure started.
@@ -259,6 +294,8 @@ async function ensureNow(name, owner) {
     return up ? null : `${name}: still loading (pid ${found.pid}).`
   }
   if (up) return null
+  const broken = brokenLinks(name)
+  if (broken.length) return `${name}: wingman does not start the backend. ${broken.join(' ')}`
   owner?.restarts.push(Date.now())  // rule 15: only a spawn by a restart timer counts
   const logPath = path.join(DATA, `${name}.log`), out = fs.openSync(logPath, 'a')
   const child = spawn(args[0], args.slice(1), { detached: true, stdio: ['ignore', out, out], cwd: DATA })
@@ -314,7 +351,11 @@ function restart(name, w) {
   // If they were counted, the daemon could give up after fewer than RESTARTS starts.
   setTimeout(async () => {
     while (reloading) await reloading  // rule 14
-    await counted(name, w).then(n => n && log(n), e => log(`${name}: ${e.message}`))
+    await counted(name, w).then(n => {
+      if (!n) return
+      log(n)
+      if (brokenLinks(name).length) for (const c of conns) if (c.registered) c.write(line({ note: n }))  // no session asked
+    }, e => log(`${name}: ${e.message}`))
     if (watched[name] === w) delete watched[name]  // nothing started or adopted: another program answers, or the exit began
   }, wait)
 }

@@ -189,6 +189,24 @@ node <plugin directory>/bin/wingman-daemon stop ~/.claude/plugins/data/wingman-c
 
 `stop` tells the daemon to exit. The daemon stops its backends, then exits. If a session still runs, that session starts a new daemon at once, which reads `config.json` again. If the daemon does not answer, `status` gives no process id. Then find the process with `ps` and end it with `kill`: on SIGTERM, the daemon also stops its backends.
 
+### A venv lost its Python
+
+The python of a venv is a link to a Python installation. A system upgrade can remove the system Python of a version, for example Ubuntu 26.04 removed `/usr/bin/python3.12`. Then the link points to a missing file. The daemon does not start a backend when an argument of its `command` is such a link. It tells each session the link and, for a venv, the Python version that the venv needs.
+
+Note: The check applies to each absolute argument of a `command`, not only to the python. An argument that is a link to a file that the backend makes when it starts also stops the start. A loop of links is also reported as a link to a missing file.
+
+The packages of a venv are built for one Python version, so give the venv a Python of the same version. Run these commands for each venv, with its directory in place of `<venv>` and its version in place of `3.12`:
+
+```bash
+uv python install 3.12
+uv venv --allow-existing --managed-python --python 3.12 <venv>
+<venv>/bin/python -c 'import sys; print(sys.prefix)'
+```
+
+`--allow-existing` keeps the installed packages. It changes the link of the python and the `home` line of `pyvenv.cfg`. The last command must print the venv directory. Then run `/wingman:reload` with no argument: it starts each backend that did not start.
+
+`/wingman:init` makes each venv with `uv venv --managed-python`, so that the venv links to a Python that uv installs. A system upgrade does not remove it.
+
 ## The page
 
 The page on a phone in portrait and in landscape, and on a computer. The messages are an example.
