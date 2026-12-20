@@ -250,6 +250,7 @@ The page on a phone in portrait and in landscape, and on a computer. The message
 | Keep the page on, with the phone in a bag | Select `LOCK`. To end the mode, hold `LOCK` for 1.5 seconds. |
 | Let a guest talk | Open `MENU`, then turn `CHECK` off. Do not use push-to-talk for the guest while `CHECK` is on: a push-to-talk utterance is never dropped, and 3 of the guest's in a row can teach the check the guest's voice as yours. |
 | Stop the voice of Claude from starting the microphone | Open `MENU`, then turn `HALF` on. |
+| Make the page hear a quiet voice | Open `MENU`, make sure that `AGC` is on, then move `THR` down. |
 | Give Claude a log, a link or a file | Select `PASTE`. Paste or drag it into the box, then tell Claude. |
 | Move the column to the other side (a phone in landscape) | Open `MENU`, then select `LEFT` or `RIGHT`. |
 | Start the page when it shows `TAP TO START` | Touch the page once. |
@@ -275,6 +276,7 @@ The session id in the meter shows what the page does. It blinks fast while the p
 - **Partial text.** With `asr.stream`, the words that are spoken now show as a dim line, and the line changes while you speak. The text can change: the ASR backend corrects its earlier guesses. When you stop, the final text replaces the line. Only the page gets the partial text: Claude gets only the final text. The speaker check comes after the end of the utterance, so the partial text of a video or a guest shows too. When the check finds that the voice is not yours, the final line is the dim line of the speaker check, and the session gets nothing. A page that connects again does not show partial text.
 - **MENU.** `MENU` opens a panel above the strip, or beside the column on a phone in landscape. A tap outside the panel or the Escape key closes it. The panel has:
   - `HALF` (half duplex): when on, the microphone is off while Claude speaks. Use it if the speaker output starts the microphone. The page keeps the setting. It is on by default on a touch screen.
+  - `AGC` (auto gain): when on, the browser sets the level of the microphone. A quiet computer microphone needs it. Turn it off if the page records sounds that are not speech. The page keeps the setting. It is on by default. A change opens the microphone again. Note: the page stops the old microphone before it opens the new one. If the browser then refuses the microphone (for example, another program uses it), the page shows an error line and has no microphone. Press `AGC` two times, or reload the page: one press also changes the setting.
   - `CHECK`: the speaker check, see above.
   - `THR`: a slider for the level of the microphone signal that counts as speech. Rooms and microphones are different, so tune it on each device.
   - `LEFT` and `RIGHT`: the side of the column, only on a phone in landscape.
@@ -296,6 +298,7 @@ The session id in the meter shows what the page does. It blinks fast while the p
   The file only grows, by about 150 bytes for each utterance. You can delete it at any time.
 - **Debug.** Without `&debug` in the URL, the log shows only the errors and the lines about what you did or what happened to your words: `(interrupted)`, `(LOCK ended: …)`, `(not your voice, …)` and `(Claude read the drop zone)`. Add `&debug` to the end of the URL to find a fault, for example why the speech stops. The page then also shows these small lines:
   - `mic on, ctx …`: the start of the sound, with the rate, the state and the latency of the output.
+  - `mic: agc …`: each time the page opens the microphone, the settings that the browser applied (`agc`, `echo`, `noise`), and the `AGC` value that the page asked for. A browser that does not give a setting shows `undefined`.
   - `(audio lost: <reason>, reconnecting)` and `(audio reconnected)`: the audio stream ended, failed, or got no data for 20 seconds, and the page connects again. `(events lost, reconnecting)` and `(events reconnected)` are the same for the message stream.
   - `(audio engine: …)`: the browser changes the state of the sound, for example to `suspended` or `interrupted`.
   - `(audio burst: …)`: a burst of speech had a problem. A burst ends after 10 seconds with no speech, or at a barge-in. The line gives the seconds of speech that the page received and that played to the end, the seconds that it dropped after a barge-in, each gap and its length in seconds, and each jump of the sound clock against the wall clock. "Not ended" is the length of the audio buffers that did not play to their end. After a barge-in, it is the speech that the barge-in cut, and a buffer that played in part counts with its whole length.

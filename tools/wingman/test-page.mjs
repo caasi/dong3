@@ -128,7 +128,7 @@ const audioContexts = []
 let es
 const ctx = {
   log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(),
-  talk: Object.assign(target(false), { parentNode: keyRow }), check: target(true), half: target(false), meter: Object.assign(el(), { before: x => beforeMeter.push(x) }), awake: target(false), sid: el(), sname: el(), lampasr: target(), lamptts: target(),
+  talk: Object.assign(target(false), { parentNode: keyRow }), check: target(true), half: target(false), agc: target(true), meter: Object.assign(el(), { before: x => beforeMeter.push(x) }), awake: target(false), sid: el(), sname: el(), lampasr: target(), lamptts: target(),
   menu: Object.assign(target(), { hidden: true }), menukey: target(false), pastekey: target(false), dropbox: Object.assign(target(), { hidden: true }),
   left: target(false), right: target(false), newest: Object.assign(target(), { hidden: true }),
   document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
@@ -573,6 +573,45 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   ctx.half.fire('click')
   assert.ok(ctx.half.getAttribute('aria-pressed') === 'true' && ctx.localStorage.half === '1', 'HALF turns on, and the page saves it')
   ctx.half.fire('click')
+  // AGC: on when nothing is saved; off is saved. With no mic open, a change takes no mic.
+  assert.equal(ctx.agc.getAttribute('aria-pressed'), 'true', 'AGC is on by default')
+  ctx.agc.fire('click')
+  assert.ok(ctx.agc.getAttribute('aria-pressed') === 'false' && ctx.localStorage.agc === '0', 'AGC turns off, and the page saves it')
+  ctx.agc.fire('click')
+  assert.equal(ctx.localStorage.agc, '1')
+  // AGC with a mic: a press stops the old track before it asks again, and asks with the new value. An answer that
+  // comes after the key changed again is dropped, and the page asks again, so the mic ends with the value of the key.
+  {
+    const calls = [], tracks = []
+    const stream = gain => { const t = { readyState: 'live', stop() { this.readyState = 'ended' }, getSettings: () => ({ autoGainControl: gain }) }
+      tracks.push(t); return { getTracks: () => [t], getAudioTracks: () => [t] } }
+    const old = stream(true), gum = ctx.navigator.mediaDevices.getUserMedia
+    ctx.navigator.mediaDevices.getUserMedia = c => new Promise(r => calls.push({ gain: c.audio.autoGainControl, old: old.getTracks()[0].readyState, r }))
+    ctx.__old = old
+    vm.runInContext('__page=[ctx,tap,mic]; ctx={createMediaStreamSource:()=>({connect(){},disconnect(){}})}; tap={}; mic=__old', ctx)
+    const answer = async (i, gain) => { calls[i].r(stream(gain)); await sleep(5) }
+    const micGain = () => vm.runInContext('mic', ctx).getAudioTracks()[0].getSettings().autoGainControl
+    ctx.agc.fire('click')
+    assert.deepEqual([calls.length, calls[0].gain, calls[0].old], [1, false, 'ended'], 'a press stops the old track, then asks for the mic with AGC off')
+    await answer(0, false)
+    assert.equal(micGain(), false, 'the page uses the new mic')
+    assert.ok(items.some(d => [d.textContent, ...(d.atAppend?.texts ?? [])].join(' ').includes('mic: agc false (asked false)')), 'with &debug, a line gives the applied and the asked AGC')
+    ctx.agc.fire('click'); ctx.agc.fire('click')  // on, then off, before the first answer
+    await answer(1, true)
+    assert.equal(calls.length, 4, 'an answer for a value that the key no longer shows makes the page ask again')
+    assert.equal(tracks.at(-1).readyState, 'ended', 'the page stops the mic of that answer')
+    await answer(2, false); await answer(3, false)
+    assert.deepEqual([micGain(), ctx.agc.getAttribute('aria-pressed')], [false, 'false'], 'the mic and the key agree')
+    vm.runInContext('mic=undefined; takeMic()', ctx)  // the first request, while the permission prompt is open
+    ctx.agc.fire('click')
+    assert.equal(calls.length, 5, 'without a mic, a press asks for nothing')
+    await answer(4, false)
+    assert.deepEqual([calls.length, calls[5]?.gain], [6, true], 'the open request asks again with the value of the key')
+    await answer(5, true)
+    assert.equal(micGain(), true)
+    vm.runInContext('[ctx,tap,mic]=__page', ctx); ctx.navigator.mediaDevices.getUserMedia = gum
+    console.log('ok: AGC takes the mic again with the value of the key, also after a double press and during the first request')
+  }
   ctx.menukey.fire('click')
   assert.ok(!ctx.menu.hidden && ctx.menukey.getAttribute('aria-expanded') === 'true', 'MENU opens the panel')
   win.keydown.forEach(f => f({ key: 'Escape', target: {}, preventDefault() {} }))
@@ -644,9 +683,9 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   console.log('ok: PTT is above the meter on a touch screen and in the row of keys with a mouse')
 
   // LOCK, keep the screen on (#116). The button acts on the release: a tap starts the mode, a release after HOLD_MS ends it.
-  const { awake, half, thr, paste, check, menukey, pastekey } = ctx
+  const { awake, half, agc, thr, paste, check, menukey, pastekey } = ctx
   // check: a touch in the bag must not turn the speaker check off either.
-  const controls = () => [talk.disabled, half.disabled, thr.disabled, check.disabled, menukey.disabled, pastekey.disabled, paste.readOnly]
+  const controls = () => [talk.disabled, half.disabled, agc.disabled, thr.disabled, check.disabled, menukey.disabled, pastekey.disabled, paste.readOnly]
   const on = () => awake.getAttribute('aria-pressed') === 'true'
   const down = (e = {}) => awake.fire('pointerdown', e), up = (e = {}) => awake.fire('pointerup', e)
   const press = async ms => { down(); await sleep(ms); up(); await sleep(20) }
@@ -659,7 +698,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.ok(!mode() && ctx.localStorage.ptt === '0', 'the mode turns push-to-talk off')
   assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
   assert.ok(on(), 'a tap starts the mode (aria-pressed)')
-  assert.deepEqual(controls(), [true, true, true, true, true, true, true], 'in the mode, the other controls are disabled')
+  assert.deepEqual(controls(), [true, true, true, true, true, true, true, true], 'in the mode, the other controls are disabled')
   // A short touch in the bag changes nothing. While the button is held, it shows the press (class holding).
   down()
   assert.ok(awake.classList.contains('holding'), 'a press in the mode shows the fill of the hold')
@@ -703,7 +742,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   up(); await sleep(20)
   assert.ok(!on() && wake.requests[1].released, 'the release after a long press ends the mode and releases the lock')
   assert.ok(!awake.classList.contains('holding'), 'the end of the mode removes the fill')
-  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'after the mode, the controls work again')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false, false], 'after the mode, the controls work again')
   await ktap()  // the mode turned push-to-talk off
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
   assert.ok(spaced, 'out of the mode, the PTT key and Space talk again')
@@ -731,7 +770,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   let errs2 = lines('error').length, q0 = quiet()
   await tap(); wake.requests.at(-1).lose(); await sleep(20)
   assert.ok(!on(), 'a lock lost while the page is visible ends the mode')
-  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'after a lost lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false, false], 'after a lost lock, the controls work')
   assert.equal(quiet(), q0 + 1, 'a lost lock is one quiet line')
   await tap()
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
@@ -761,13 +800,13 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   wake.fail = true
   await tap()
   assert.ok(lines('error').some(t => t.startsWith('LOCK: ')), 'a failed lock is an error line')
-  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'after a failed lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false, false], 'after a failed lock, the controls work')
   const realWake = ctx.navigator.wakeLock
   delete ctx.navigator.wakeLock
   const before = lines('error').length
   await tap()
   assert.equal(lines('error').length, before + 1, 'a browser without a wake lock: an error line')
-  assert.deepEqual(controls(), [false, false, false, false, false, false, false], 'without a wake lock, the controls work')
+  assert.deepEqual(controls(), [false, false, false, false, false, false, false, false], 'without a wake lock, the controls work')
   ctx.navigator.wakeLock = realWake
   console.log('ok: a failed or missing wake lock is an error line, and the controls stay')
 
