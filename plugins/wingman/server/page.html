@@ -542,7 +542,7 @@ async function takeMic(){
   mic?.getTracks().forEach(t=>t.stop()); src?.disconnect();
   mic=stream; src=ctx.createMediaStreamSource(stream); src.connect(tap);
   const set=stream.getAudioTracks()[0]?.getSettings?.()??{};
-  dbg(`mic: agc ${set.autoGainControl} (asked ${want}), echo ${set.echoCancellation}, noise ${set.noiseSuppression}`);
+  dbg(`mic: agc ${set.autoGainControl} (asked ${want}, supported ${agcOk}), echo ${set.echoCancellation}, noise ${set.noiseSuppression}`);
 }
 // Safari lets one tab capture at a time. The tab that lost the mic keeps a live but muted track,
 // and Safari does not unmute it when the tab is shown again: take the mic again.
@@ -584,8 +584,10 @@ function pressable(el,{down=()=>{},up,cancel=()=>{},capture=false}){
 // the page is visible, or a re-take that fails, ends the mode with a quiet line: an ALERT in a bag helps nobody.
 const HOLD_MS=1500;
 let lock=null, awakeOn=false, asking=false;
+// A browser that does not support the AGC constraint ignores it, so its AGC key stays disabled.
+const agcOk=navigator.mediaDevices?.getSupportedConstraints?.().autoGainControl===true;
 // Push-to-talk in the mode sends nothing (the mode stops Space and the PTT key), so the mode turns it off.
-const setAwake=on=>{ awakeOn=on; for(const b of [talk,pastekey,menukey,half,agc,check,thr,left,right]) b.disabled=on; paste.readOnly=on;
+const setAwake=on=>{ awakeOn=on; for(const b of [talk,pastekey,menukey,half,agc,check,thr,left,right]) b.disabled=on; agc.disabled||=!agcOk; paste.readOnly=on;
   if(on){ closeMenu(); if(pttOn) setPtt(false) }
   setOn(awake,on) };
 const dropLock=()=>{ const l=lock; lock=null; l?.release().catch(()=>{}) };
@@ -611,6 +613,7 @@ half.addEventListener('click',()=>{ setOn(half,!isOn(half)); localStorage.half=i
 // with it. A change takes the mic again, because the constraint applies when the mic opens. Stop the old track first:
 // while it is live, Chrome gives the new track the old processing.
 setOn(agc,localStorage.agc!=='0');
+if(!agcOk){ agc.disabled=true; agc.title='This browser does not support auto gain' }
 agc.addEventListener('click',()=>{ setOn(agc,!isOn(agc)); localStorage.agc=isOn(agc)?'1':'0'; if(!mic) return;
   mic.getTracks().forEach(t=>t.stop()); takeMic().catch(e=>add('error','mic: '+e)) });
 check.addEventListener('click',()=>setOn(check,!isOn(check)));
