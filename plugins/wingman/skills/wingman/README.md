@@ -103,6 +103,7 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 | `tls.ca` | The CA certificate. The page serves it at `/ca.pem`, and for a phone at `/ca.crt`. |
 | `asr.url`, `tts.url` | The URLs of the backends (see [references/backends.md](references/backends.md)) |
 | `asr.stream` | Optional. `{}`, or `{"piece_ms": <ms>}`: streaming ASR. While you speak, the page sends the audio in pieces of `piece_ms` (200 to 5000, default 1000), and shows the partial text. The ASR backend must also obey the streaming contract (see [references/backends.md](references/backends.md#streaming-asr-contract-optional)). Leave it out to send each utterance as one WAV. A page reads this key when it loads: after a change, reload the page. |
+| `asr.glossary` | Optional. A list of words that the speech recognition must spell right, for example `["wingman", "quiver"]`. Each word is a non-empty string. See [The glossary](#the-glossary-of-the-speech-recognition). |
 | `speaker.url` | Optional. The URL of the speaker check, which drops an utterance that is not your voice. Leave out `speaker` to send every utterance. The page shows the `CHECK` key in `MENU` only with this key. |
 | `tts.api` | Optional. `"openai"`: the TTS backend is a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`), and wingman talks to it directly. Its other keys (`tts.rate`, `tts.request`, `tts.ref_wav`, `tts.gain_db`, `tts.wait`, `tts.timeout`, `tts.warm_up`) are in [references/backends.md](references/backends.md). Leave it out for a backend that obeys the TTS contract. |
 | `tts.languages` | Optional. The languages that the TTS backend can speak, as a list, for example `["English"]`. `/wingman:reload` uses it when the backend does not list its languages (see `GET /voices` in [references/backends.md](references/backends.md)). |
@@ -111,6 +112,30 @@ The configuration is `config.json` in the plugin data directory. `/wingman:init`
 The wingman daemon starts each backend that has a `command`, if the backend does not answer and no process runs its command line. When the TTS backend has a `command` and does not answer yet, it starts the ASR backend after the TTS backend answers, or after 120 s (see `references/backends.md`). The backend runs apart from Claude Code. Its output is in `asr.log`, `tts.log` or `speaker.log` in the data directory. When the daemon exits, it stops each process that runs the command line of a backend. It does not stop a backend with a different command line.
 
 If a backend that the daemon started or uses ends by itself, the daemon starts it again after 2 seconds, then 10, then 30. After 5 restarts in 5 minutes, the daemon stops trying, and the page shows an error. The example TTS server (`examples/tts/tts.py`) ends itself with an error when its speech thread fails or its engine cannot work any more, so that the daemon can start it again.
+
+## The glossary of the speech recognition
+
+The glossary is a list of words, for example the names of your tools. wingman sends the list with each request to the ASR backend, in the header `X-Wingman-Glossary` (see [references/backends.md](references/backends.md#asr-contract)). A backend that uses the list can spell these words right. A backend that does not use it ignores the header.
+
+The list has three parts, in this order:
+
+1. The words of `asr.glossary` in `config.json`.
+2. The words that Claude added with the `glossary` tool in this session. Ask Claude to add or remove a word. A removed word also leaves the list when it comes from `config.json` or from the start.
+3. The words that `/wingman:start` gives: the names of the plugins of this session and their slash commands.
+
+A word is in the list once, at its first place. With no word in the list, wingman sends no header. A change of `asr.glossary` with `/wingman:reload` applies to the next request. The words that Claude added or removed stay. `/wingman:stop` forgets them: the next `/wingman:start` begins again from `config.json` and the start words.
+
+The order is the order for the cap of `backends/asr.py`: when the list is longer than the cap, the last words are cut (`--prompt-tokens` in [references/backends.md](references/backends.md#reference-asr-backend-backendsasrpy)). So the words of the start are cut first, and the words of `config.json` and of the `glossary` tool are cut last. Put a word in `asr.glossary` when it must stay in a long list.
+
+Known limits, from measurements:
+
+- The list can change the case of a word in the text, but it does not set it. With a Qwen3-ASR stream and a list in lowercase, one test gave `wingman` and `quiver`. A later test with the same list gave `Wingman`, `Quiver` and `Tsugu`, and in one session both `Review Loop` and `review loop`.
+- A word with a hyphen can come as two words. For `review-loop`, five utterances to Qwen3-ASR gave the two words each time, and the hyphen in none. When the speaker said "hyphen" or "dash", the text had that word, not `-`.
+- Python `http.server` answers `431` to a header line of more than 65,536 bytes. A request with `X-Wingman-Glossary` of 65,000 characters got `200`. A request with 65,600 characters got `431`. The ASR request then fails. A backend behind another server or a proxy can have a smaller limit, also when it does not use the list. Keep the list short.
+- With TEA-ASR-1.1 through `backends/asr_qwen.py`, the text of a stream can start with `language中文` when a glossary is given. The session then gets this text. On one sample, two runs each: a list of 118 characters and one of 585 characters gave it each time; a list of 97 characters and one of 2,547 characters did not. So the words of the list, not its length, seem to cause it. Qwen3-ASR-1.7B did not show it with any of these lists.
+- A word with the text of a special token of Whisper, for example `<|en|>` or `<|endoftext|>`, can make each request to `backends/asr.py` fail while the word is in the list. `asr.py` tokenizes longer and longer prefixes of the list until a prefix is longer than `--prompt-tokens`, and the processor refuses each prefix that has such a word (`ValueError`, transformers 4.57.6). Remove the word with the `glossary` tool or from `config.json`. `<en>` is accepted.
+- On one sample of 17 seconds, Breeze-ASR-25 wrote `wingman` already without a prompt, and the prompt changed no name.
+- A long list from the start, for example 104 plugin names and commands (2,547 characters), did not change the result on that sample. Qwen3-ASR-1.7B and TEA-ASR-1.1 wrote `wingman` right. A step of a stream took 134 to 165 ms on average, as without a list (141 to 173 ms). `backends/asr_qwen.py` sends the whole list. Lists longer than this were not measured.
 
 ## Calibrate a voice
 

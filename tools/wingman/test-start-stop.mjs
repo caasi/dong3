@@ -54,7 +54,7 @@ async function until(what, check, ms = 8000) {
 const FAKE = path.join(tmp, 'fake.mjs')
 fs.writeFileSync(FAKE, `
 import http from 'node:http'
-const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}, calls = [], streams = {}
+const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}, calls = [], streams = {}, glossaries = []
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
   // The streaming contract (#169): a stream id that ends in eeee fails each /stream; one that ends in dddd loses a piece;
@@ -62,6 +62,8 @@ const server = http.createServer((req, res) => {
   if (mode === 'asr') { const chunks = []; req.on('data', c => chunks.push(c)).on('end', () => {
     const b = Buffer.concat(chunks), id = u.searchParams.get('id') || ''
     if (u.pathname === '/calls') { res.end(JSON.stringify(calls)); return }
+    if (u.pathname === '/glossaries') { res.end(JSON.stringify(glossaries)); return }
+    glossaries.push([u.pathname, req.headers['x-wingman-glossary'] ?? null])
     if (u.pathname !== '/') calls.push([u.pathname.slice(1), id, b.length])
     if (u.pathname === '/stream') { if (id.endsWith('eeee')) { res.writeHead(500).end(); return } if (id.endsWith('ffff')) { res.writeHead(204).end(); return } const s = streams[id] ??= { n: 0 }; s.n++; res.end(id.endsWith('cccc') && s.n === 2 ? '' : ' part' + s.n + ' '); return }
     if (u.pathname === '/finish') { const n = streams[id]?.n ?? 0; delete streams[id]; res.end(JSON.stringify({ text: ' streamed ', pieces: id.endsWith('dddd') ? n - 1 : n })); return }
@@ -1218,6 +1220,57 @@ try {
   process.kill(watched2, 'SIGKILL')
   await until('the daemon watches the new backend: it starts it again with the new command', () => asrsOf(asrCmd2).length === 1 && asrsOf(asrCmd2)[0] !== watched2)
   console.log('ok: reload restarts only the backend whose command changed; a check changes nothing; the URL stays')
+
+  const glossaries = async () => (await (await fetch(`http://127.0.0.1:${asrPort}/glossaries`)).json())
+  const lastHeader = async () => { const g = await glossaries(); return g.at(-1) }
+  const decode = h => JSON.parse(decodeURIComponent(h))
+  const glossOn = (list, more = {}) => fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, language: 'Japanese', asr: { ...cfg.asr, command: asrCmd2, ...(list && { glossary: list }), ...more } }))
+  glossOn(null)
+  assert.ok(!(await d.call('reload', { apply: true })).isError)
+  const gl = session(path.join(tmp, 'proj-glossary'))
+  all.push(gl)
+  await gl.init()
+  const [, idG, tokG] = URL_RE.exec((await gl.call('start', { terms: [' wingman ', '/wingman:start', '', '   ', 'wingman', 7] })).content[0].text)
+  const whole = async () => assert.equal((await request(`${base}/${idG}/utt?t=${tokG}`, { method: 'POST', body: 'RIFF' })).status, 204)
+  await whole()
+  assert.deepEqual(await lastHeader(), ['/', encodeURIComponent(JSON.stringify(['wingman', '/wingman:start']))], 'start terms: trimmed, no empty, no duplicate')
+  assert.match((await lastHeader())[1], /^[\x21-\x7e]+$/, 'the header value is ASCII')
+  const gloss = (await gl.call('glossary')).content[0].text
+  assert.match(gloss, /^Glossary in use \(2\): wingman, \/wingman:start$/, 'no argument: the list in use')
+  glossOn(['quiver', '台北鼓動', 'wingman'])
+  assert.ok(!(await gl.call('reload', { apply: true })).isError)
+  await whole()
+  assert.deepEqual(decode((await lastHeader())[1]), ['quiver', '台北鼓動', 'wingman', '/wingman:start'], 'config terms first, then start terms; a term once')
+  assert.ok(!(await gl.call('glossary', { add: ['WinMan', ' Breeze '], remove: ['quiver'] })).isError)
+  await whole()
+  assert.deepEqual(decode((await lastHeader())[1]), ['台北鼓動', 'wingman', 'WinMan', 'Breeze', '/wingman:start'], 'the edits: session terms after config terms, before start terms')
+  const pieceG = (seq, more = '') => request(`${base}/${idG}/piece?t=${tokG}&id=aaaa0000aaaa0000&seq=${seq}${more}`, { method: 'POST', body: Buffer.alloc(9600) })
+  glossOn(['台北鼓動', ' wingman ', 'Qwen'], { stream: {} })
+  assert.ok(!(await gl.call('reload', { apply: true })).isError)
+  assert.equal((await pieceG(0)).status, 204)
+  assert.equal((await pieceG(1, '&last=1')).status, 204)
+  const sent = (await glossaries()).filter(([path]) => path === '/stream' || path === '/finish')
+  assert.deepEqual(sent.map(g => g[0]), ['/stream', '/finish'], 'the stream steps are in the record')
+  assert.ok(sent.every(g => g[1] !== null && decode(g[1]).join() === '台北鼓動,wingman,Qwen,WinMan,Breeze,/wingman:start'), 'each stream step carries the list: the new config terms, trimmed, and the session edits that the reload kept')
+  assert.ok(!(await gl.call('glossary', { add: ['quiver'], remove: ['WinMan', 'Breeze', '台北鼓動', 'wingman', 'Qwen', '/wingman:start'] })).isError)
+  assert.ok(!(await gl.call('glossary', { remove: ['quiver'] })).isError)
+  assert.equal((await gl.call('glossary')).content[0].text, 'The glossary is empty.')
+  await whole()
+  assert.equal((await lastHeader())[1], null, 'no header when the list is empty')
+  glossOn(['ok', '  ', 'x'])
+  assert.match((await gl.call('reload')).content[0].text, /is not valid: asr\.glossary is not an array of non-empty strings/, 'an empty string in asr.glossary')
+  glossOn('wingman')
+  assert.match((await gl.call('reload')).content[0].text, /is not valid: asr\.glossary is not an array of non-empty strings/, 'a string as asr.glossary')
+  const gs2 = session(path.join(tmp, 'proj-glossary-bad'))
+  all.push(gs2)
+  await gs2.init()
+  const glossRefused = await gs2.call('start')
+  assert.equal(glossRefused.isError, true, 'start refuses an asr.glossary that a reload refuses')
+  assert.match(glossRefused.content[0].text, /asr\.glossary is not an array of non-empty strings/)
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, language: 'Japanese', asr: { ...cfg.asr, command: asrCmd2 } }))
+  assert.ok(!(await gl.call('reload', { apply: true })).isError)
+  assert.ok(!(await gl.call('stop')).isError)
+  console.log('ok: the glossary: terms of the config, of the session and of start go in X-Wingman-Glossary on each ASR request; the tool changes the next request; a reload keeps the edits; none when empty; a bad asr.glossary is refused')
 
   // The race of the TLA+ model (tools/wingman/tla/Reload.tla, #125): during a reload, the watcher restarts the backend and a session
   // registers. The backend of the new config must run at the end, and the daemon must watch it.

@@ -18,6 +18,7 @@ The page records speech. A local ASR (automatic speech recognition) backend chan
 - If the user names a network for the page, for example `/wingman:start tailnet`, give it to the `start` tool as `on`.
 - Call the `stop` tool when the user asks to stop.
 - When the user asks for the URL or the QR code again, call the `qr` tool, as `/wingman:qr` says. Give `form` `"light"` when the user mentions the Claude app, and `"image"` when the user mentions Remote Control (also when the user mentions both).
+- When the user asks to add a word to the speech recognition, or to remove one, call the `glossary` tool with `add` or `remove`. It returns the list in use. The list goes to the ASR backend with each request. A backend that does not use it ignores it.
 - `/wingman:reload` applies a change of the configuration while wingman runs. Follow the command file: call the `reload` tool only through it.
 - Each session has its own page and token. Several sessions on one machine can run wingman at the same time.
 - The first start also starts the wingman daemon. The daemon holds the port for all sessions and starts the backends. It exits about 10 seconds after the last session stops, and stops the backends. `/wingman:stop` gives the command that stops it at once.
