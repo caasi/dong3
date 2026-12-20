@@ -75,7 +75,7 @@ The files stay in a folder of this session until `stop`. Read a file with your t
 
 The user can ask how to use the page: what a key does, what the meter or the session id shows, or why something does not work (no sound, `PTT` does nothing, `TAP TO START`). Then read the section "The page" of [README.md](README.md) (in this directory), and answer from it. "Common tasks" gives the steps; "Parts of the page" gives the reasons.
 
-- Use the names that the page shows: `PTT`, `LOCK`, `PASTE`, `MENU`, `HALF`, `CHECK`, `THR`, `LEFT`, `RIGHT`, `TAP TO START`.
+- Use the names that the page shows: `PTT`, `LOCK`, `PASTE`, `MENU`, `HALF`, `AGC`, `CHECK`, `THR`, `LEFT`, `RIGHT`, `TAP TO START`.
 - Give the steps for the task that the user asks about. Do not send the whole section.
 - In `speech`, say the steps in short sentences. Put the full steps in `text`.
 

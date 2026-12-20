@@ -291,6 +291,7 @@ hr{border:0;border-top:1px solid var(--line)}
 <div class=h id=hmic>MIC</div>
 <div class=row>
 <button type=button id=half aria-pressed=false title="Half duplex: the mic is off while Claude speaks">HALF</button>
+<button type=button id=agc aria-pressed=true title="Auto gain: the browser sets the level of the mic">AGC</button>
 <!-- Not saved: a reload turns the check on again, so it is not left off after a guest. -->
 <button type=button id=check aria-pressed=true title="Speaker check: turn it off for a guest"{{NOSPEAKER}}>CHECK</button>
 </div>
@@ -375,7 +376,7 @@ function ended(){ if(over) return;
   document.body.classList.remove('asleep');  // the TAP TO START layer would cover the stop line
   // readOnly, not disabled: text left in the drop zone stays selectable, and a dropped file does not open in the tab.
   // PASTE stays: it only opens that text.
-  for(const b of [talk,half,check,thr,awake,menukey,left,right]) b.disabled=true; paste.readOnly=true; paste.placeholder='';
+  for(const b of [talk,half,agc,check,thr,awake,menukey,left,right]) b.disabled=true; paste.readOnly=true; paste.placeholder='';
   pastekey.disabled=false;  // also after a stop in LOCK, which disabled it
   closeMenu(); talk.classList.remove('tx'); awakePress.reset(); dropLock(); awakeOn=false; setOn(awake,false);
  }
@@ -531,13 +532,17 @@ function streamFeed(samples){ if(STREAM.tag!=='on'||over) return;
 // An utterance that ends without its last piece (too short, a tap, a hidden tab): the server drops the stream.
 function streamDrop(s){ if(s===live) live=NONE; if(s.tag!=='some'||!s.n) return; s.ok=false;
   s.chain.catch(()=>{}).then(()=>fetch(`${q('piece')}&id=${s.id}&cancel=1`,{method:'POST'})).catch(()=>{}) }
-const AUDIO={audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:false,channelCount:1}};
+const audio=gain=>({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:gain,channelCount:1}});
 let src, tap;
 async function takeMic(){
-  const stream=await navigator.mediaDevices.getUserMedia(AUDIO);
+  const want=isOn(agc), stream=await navigator.mediaDevices.getUserMedia(audio(want));
   if(over){ stream.getTracks().forEach(t=>t.stop()); return }  // the session stopped while the permission prompt was open
+  // AGC changed while this request was open (a double press, a press during the permission prompt): ask again.
+  if(want!==isOn(agc)){ stream.getTracks().forEach(t=>t.stop()); return takeMic() }
   mic?.getTracks().forEach(t=>t.stop()); src?.disconnect();
   mic=stream; src=ctx.createMediaStreamSource(stream); src.connect(tap);
+  const set=stream.getAudioTracks()[0]?.getSettings?.()??{};
+  dbg(`mic: agc ${set.autoGainControl} (asked ${want}), echo ${set.echoCancellation}, noise ${set.noiseSuppression}`);
 }
 // Safari lets one tab capture at a time. The tab that lost the mic keeps a live but muted track,
 // and Safari does not unmute it when the tab is shown again: take the mic again.
@@ -580,7 +585,7 @@ function pressable(el,{down=()=>{},up,cancel=()=>{},capture=false}){
 const HOLD_MS=1500;
 let lock=null, awakeOn=false, asking=false;
 // Push-to-talk in the mode sends nothing (the mode stops Space and the PTT key), so the mode turns it off.
-const setAwake=on=>{ awakeOn=on; for(const b of [talk,pastekey,menukey,half,check,thr,left,right]) b.disabled=on; paste.readOnly=on;
+const setAwake=on=>{ awakeOn=on; for(const b of [talk,pastekey,menukey,half,agc,check,thr,left,right]) b.disabled=on; paste.readOnly=on;
   if(on){ closeMenu(); if(pttOn) setPtt(false) }
   setOn(awake,on) };
 const dropLock=()=>{ const l=lock; lock=null; l?.release().catch(()=>{}) };
@@ -602,6 +607,12 @@ const awakePress=pressable(awake,{
 // screen, where the speaker is next to the mic. CHECK: not saved, so a reload turns the speaker check on again after a guest.
 setOn(half,(localStorage.half??(matchMedia('(pointer:coarse)').matches?'1':'0'))==='1');
 half.addEventListener('click',()=>{ setOn(half,!isOn(half)); localStorage.half=isOn(half)?'1':'0' });
+// AGC: the auto gain of the browser. Saved; on by default. A quiet computer mic needs it; some devices are too sensitive
+// with it. A change takes the mic again, because the constraint applies when the mic opens. Stop the old track first:
+// while it is live, Chrome gives the new track the old processing.
+setOn(agc,localStorage.agc!=='0');
+agc.addEventListener('click',()=>{ setOn(agc,!isOn(agc)); localStorage.agc=isOn(agc)?'1':'0'; if(!mic) return;
+  mic.getTracks().forEach(t=>t.stop()); takeMic().catch(e=>add('error','mic: '+e)) });
 check.addEventListener('click',()=>setOn(check,!isOn(check)));
 // MENU: a panel in the strip. A tap outside it or Escape closes it.
 const openMenu=()=>{ menu.hidden=false; setOpen(menukey,true) }, closeMenu=()=>{ menu.hidden=true; setOpen(menukey,false) };
