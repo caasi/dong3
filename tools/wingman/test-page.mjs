@@ -133,7 +133,7 @@ const ctx = {
   left: target(false), right: target(false), newest: Object.assign(target(), { hidden: true }),
   document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
   location: { search: '?t=x&debug', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => coarse,
-  navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')) } },
+  navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')), getSupportedConstraints: () => ({ autoGainControl: true }) } },
   DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } close() {} },
   AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; destination = {}; resumes = 0
@@ -595,7 +595,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
     assert.deepEqual([calls.length, calls[0].gain, calls[0].old], [1, false, 'ended'], 'a press stops the old track, then asks for the mic with AGC off')
     await answer(0, false)
     assert.equal(micGain(), false, 'the page uses the new mic')
-    assert.ok(items.some(d => [d.textContent, ...(d.atAppend?.texts ?? [])].join(' ').includes('mic: agc false (asked false)')), 'with &debug, a line gives the applied and the asked AGC')
+    assert.ok(items.some(d => [d.textContent, ...(d.atAppend?.texts ?? [])].join(' ').includes('mic: agc false (asked false, supported true)')), 'with &debug, a line gives the applied and the asked AGC')
     ctx.agc.fire('click'); ctx.agc.fire('click')  // on, then off, before the first answer
     await answer(1, true)
     assert.equal(calls.length, 4, 'an answer for a value that the key no longer shows makes the page ask again')
@@ -611,6 +611,24 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
     assert.equal(micGain(), true)
     vm.runInContext('[ctx,tap,mic]=__page', ctx); ctx.navigator.mediaDevices.getUserMedia = gum
     console.log('ok: AGC takes the mic again with the value of the key, also after a double press and during the first request')
+  }
+  // A browser without the AGC constraint (navigator gives no autoGainControl): the key is disabled at load, and LOCK
+  // does not enable it when it ends. The test runs the code of the page for this part in a context of its own.
+  {
+    const cut = (from, to) => src.slice(src.indexOf(from), src.indexOf(to))
+    const code = cut('// A browser that does not support the AGC constraint', 'const dropLock') +
+      cut('// AGC: the auto gain of the browser', 'check.addEventListener')
+    const B = { navigator: { mediaDevices: { getSupportedConstraints: () => ({ echoCancellation: true }) } }, localStorage: {},
+      isOn: b => b.getAttribute('aria-pressed') === 'true', setOn: (b, on) => b.setAttribute('aria-pressed', on),
+      closeMenu() {}, setPtt() {}, pttOn: false, awakeOn: false, paste: {}, awake: target(false) }
+    for (const k of ['talk', 'pastekey', 'menukey', 'half', 'agc', 'check', 'thr', 'left', 'right']) B[k] = target(true)
+    vm.createContext(B)
+    vm.runInContext(code + ';globalThis.__setAwake=setAwake', B)
+    assert.ok(B.agc.disabled, 'without support, the AGC key is disabled at load')
+    assert.match(B.agc.title, /does not support/)
+    B.__setAwake(true); B.__setAwake(false)
+    assert.deepEqual([B.agc.disabled, B.half.disabled], [true, false], 'the end of LOCK enables the other keys, not AGC')
+    console.log('ok: a browser without the AGC constraint gets a disabled AGC key, also after LOCK')
   }
   ctx.menukey.fire('click')
   assert.ok(!ctx.menu.hidden && ctx.menukey.getAttribute('aria-expanded') === 'true', 'MENU opens the panel')
