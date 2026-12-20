@@ -124,10 +124,12 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
 3. **ASR.** Make the environment and download the model:
 
    ```bash
-   uv venv --python 3.12 <data>/asr-venv
+   uv venv --managed-python --python 3.12 <data>/asr-venv
    uv pip install --python <data>/asr-venv/bin/python torch transformers soundfile
    HF_HUB_DISABLE_UPDATE_CHECK=1 uvx --from 'huggingface_hub>=2' hf download <model id> --include "*.json" --include "*.txt" --include "model.safetensors" --include "model-*-of-*.safetensors" --local-dir <data>/models/<model name>
    ```
+
+   `--managed-python` links the venv to a Python that uv installs, not to the Python of the system. A system upgrade can remove the system Python of a version, and then every venv that links to it stops working.
 
    The command above has the Whisper files. Give one `--include` for each pattern of the **Files** column of the model in section 2, or for each pattern in the plan for a model outside the table.
 
@@ -138,7 +140,7 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
 
    ```bash
    git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git <data>/CosyVoice
-   uv venv --python 3.10 <data>/tts-venv
+   uv venv --managed-python --python 3.10 <data>/tts-venv
    uv pip install --python <data>/tts-venv/bin/python -r <data>/CosyVoice/requirements.txt
    HF_HUB_DISABLE_UPDATE_CHECK=1 uvx --from 'huggingface_hub>=2' hf download FunAudioLLM/Fun-CosyVoice3-0.5B-2512 --local-dir <data>/models/Fun-CosyVoice3-0.5B
    ```
@@ -148,7 +150,7 @@ Do each item. If a step fails, stop that item, read the error, and tell the user
    **Speaker check**, if it is in the plan:
 
    ```bash
-   uv venv --python 3.12 <data>/speaker-venv
+   uv venv --managed-python --python 3.12 <data>/speaker-venv
    uv pip install --python <data>/speaker-venv/bin/python numpy soundfile sherpa-onnx
    curl --location --fail --create-dirs --output <data>/models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx <the model URL above>
    ```
