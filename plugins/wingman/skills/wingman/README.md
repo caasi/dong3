@@ -19,6 +19,7 @@ The audio goes only to the backends that you configure. wingman sends no audio t
 - Node.js and npm on the machine that runs Claude Code.
 - For the setup: `openssl`, `git` and `uv`. `/wingman:init` tells you if one is missing.
 - A GPU is better for the backends. On a CPU, speech recognition is slow, and the speed of the TTS backend is not measured.
+- On Windows, run Claude Code and wingman in WSL2. See [Windows (WSL2)](#windows-wsl2).
 
 `/wingman:init` does the rest: the TLS certificate, the ASR and TTS backends, and the voice.
 
@@ -52,6 +53,23 @@ Run `/wingman:init`. Claude does the setup itself:
 All files go into the plugin data directory. For a marketplace install from `caasi-dong3`, it is `~/.claude/plugins/data/wingman-caasi-dong3/`. The only step that you do by hand: trust the CA certificate on the voice device. `/wingman:init` gives the steps for your device.
 
 Defaults: the ASR model is Breeze-ASR-25 for Taiwan Mandarin, and a general Whisper model for other languages. On a machine with no GPU, it is a smaller Whisper model. If you have no TTS server, the TTS server is the CosyVoice 3 example (`examples/tts/tts.py`). Its default voice is `asset/zero_shot_prompt.wav` from the CosyVoice repository. wingman includes no voice file, and any voice is possible: see [references/backends.md](references/backends.md).
+
+## Windows (WSL2)
+
+wingman runs in WSL2 as on Linux, with no change. It was tested in Ubuntu on WSL2, with mirrored networking, an NVIDIA GPU and Tailscale on Windows, and with an iPhone as the voice device.
+
+- **Networking.** Use mirrored networking: in `%UserProfile%\.wslconfig`, set `networkingMode=mirrored` in the `[wsl2]` section, then run `wsl --shutdown`. `wslinfo --networking-mode` shows the mode. WSL then has the LAN and Tailscale addresses of Windows, so `/wingman:init` finds them and puts them in the certificate. In the default NAT mode, WSL has an address of its own, and another device reaches the page only through a port proxy in Windows. That mode was not tested.
+- **Firewall.** The Hyper-V firewall blocks connections into WSL by default, so another device cannot open the page. In PowerShell as an administrator, allow the port of the page:
+
+  ```powershell
+  New-NetFirewallHyperVRule -Name "wingman-52146" -DisplayName "wingman 52146" -Direction Inbound -VMCreatorId "{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}" -Protocol TCP -LocalPorts 52146 -RemoteAddresses "192.168.0.0/16","100.64.0.0/10" -Action Allow
+  ```
+
+  The `VMCreatorId` is the fixed id of WSL. Change `-RemoteAddresses` to the range of your LAN; `100.64.0.0/10` is the Tailscale range. `Remove-NetFirewallHyperVRule -Name "wingman-52146"` removes the rule. A browser on the same PC was not tested.
+- **Tailscale.** Install it on Windows only. With mirrored networking, WSL uses it, and `/wingman:start tailnet` works.
+- **GPU.** Install the NVIDIA driver on Windows only. WSL gets the driver and `nvidia-smi` in `/usr/lib/wsl/lib`. The ASR and TTS backends install their own CUDA libraries with PyTorch.
+- **Disk.** WSL keeps its files in a virtual disk (`ext4.vhdx`), by default on drive C. `df` in WSL shows the size limit of that disk, not the free space of the drive: `df -h /mnt/c` shows the space of drive C. The virtual disk does not shrink when you delete files, so download only the model files that you use.
+- **Memory.** By default WSL gets half of the memory of Windows. A large model can then fill it while it loads, and WSL writes to its swap file on the disk.
 
 ## Update from 0.1.0
 
