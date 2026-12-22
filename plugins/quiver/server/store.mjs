@@ -27,6 +27,11 @@
 // a write started from. A name is a branch name: a move with view.name or a drop does not change the chain.
 // The code keeps the three rules of the model: the ids of a view are nodes of its version, a name points
 // only to a view of its own graph, and the view exists when the name moves to it.
+//
+// The sort of an edge (0.12, #167, the Alloy models tools/quiver/alloy/store.als and bc.als): an edge row is one
+// fact, directed or undirected. An undirected edge is between src and tgt: the two columns hold its two ends, in
+// the order that the write gave, and the order has no meaning. A hom keeps the sort, and the ends of an
+// undirected edge match in either order (brokenEdges).
 import { DatabaseSync } from 'node:sqlite'
 
 // A graph id and a hom id are path parts of a URL: no slash, no dot.
@@ -61,7 +66,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS pos_head ON pos(graph, id) WHERE v1 IS NULL;
 CREATE INDEX IF NOT EXISTS pos_v1 ON pos(graph, v1);
 CREATE TABLE IF NOT EXISTS edge (
   graph TEXT NOT NULL, id TEXT NOT NULL, v0 INTEGER NOT NULL, v1 INTEGER,
-  src TEXT NOT NULL, tgt TEXT NOT NULL, label TEXT, props TEXT NOT NULL DEFAULT '{}', CHECK (v1 IS NULL OR v0 < v1));
+  src TEXT NOT NULL, tgt TEXT NOT NULL, label TEXT, props TEXT NOT NULL DEFAULT '{}',
+  sort TEXT NOT NULL DEFAULT 'directed' CHECK (sort IN ('directed', 'undirected')), CHECK (v1 IS NULL OR v0 < v1));
 CREATE UNIQUE INDEX IF NOT EXISTS edge_head ON edge(graph, id) WHERE v1 IS NULL;
 -- Without these two, a removal reads every edge of the graph for each node (plan 024).
 CREATE INDEX IF NOT EXISTS edge_src_head ON edge(graph, src) WHERE v1 IS NULL;
@@ -113,7 +119,7 @@ const SCOPE_TABLES = {
 }
 const COLS = {
   graph: ['id'], node: ['graph', 'id', 'labels', 'props'], pos: ['graph', 'id', 'x', 'y'],
-  edge: ['graph', 'id', 'src', 'tgt', 'label', 'props'], hom: ['id', 'dom', 'dv', 'cod', 'cv'],
+  edge: ['graph', 'id', 'src', 'tgt', 'label', 'props', 'sort'], hom: ['id', 'dom', 'dv', 'cod', 'cv'],
   hom_node: ['hom', 'from_id', 'to_id'], hom_edge: ['hom', 'from_id', 'to_id'], vname: ['graph', 'name', 'view'],
 }
 const tablesOf = scope => scope.startsWith('hom:') ? [SCOPE_TABLES.hom, scope.slice(4)] : [SCOPE_TABLES.graph, scope]
@@ -196,7 +202,8 @@ function nullPropsRemoved(db, owner) {
     const graphs = db.prepare(`${NULLS} ORDER BY 1`).all().map(r => r.graph)
     if (graphs.length) {
       const v = Number(db.prepare('INSERT INTO commits (name, owner, scopes, base) VALUES (?, ?, ?, 1)').run('remove the null props of 0.4', owner.id, JSON.stringify(graphs)).lastInsertRowid)
-      for (const [t, cols] of [['node', ['graph', 'id', 'labels', 'props']], ['edge', ['graph', 'id', 'src', 'tgt', 'label', 'props']]]) {
+      for (const t of ['node', 'edge']) {
+        const cols = COLS[t]
         const rows = db.prepare(`SELECT rowid AS r, ${cols.join(', ')} FROM ${t} WHERE v1 IS NULL AND json_type(${t}.props) = 'object' AND EXISTS (SELECT 1 FROM json_each(${t}.props) j WHERE j.type = 'null')`).all()
         const end = db.prepare(`UPDATE ${t} SET v1 = ? WHERE rowid = ?`)
         const ins = db.prepare(`INSERT INTO ${t} (${cols.join(', ')}, v0) VALUES (${cols.map(() => '?').join(', ')}, ?)`)
@@ -234,6 +241,15 @@ function parentColumn(db) {
   db.exec('CREATE INDEX IF NOT EXISTS view_parent ON view(parent) WHERE parent IS NOT NULL')
 }
 
+// 0.12 adds the sort of an edge, as lookColumn adds the look. SQLite gives each row of an older store the
+// default, directed, and rewrites no row. An edge of a store of 0.2 (copyOld) gets the same default.
+// Known limit: a server of 0.11 that still runs on the store writes each edge as directed, also the copy of an
+// undirected edge that its undo or its setEdgeProps makes, and its hom check does not read the sort.
+function sortColumn(db) {
+  if (db.prepare("SELECT 1 FROM pragma_table_info('edge') WHERE name = 'sort'").get()) return
+  try { db.exec("ALTER TABLE edge ADD COLUMN sort TEXT NOT NULL DEFAULT 'directed' CHECK (sort IN ('directed', 'undirected'))") } catch (e) { if (!/duplicate column/.test(e.message)) throw e }
+}
+
 // owner: the session that opens the store. Each session has its own connection to the same file.
 // from: the file of a store of 0.2, copied once into a new file.
 // migrate: false for a connection that only reads (the pages): the migrations write, and their BEGIN IMMEDIATE
@@ -247,6 +263,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     db.exec(SCHEMA)
     lookColumn(db)
     parentColumn(db)
+    sortColumn(db)
     if (migrate) {
       if (from) copyOld(db, from, owner)
       viewsFromPositions(db, owner)
@@ -344,8 +361,8 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       graphExists(graph)
       mustBeNew('edge', graph, edges.map(e => e.id))
       mustExist('node', graph, edges.flatMap(e => [e.src, e.tgt]))
-      const ins = q('INSERT INTO edge (graph, id, v0, src, tgt, label, props) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      for (const e of edges) ins.run(graph, e.id, v, e.src, e.tgt, e.label, e.props)
+      const ins = q('INSERT INTO edge (graph, id, v0, src, tgt, label, props, sort) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      for (const e of edges) ins.run(graph, e.id, v, e.src, e.tgt, e.label, e.props, e.sort)
     },
     // A node goes with its edges and its position. Homs keep their pinned versions.
     removeNodes(graph, ids) {
@@ -612,7 +629,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   // --- reads
 
   // What is wrong with a hom, read on its pinned versions: map rows outside its graphs, and mapped edges
-  // whose ends do not map to the ends of their image.
+  // whose image has another sort, or whose ends do not map to the ends of their image.
   function problems(id) {
     const h = homOf(id), out = []
     for (const [t, side, g, ver, col] of [['node', 'domain', h.dom, h.dv, 'from_id'], ['node', 'codomain', h.cod, h.cv, 'to_id'], ['edge', 'domain', h.dom, h.dv, 'from_id'], ['edge', 'codomain', h.cod, h.cv, 'to_id']]) {
@@ -622,17 +639,21 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       if (bad.length) out.push(`hom ${id} maps ${t}s that are not in its ${side} ${g} (version ${ver}): ${bad.join(', ')}`)
     }
     const broken = brokenEdges(h)
-    if (broken.length) out.push(`hom ${id}: these mapped edges do not keep their ends: ${broken.join(', ')}`)
+    if (broken.length) out.push(`hom ${id}: these mapped edges do not go to an edge of their sort between the images of their ends: ${broken.join(', ')}`)
     return out
   }
-  // IS NOT, not <>: an end with no map row gives NULL (the Alloy model store.als, mappedEdgeHasMappedEnds).
+  // An edge is broken when its image has another sort, or when the images of its ends are not the ends of its
+  // image: in the same order, or for an undirected edge in either order (the Alloy model store.als, keeps).
+  // IS and IS NOT, not = and <>: an end with no map row gives NULL (store.als, mappedEdgeHasMappedEnds), and
+  // NOT (NULL = x) is NULL, which would pass.
   const brokenEdges = (h, [we, ae] = at(h.dv, 'e.'), [wf, af] = at(h.cv, 'f.')) => q(`
     SELECT he.from_id AS id FROM hom_edge he
     JOIN edge e ON e.graph = ? AND e.id = he.from_id AND ${we}
     JOIN edge f ON f.graph = ? AND f.id = he.to_id AND ${wf}
     LEFT JOIN hom_node ns ON ns.hom = he.hom AND ns.from_id = e.src AND ns.v1 IS NULL
     LEFT JOIN hom_node nt ON nt.hom = he.hom AND nt.from_id = e.tgt AND nt.v1 IS NULL
-    WHERE he.hom = ? AND he.v1 IS NULL AND (ns.to_id IS NOT f.src OR nt.to_id IS NOT f.tgt)
+    WHERE he.hom = ? AND he.v1 IS NULL AND (e.sort IS NOT f.sort OR NOT (
+      (ns.to_id IS f.src AND nt.to_id IS f.tgt) OR (e.sort = 'undirected' AND ns.to_id IS f.tgt AND nt.to_id IS f.src)))
     ORDER BY he.from_id`).all(h.dom, ...ae, h.cod, ...af, h.id).map(r => r.id)
 
   function checkHom(homId) {
@@ -675,7 +696,8 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     return [sql.map(x => ` AND ${x}`).join(''), args]
   }
   const nodeRow = r => ({ id: r.id, labels: JSON.parse(r.labels), props: JSON.parse(r.props) })
-  const edgeRow = r => ({ id: r.id, src: r.src, tgt: r.tgt, label: r.label, props: JSON.parse(r.props) })
+  // A directed edge has src and tgt, and an undirected edge has ends: the shape of the ends that addEdges takes.
+  const edgeRow = r => ({ id: r.id, ...(r.sort === 'undirected' ? { ends: [r.src, r.tgt] } : { src: r.src, tgt: r.tgt }), label: r.label, props: JSON.parse(r.props) })
   // Each read first runs the kept writes of the open task, so that it sees them.
   const read = fn => (...args) => { flush(); return fn(...args) }
   // The id comes from the code of the agent: without this check, an object gives a raw SQLite error.
@@ -697,7 +719,12 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     },
     addEdges(graph, edges) {
       writing(name('a graph id', graph))
-      keep('addEdges', graph, edges.map(e => ({ id: key('an edge id', e.id), src: key('a source', e.src), tgt: key('a target', e.tgt), label: e.label ?? null, props: JSON.stringify(e.props ?? {}) })))
+      // {id, src, tgt}: a directed edge. {id, ends: [a, b]}: an undirected edge between a and b.
+      keep('addEdges', graph, edges.map(e => {
+        const [src, tgt, sort] = e.ends == null ? [key('a source', e.src), key('a target', e.tgt), 'directed']
+          : [key('an end', e.ends[0]), key('an end', e.ends[1]), 'undirected']
+        return { id: key('an edge id', e.id), src, tgt, sort, label: e.label ?? null, props: JSON.stringify(e.props ?? {}) }
+      }))
     },
     removeNodes(graph, ids) { writing(name('a graph id', graph)); keep('removeNodes', graph, ids.map(id => key('a node id', id))) },
     removeEdges(graph, ids) { writing(name('a graph id', graph)); keep('removeEdges', graph, ids.map(id => key('an edge id', id))) },
@@ -800,14 +827,14 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     checkHom,
     graphs: read(() => q('SELECT id FROM graph WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id }))),
     nodes: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('node', opts); return q(`SELECT id, labels, props FROM node WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(nodeRow) }),
-    edges: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props FROM edge WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
+    edges: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props, sort FROM edge WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
     // Two indexed reads, not one with OR: an OR of src and tgt does not use the indexes (plan 024). INDEXED BY,
     // because the store runs no ANALYZE: without statistics SQLite picks edge_head and reads every head edge (#196).
     neighbors(graph, id, opts) {
       name('a graph id', graph); key('a node id', id)
       flush()
-      return q(`SELECT id, src, tgt, label, props FROM edge INDEXED BY edge_src_head WHERE graph = ? AND v1 IS NULL AND src = ?
-        UNION SELECT id, src, tgt, label, props FROM edge INDEXED BY edge_tgt_head WHERE graph = ? AND v1 IS NULL AND tgt = ? ORDER BY id LIMIT ? OFFSET ?`).all(graph, id, graph, id, ...page(opts)).map(edgeRow)
+      return q(`SELECT id, src, tgt, label, props, sort FROM edge INDEXED BY edge_src_head WHERE graph = ? AND v1 IS NULL AND src = ?
+        UNION SELECT id, src, tgt, label, props, sort FROM edge INDEXED BY edge_tgt_head WHERE graph = ? AND v1 IS NULL AND tgt = ? ORDER BY id LIMIT ? OFFSET ?`).all(graph, id, graph, id, ...page(opts)).map(edgeRow)
     },
     count: ofGraph((graph, opts = {}) => {
       const [v, va] = at(opts.version)
@@ -873,7 +900,8 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     names: ofGraph(graph =>q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
     allNames: read(() => q('SELECT graph, name, view FROM vname WHERE v1 IS NULL ORDER BY graph, name').all().map(r => ({ graph: r.graph, name: r.name, view: r.view }))),
     // For the page: the nodes of a view with their first label, position and look, and the edges of its version
-    // whose two ends are in the view, as two node indexes, with their looks. One read transaction for the reads.
+    // whose two ends are in the view, as two node indexes, with their looks and their sorts ('directed': from the
+    // first index to the second; 'undirected'). One read transaction for the reads.
     // warnings: the mismatch of the view and its version. The page draws what it can and shows the warnings.
     // check: false skips mismatch, and gives no warnings key: for a view that is drawn only to compare, as the
     // old view of a change. Do not cache the warnings of a view: another program can break it later.
@@ -887,7 +915,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         row = viewRow(w)
         const [wn, an] = at(row.at, 'n.'), [we, ae] = at(row.at, 'e.')
         nodes = q(`SELECT vn.id, n.labels, vn.x, vn.y, vn.look FROM view_node vn JOIN node n ON n.graph = ? AND n.id = vn.id AND ${wn} WHERE vn.view = ? ORDER BY vn.id`).all(row.graph, ...an, w)
-        edges = q(`SELECT e.id, e.src, e.tgt, e.label, ve.look FROM edge e LEFT JOIN view_edge ve ON ve.view = ? AND ve.id = e.id WHERE e.graph = ? AND ${we}
+        edges = q(`SELECT e.id, e.src, e.tgt, e.label, e.sort, ve.look FROM edge e LEFT JOIN view_edge ve ON ve.view = ? AND ve.id = e.id WHERE e.graph = ? AND ${we}
           AND e.src IN (SELECT id FROM view_node WHERE view = ?) AND e.tgt IN (SELECT id FROM view_node WHERE view = ?) ORDER BY e.id`).all(w, row.graph, ...ae, w, w)
       } finally { if (own) db.exec('COMMIT') }
       const index = new Map(nodes.map((n, i) => [n.id, i]))
@@ -896,7 +924,7 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
         nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y, lookRows(n.look)]),
         // An end in view_node that the version does not have is not drawn, so its edge is not either. mismatch
         // names that node in warnings. Else the page reads a node that is not there.
-        edges: edges.filter(e => index.has(e.src) && index.has(e.tgt)).map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id, lookRows(e.look)]),
+        edges: edges.filter(e => index.has(e.src) && index.has(e.tgt)).map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id, lookRows(e.look), e.sort]),
         ...check ? { warnings } : {},
       }
     },

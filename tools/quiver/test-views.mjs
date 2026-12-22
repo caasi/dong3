@@ -39,7 +39,7 @@ test('a view is a list of nodes with positions, and it shows the edges between i
   assert.deepEqual(s.viewNodes(v), [['a', 1, 2], ['b', null, null]])
   const d = s.drawView(v)
   assert.deepEqual(d.nodes, [['a', 'P', 1, 2, []], ['b', null, null, null, []]])
-  assert.deepEqual(d.edges, [[0, 1, null, 'ab', []]], 'only the edge whose two ends are in the view')
+  assert.deepEqual(d.edges, [[0, 1, null, 'ab', [], 'directed']], 'only the edge whose two ends are in the view')
   assert.equal(s.view(v).graph, 'G')
   assert.equal(s.view(v).nodes, 2)
   done()
@@ -59,7 +59,7 @@ test('a view stays the same after later writes to its graph', () => {
   const v = s.task('view', () => s.makeView('G', { ids: ['a', 'b'] }))
   s.task('change', () => { s.removeNodes('G', ['b']); s.addNodes('G', [{ id: 'd' }]) })
   assert.deepEqual(s.viewNodes(v).map(r => r[0]), ['a', 'b'])
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'ab', []]], 'the edge a -> b of its version')
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'ab', [], 'directed']], 'the edge a -> b of its version')
   done()
 })
 
@@ -78,7 +78,7 @@ test('the ids of a view are nodes of its version', () => {
   assert.throws(() => s.task('later', () => { s.addNodes('G', [{ id: 'd' }]); s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']) }), /view .* has nodes that its version does not have: "b"/)
   // A view made before the first write is pinned to the version before the task, which has b.
   const w = s.task('before', () => { const id = s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']); return id })
-  assert.deepEqual(s.drawView(w).edges, [[0, 1, null, 'ab', []]])
+  assert.deepEqual(s.drawView(w).edges, [[0, 1, null, 'ab', [], 'directed']])
   s.undo()
   assert.deepEqual(s.nodes('G').map(n => n.id), ['a', 'b', 'c'], 'the task rolled back')
   done()
@@ -182,7 +182,7 @@ test('a view can be pinned to an older version', () => {
   assert.throws(() => s.task('bad', () => s.makeView('G', { ids: ['c'] })), /no node "c"/)
   const v = s.task('old', () => s.makeView('G', { ids: ['b', 'c'], version: before }))
   assert.equal(s.view(v).version, before)
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'bc', []]])
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'bc', [], 'directed']])
   done()
 })
 
