@@ -896,6 +896,10 @@ test('the plans read a whole graph only as an outer loop, a list by its ids, and
     })
     into = neighbors
     s.neighbors('G', 'a')
+    // The reads of a selection and of the details of the page: each runs for a click.
+    s.inView(w, { nodes: ['a'], edges: ['e1'] })
+    s.nodeAt(w, 'a')
+    s.edgeAt(w, 'e1')
   } finally { DatabaseSync.prototype.prepare = prepare }
   assert.ok(db)
   assert.ok(neighbors.size > 0)
