@@ -374,7 +374,7 @@ Note: the session does not measure the load of the TTS server. An OpenAI-compati
 | `backends/speaker.py` | The reference speaker check |
 | `examples/tts/tts.py` | The example TTS server |
 | `examples/tts/engines/` | The engines of `examples/tts/tts.py`: `cosyvoice`, `bluemagpie`, `indextts`, `qwen3`, `openai-speech` |
-| `examples/tts/ttslib.py` | The resampler and the sentence split that the engines share |
+| `examples/tts/ttslib.py` | The resampler, the sentence split and the cut of a text into requests that the engines share |
 | `examples/tts/index-tts-platform.sh` | Starts the IndexTTS-2.5 server of index-tts-platform, with the streaming or the quality-segment profile |
 | `bin/wingman-tls` | Makes the local CA and the server certificate |
 | `bin/wingman-daemon` | Shows or stops the wingman daemon |
@@ -398,7 +398,7 @@ Note: the session does not measure the load of the TTS server. An OpenAI-compati
   - If the message stream reconnects while a recognition fails, the error line of the failure comes back with the conversation and plays no ALERT.
   - With `asr.stream`, if the request of the last piece of an utterance fails on the network, the page reports the utterance as lost, as for a WAV. If the server had received that piece, Claude gets the text anyway.
   - If one finger taps `PTT` while another finger selects `LOCK`, and the first finger lifts within 300 ms, push-to-talk turns on in the mode. The page then does not listen until the mode ends. Tap `PTT` after the mode ends.
-  - If a page goes away while `LOCK` is on (a closed tab, an empty battery, a reload), no notice tells Claude that the mode ended. Claude continues to speak each reply in full until the next message from a page.
+  - If a page goes away while `LOCK` is on (a closed tab, an empty battery, a reload), no notice tells Claude that the mode ended. Claude continues to follow the rules for `LOCK` until the next message from a page: no `progress` reply, and the short speech for a user who cannot see the page.
   - If you run `/wingman:stop` while `LOCK` is on, no notice tells Claude that the mode ended. After the next `/wingman:start` in the same Claude Code session, Claude still has `LOCK` on until the first message from the new page.
   - If the notice of a change of `LOCK` does not reach the server, the page does not send it again. Claude then has the state from before the change until your next utterance. For example, a reply about background work can be a `progress` reply while the phone is in a bag.
   - An utterance that you speak just before you select `LOCK`, or just before the mode ends, can reach Claude after the notice, with the state from before the change. The next message gives the correct state.
