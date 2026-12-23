@@ -57,12 +57,15 @@ function request(url, { method = 'GET', body: data } = {}) {
     }).on('error', reject).end(data)
   })
 }
-// A page's event stream: the parsed events so far, each with its SSE id (a string) when it has one.
+// A page's event stream: the parsed events so far, each with its SSE id (a string) when it has one. id is the place of the
+// SSE id, "<name>/<view>/<1 if newest>". raw is the whole SSE id, with the commit after it: a browser sends that one back.
 // lastId: the Last-Event-ID header that a browser sends when it opens the stream again after an error.
 function events(url, { lastId } = {}) {
   const parse = block => {
     const f = Object.fromEntries(block.split('\n').map(l => /^(id|data): (.*)$/.exec(l)).filter(Boolean).map(m => [m[1], m[2]]))
-    return f.data == null ? null : { ...JSON.parse(f.data), ...(f.id == null ? {} : { id: f.id }) }
+    if (f.data == null) return null
+    const e = { ...JSON.parse(f.data), ...(f.id == null ? {} : { id: f.id.replace(/^(.*\/[01])\/\d+$/, '$1') }) }
+    return Object.defineProperty(e, 'raw', { value: f.id, enumerable: false })
   }
   const ev = { text: '', all: () => ev.text.split('\n\n').slice(0, -1).map(parse).filter(Boolean) }
   ev.ats = () => ev.all().filter(e => e.kind === 'at')
@@ -503,6 +506,81 @@ await test('a move of the name takes the streams at the newest view to the new v
   await closeAll(atHead, alone, gy, back, aloneBack)
 })
 
+await test('a write on a name at an older view takes the streams of the name at that view, and no other stream', async () => {
+  const look = (at, color) => runOk(`return yield* task('look', function* () { return yield view.look(${JSON.stringify(at)}, { nodes: [{ id: 'a', color: '${color}' }] }) })`)
+  await runOk(`yield* task('gf', function* () { yield g.addGraph('/g/gf'); yield g.addNodes('/g/gf', [{ id: 'a' }]); yield view.show('/g/gf/main', ['a']) })`)
+  const f0 = await newestOf('gf', 'main'), f1 = await look('/g/gf/main', '#111'), f2 = await look('/g/gf/main', '#222')
+  const open = (seg, lastId) => events(sub(placeUrl('gf', seg), 'events'), { lastId })
+  const all = async (why, n, ...evs) => until(why, () => evs.every(ev => ev.ats().length === n))
+  const atHead = open(`main/:${f2}`), back = open(`main/:${f0}`), mid = open(`main/:${f1}`), alone = open(`:${f0}`)
+  await all('the first events', 1, atHead, back, mid, alone)
+  // As the human who pressed Back to f0 and said "start from here": the new view is a child of f0, and main moves to it.
+  const f3 = await look(`/g/gf/main/:${f0}`, '#333')
+  await all('the write from f0', 2, atHead, back, mid, alone)
+  assert.deepEqual(atsOf(back), [['main', f0, f2], ['main', f3, f3]], 'the page at the view that the write started from goes to the new view')
+  assert.deepEqual(atsOf(atHead), [['main', f2, f2], ['main', f2, f3]], 'the page at the newest view stays: the new view was not made from its view')
+  assert.deepEqual(atsOf(mid), [['main', f1, f2], ['main', f1, f3]], 'a page at another older view stays')
+  assert.deepEqual(atsOf(alone), [[null, f0, f2], [null, f0, f3]], 'a page with no name that was behind stays')
+  // One task makes two views: a child of f1, then a child of that child. The page at f1 goes to the last one.
+  const f5 = await runOk(`return yield* task('two', function* () { yield view.look('/g/gf/main/:${f1}', { nodes: [{ id: 'a', color: '#444' }] }); return yield view.layout('/g/gf/main') })`)
+  await all('the two writes from f1', 3, atHead, back, mid)
+  assert.deepEqual(atsOf(mid).at(-1), ['main', f5, f5], 'the page at f1 follows the chain of the views that the task made')
+  assert.deepEqual(atsOf(back).at(-1), ['main', f3, f5], 'the page at the newest view stays')
+  assert.deepEqual(atsOf(atHead).at(-1), ['main', f2, f5])
+  // view.name to a view that exists is not a write from a view: the page at the newest view goes with the name, as before.
+  await runOk(`yield* task('reset', function* () { yield view.name('/g/gf/main/:${f0}') })`)
+  await all('the move of the name', 4, atHead, back, mid)
+  assert.deepEqual(atsOf(mid).at(-1), ['main', f0, f0], 'the page at the newest view goes with the name')
+  assert.deepEqual(atsOf(back).at(-1), ['main', f3, f0])
+  assert.deepEqual(atsOf(atHead).at(-1), ['main', f2, f0])
+  // The name is at f0 now, an older view with a smaller id than f3. A write from f3 takes the page at f3, and the page
+  // at the newest view (f0) stays: the id of a view says nothing about the history of the name.
+  const f6 = await look(`/g/gf/main/:${f3}`, '#666')
+  await all('the write from f3', 5, atHead, back, mid)
+  assert.deepEqual(atsOf(back).at(-1), ['main', f6, f6], 'the page at f3, a view with a larger id than the newest view')
+  assert.deepEqual(atsOf(mid).at(-1), ['main', f0, f6], 'the page at the newest view stays')
+  // A write on a view with no name moves no name. view.name to that view later is a move of the name, not a write from
+  // f2: the page at the newest view goes with the name, and the page at f2 stays.
+  const f7 = await look(`/g/gf/:${f2}`, '#777')
+  await sleep(300)
+  assert.equal(atsOf(atHead).length, 5, 'no name moved')
+  await runOk(`yield* task('name', function* () { yield view.name('/g/gf/main/:${f7}') })`)
+  await all('the move of the name to f7', 6, atHead, back, mid)
+  assert.deepEqual(atsOf(back).at(-1), ['main', f7, f7], 'the page at the newest view goes with the name')
+  assert.deepEqual(atsOf(atHead).at(-1), ['main', f2, f7], 'the page at the parent of f7 stays: f7 existed before the move')
+  // A stream that opens again gets the same result as a stream that stayed open. Both pages lose their streams, a write
+  // from f2 moves the name, and each browser opens its stream again with the SSE id of its last event.
+  const [idHead, idBack] = [atHead, back].map(ev => ev.ats().at(-1).raw)
+  await closeAll(atHead, back)
+  const f8 = await look(`/g/gf/main/:${f2}`, '#888'), f9 = await look('/g/gf/main', '#999')
+  const againHead = open(`main/:${f2}`, idHead), againBack = open(`main/:${f7}`, idBack)
+  await all('the streams open again', 1, againHead, againBack)
+  assert.ok(f9 > f8)
+  assert.deepEqual(atsOf(againHead), [['main', f9, f9]], 'the page at f2, where the write started, is at the newest view')
+  assert.deepEqual(atsOf(againBack), [['main', f7, f9]], 'the page that was at the newest view stays: the new views were not made from its view')
+  // While a stream is closed, the name moves to a view that exists, and a write on the name follows in a second task.
+  // The page was at the newest view, so it goes with each move: the server applies the moves one at a time.
+  const idNewest = againHead.ats().at(-1).raw
+  await closeAll(againHead)
+  await runOk(`yield* task('reset', function* () { yield view.name('/g/gf/main/:${f0}') })`)
+  const fa = await look('/g/gf/main', '#aaa')
+  const third = open(`main/:${f9}`, idNewest)
+  await all('the stream opens a third time', 1, third)
+  assert.deepEqual(atsOf(third), [['main', fa, fa]], 'the page that was at the newest view went with the name to f0, and with the write to the new view')
+  await all('the two moves', 3, againBack)
+  assert.deepEqual(atsOf(againBack).at(-1), ['main', f7, fa], 'a page that was at no view of the moves stays')
+  // A name that was dropped: a write from the view of a page makes the name again and takes the page.
+  await runOk(`yield* task('drop', function* () { yield view.drop('/g/gf/main') })`)
+  await all('the drop', 2, third)
+  assert.deepEqual(atsOf(third).at(-1), ['main', fa, null])
+  const fb = await runOk(`return yield* task('again', function* () { return yield view.show('/g/gf/main/:${f7}', ['a']) })`)
+  await all('the name is made again', 3, third)
+  await all('the name is made again', 5, againBack)
+  assert.deepEqual(atsOf(againBack).at(-1), ['main', fb, fb], 'the page at f7 goes to the new view')
+  assert.deepEqual(atsOf(third).at(-1), ['main', fa, fb], 'the page at another view stays')
+  await closeAll(mid, alone, third, againBack)
+})
+
 await test('a page follows the moves of another session, and a page with no name follows a task of it that only made a view', async () => {
   await runOk(`yield* task('gb', function* () { yield g.addGraph('/g/gb'); yield view.name('/g/gb/main/:' + (yield view.make('/g/gb'))) })`, b)
   const b0 = await newestOf('gb', 'main')
@@ -543,17 +621,22 @@ await test('in one run, each commit moves the streams before the next op: a writ
   await closeAll(ev, back)
 })
 
-await test('a stream that opens again with a Last-Event-ID starts at its place, or at the newest view when it was at the newest view', async () => {
+await test('a stream that opens again with a Last-Event-ID starts at its place, and a page with no name at the newest view when it was at the newest view', async () => {
   const head = await newestOf('g1', 'main'), url = sub(placeUrl('g1', `:${older}`), 'events')
+  const first = events(url)
+  await until('the commit of an event', () => first.ats().length)
+  const now = first.ats()[0].raw.split('/').at(-1)
+  await closeAll(first)
   for (const [lastId, want, why] of [
-    [`main/${older}/1`, ['main', head, head], 'it was at the newest view: it goes to the newest view now, and no move is replayed'],
-    [`main/${older}/0`, ['main', older, head], 'it was not: it stays at its view'],
-    [`/${head}/1`, [null, head, head], 'a place with no name'],
-    [`/${older}/1`, [null, head, head], 'a place with no name that was at the newest view: it goes to the newest view after its view now'],
-    [`/${older}/0`, [null, older, head], 'a place with no name that was not: it stays at its view'],
+    [`main/${head}/1/${now}`, ['main', head, head], 'a page of a name, and no move since its commit: it stays'],
+    [`main/${older}/0/${now}`, ['main', older, head], 'a page of a name at an older view stays at its view'],
+    [`/${head}/1/${now}`, [null, head, head], 'a place with no name'],
+    [`/${older}/1/${now}`, [null, head, head], 'a place with no name that was at the newest view: it goes to the newest view after its view now'],
+    [`/${older}/0/${now}`, [null, older, head], 'a place with no name that was not: it stays at its view'],
     ['garbage', [null, older, head], 'a header that is not a place: the URL'],
-    [`v/${older}/0`, [null, older, head], 'v is not a name'],
-    [`main/${foreign}/1`, ['main', foreign, foreign], 'a view of another graph: a cam.go sent the page there, and the browser opens the stream again at its first URL'],
+    [`main/${head}/1`, [null, older, head], 'an id with no commit is not a place: the URL'],
+    [`v/${older}/0/${now}`, [null, older, head], 'v is not a name'],
+    [`main/${foreign}/1/${now}`, ['main', foreign, foreign], 'a view of another graph: a cam.go sent the page there, and the browser opens the stream again at its first URL'],
   ]) {
     const ev = events(url, { lastId })
     await until('the first event', () => ev.ats().length)
@@ -615,7 +698,7 @@ await test('a drop of the name gives newest null to a page of the name; a page o
   await runOk(`return yield g.undo('/g/gd')`)
   const copy = await newestOf('gd', 'main')
   await until('the undo', () => named.ats().length === 3 && alone.ats().length === 2)
-  assert.deepEqual(atsOf(named), [['main', d0, d0], ['main', d0, null], ['main', d0, copy]], 'the page of the name stays, and its hint links to the copy')
+  assert.deepEqual(atsOf(named), [['main', d0, d0], ['main', d0, null], ['main', copy, copy]], 'the undo made the copy from the view of the page: the page goes to the copy')
   assert.deepEqual(atsOf(alone), [[null, d0, d0], [null, copy, copy]], 'the copy is a child of the view where the name was dropped')
   await closeAll(named, alone)
 })
@@ -670,7 +753,8 @@ await test('cam.go sends a page to another graph: the page then follows the name
   await sleep(300)
   assert.deepEqual(atsOf(ev).slice(2), [['main', g1, g1]], 'a move of g1 does not reach it, a move of gy does')
   // The browser opens a dropped stream again at the URL that it first had, in g1, with the SSE id of the last event.
-  const lastId = ev.ats().at(-1).id
+  const lastId = ev.ats().at(-1).raw
+  assert.match(lastId, /^main\/\d+\/1\/\d+$/, 'the SSE id ends with the commit that the server had seen')
   await closeAll(ev)
   const again = events(url, { lastId })
   await until('its first event', () => again.ats().length)

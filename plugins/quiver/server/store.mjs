@@ -891,6 +891,27 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       const [w, a] = at(opts.version)
       return q(`SELECT view FROM vname WHERE graph = ? AND name = ? AND ${w}`).get(graph, nm, ...a)?.view ?? null
     },
+    // For a page of a name: the moves of the name that the commits after seq and up to upto made, oldest first. One commit makes at
+    // most one move of a name (nameView writes the net move). Each is one of:
+    //   { kind: 'from', view, from }: the commit that moved the name also made the view, from the view "from". A write
+    //     does this, and an undo (its copy). from is the first parent that this commit did not make.
+    //   { kind: 'head', view }: the name moved to a view that existed, or to a new view with no parent (view.make).
+    //   { kind: 'drop' }: the name was dropped.
+    // It reads made and parent, not the id of a view: a name can move to a view with a smaller id.
+    nameMoves(graph, nm, seq, upto) {
+      name('a graph id', graph); viewName(nm); flush()
+      const rows = q('SELECT view, v0, v1 FROM vname WHERE graph = ? AND name = ? AND (v0 > ? OR v1 > ?) AND v0 <= ? ORDER BY v0').all(graph, nm, seq, seq, upto)
+      const row = x => q('SELECT made, parent FROM view WHERE id = ?').get(x), out = []
+      for (const [i, r] of rows.entries()) {
+        if (r.v0 > seq) {
+          let from = null
+          for (let x = row(r.view); x.made === r.v0; x = row(from)) { from = x.parent; if (from == null) break }
+          out.push(from == null ? { kind: 'head', view: r.view } : { kind: 'from', view: r.view, from })
+        }
+        if (r.v1 != null && r.v1 <= upto && rows[i + 1]?.v0 !== r.v1) out.push({ kind: 'drop' })
+      }
+      return out
+    },
     // For a page of a view id with no name: the newest view that descends from view w, or w. A sibling branch is not newer.
     newestDescendant(w) {
       viewId(w); flush()

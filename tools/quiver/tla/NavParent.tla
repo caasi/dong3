@@ -64,7 +64,7 @@ Commit(p) ==
   /\ nv' = nv + 1 /\ par' = [par EXCEPT ![nv + 1] = p] /\ pend' = TRUE
   /\ UNCHANGED <<hist, pos, known, pc, url, lei, chan, reg, sid, snew, nh, ngo, ndrop, fol, gv>>
 
-\* notify in quiver.mjs: n = newestOf(st); skip when n = st.newest; a stream at st.newest goes to n; then sendAt.
+\* notify in quiver.mjs: n = newestAt(st, seq); skip when n = st.newest; a stream at st.newest goes to n; then sendAt.
 Notify ==
   /\ pend /\ pend' = FALSE
   /\ IF reg = "none" \/ NW(sid) = snew
