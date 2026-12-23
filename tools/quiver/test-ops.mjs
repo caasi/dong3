@@ -38,8 +38,8 @@ test('import CSV: nodes with a label column, edges with parallel edges and a sel
   fs.writeFileSync(path.join(dir, 'n.csv'), 'id,kind,name\na,Person,Ann\nb,Person,Bob\nc,City,Taipei\n')
   fs.writeFileSync(path.join(dir, 'e.csv'), 'from,to,type\na,b,KNOWS\na,b,KNOWS\nb,b,LIKES\na,c,LIVES_IN\n')
   await atask(s, 'import', async () => {
-    ops['g.addGraph']('G')
-    assert.deepEqual(await ops['io.importCsv']('G', { nodes: { path: path.join(dir, 'n.csv'), label: 'kind' }, edges: { path: path.join(dir, 'e.csv'), src: 'from', tgt: 'to', label: 'type' } }), { nodes: 3, edges: 4 })
+    ops['g.addGraph']('/g/G')
+    assert.deepEqual(await ops['io.importCsv']('/g/G', { nodes: { path: path.join(dir, 'n.csv'), label: 'kind' }, edges: { path: path.join(dir, 'e.csv'), src: 'from', tgt: 'to', label: 'type' } }), { nodes: 3, edges: 4 })
   })
   assert.deepEqual(s.nodes('G', { label: 'Person' }).map(n => n.id), ['a', 'b'])
   assert.deepEqual(s.nodes('G', { where: { name: 'Taipei' } }).map(n => n.id), ['c'])
@@ -74,8 +74,8 @@ function abc(s) { s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a
 test('view.layout makes a new view with positions, and keep holds placed nodes', () => {
   const { s, ops, done } = fresh()
   abc(s)
-  const v1 = s.task('v', () => ops['view.make']('G', { ids: ['a', 'b'], positions: [['a', 5, 5]] }))
-  const v2 = s.task('layout', () => ops['view.layout']('G', v1, { keep: true }))
+  const v1 = s.task('v', () => ops['view.make']('/g/G', { ids: ['a', 'b'], positions: [['a', 5, 5]] }))
+  const v2 = s.task('layout', () => ops['view.layout'](`/g/G/:${v1}`, { keep: true }))
   assert.notEqual(v2, v1)
   const pos = s.viewNodes(v2)
   assert.deepEqual(pos[0], ['a', 5, 5])
@@ -88,99 +88,137 @@ test('view.layout makes a new view with positions, and keep holds placed nodes',
 test('view.place makes a new view with some positions changed', () => {
   const { s, ops, done } = fresh()
   abc(s)
-  const v1 = s.task('v', () => ops['view.make']('G', { positions: [['a', 1, 1], ['b', 2, 2]] }))
-  const v2 = s.task('place', () => ops['view.place']('G', v1, [['b', 9, 9], ['c', 3, 3]]))
+  const v1 = s.task('v', () => ops['view.make']('/g/G', { positions: [['a', 1, 1], ['b', 2, 2]] }))
+  const v2 = s.task('place', () => ops['view.place'](`/g/G/:${v1}`, [['b', 9, 9], ['c', 3, 3]]))
   assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', 9, 9], ['c', 3, 3]])
-  assert.throws(() => s.task('bad', () => ops['view.place']('G', v1, [['zz', 1, 1]])), /position of node "zz", which is not in the view/)
+  assert.throws(() => s.task('bad', () => ops['view.place'](`/g/G/:${v1}`, [['zz', 1, 1]])), /position of node "zz", which is not in the view/)
   for (const bad of [[null, 5], [1, NaN], ['1', 2]]) {
     // A position that is not a number is refused by the shape, NaN by the store.
-    assert.throws(() => s.task('bad', () => ops['view.place']('G', v1, [['a', ...bad]])), /position of node "a" must be two finite numbers|at \[0\]\[[12]\] must be a number/)
+    assert.throws(() => s.task('bad', () => ops['view.place'](`/g/G/:${v1}`, [['a', ...bad]])), /position of node "a" must be two finite numbers|at \[0\]\[[12]\] must be a number/)
   }
   assert.deepEqual(s.viewNodes(v1)[0], ['a', 1, 1], 'a bad position does not remove the old one')
-  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place']('G', v1, bad)), /^Error: argument 3 of view\.place( at \[0\])? must be a list/)
+  for (const bad of ['a', [1], [['a']].concat(null)]) assert.throws(() => s.task('bad', () => ops['view.place'](`/g/G/:${v1}`, bad)), /^Error: argument 2 of view\.place( at \[0\])? must be a list/)
   done()
 })
 
 test('a write on a name makes a view of the newest version and moves the name; a write on an id keeps its version and moves no name', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }]) })
-  const v1 = s.task('show', () => ops['view.show']('G', 'tsai', ['a', 'b', 'a']))
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }]) })
+  const v1 = s.task('show', () => ops['view.show']('/g/G/tsai', ['a', 'b', 'a']))
   assert.equal(typeof v1, 'number')
-  assert.deepEqual(ops['view.of']('G', 'tsai'), some(v1))
-  assert.deepEqual(ops['view.nodes']('G', 'tsai'), [['a', none], ['b', none]])
-  const v2 = s.task('place', () => ops['view.place']('G', 'tsai', [['a', 1, 1]]))
-  const v3 = s.task('add', () => ops['view.add']('G', 'tsai', ['c', 'a']))
-  assert.deepEqual(ops['view.nodes']('G', 'tsai'), [['a', some({ x: 1, y: 1 })], ['b', none], ['c', none]])
+  assert.deepEqual(ops['view.of']('/g/G/tsai'), some(v1))
+  assert.deepEqual(ops['view.nodes']('/g/G/tsai'), [['a', none], ['b', none]])
+  const v2 = s.task('place', () => ops['view.place']('/g/G/tsai', [['a', 1, 1]]))
+  const v3 = s.task('add', () => ops['view.add']('/g/G/tsai', ['c', 'a']))
+  assert.deepEqual(ops['view.nodes']('/g/G/tsai'), [['a', some({ x: 1, y: 1 })], ['b', none], ['c', none]])
   // The newest version: b is gone, so the next write on the name leaves it out.
-  s.task('rm', () => ops['g.removeNodes']('G', ['b']))
+  s.task('rm', () => ops['g.removeNodes']('/g/G', ['b']))
   // b is gone from the newest version and still in the old view: its removal is not an error.
-  const v4 = s.task('remove', () => ops['view.remove']('G', 'tsai', ['c', 'b']))
-  assert.deepEqual(ops['view.nodes']('G', 'tsai'), [['a', some({ x: 1, y: 1 })]])
+  const v4 = s.task('remove', () => ops['view.remove']('/g/G/tsai', ['c', 'b']))
+  assert.deepEqual(ops['view.nodes']('/g/G/tsai'), [['a', some({ x: 1, y: 1 })]])
   // Pinned to the head of the graph when the view was made: the version of rm, which g.history lists.
-  assert.equal(ops['view.get']('G', 'tsai').version, s.history('G').find(c => c.name === 'rm').version)
+  assert.equal(ops['view.get']('/g/G/tsai').version, s.history('G').find(c => c.name === 'rm').version)
   // An id: the new view keeps the version of v3 (b is still there) and the name stays on v4.
-  const d = s.task('detached', () => ops['view.place']('G', v3, [['b', 2, 2]]))
+  const d = s.task('detached', () => ops['view.place'](`/g/G/:${v3}`, [['b', 2, 2]]))
   assert.equal(typeof d, 'number')
-  assert.equal(ops['view.get']('G', d).version, ops['view.get']('G', v3).version)
-  assert.deepEqual(ops['view.nodes']('G', d), [['a', some({ x: 1, y: 1 })], ['b', some({ x: 2, y: 2 })], ['c', none]])
-  assert.deepEqual(ops['view.of']('G', 'tsai'), some(v4))
+  assert.equal(ops['view.get'](`/g/G/:${d}`).version, ops['view.get'](`/g/G/:${v3}`).version)
+  assert.deepEqual(ops['view.nodes'](`/g/G/:${d}`), [['a', some({ x: 1, y: 1 })], ['b', some({ x: 2, y: 2 })], ['c', none]])
+  assert.deepEqual(ops['view.of']('/g/G/tsai'), some(v4))
   assert.ok(new Set([v1, v2, v3, v4, d]).size === 5)
-  assert.throws(() => s.task('typo', () => ops['view.remove']('G', 'tsai', ['zz'])), /node "zz" is not in the view/)
+  assert.throws(() => s.task('typo', () => ops['view.remove']('/g/G/tsai', ['zz'])), /node "zz" is not in the view/)
   for (const [op, ...a] of [['view.remove', ['a']], ['view.place', [['a', 1, 1]]], ['view.layout'], ['view.refresh'], ['view.get'], ['view.nodes']])
-    assert.throws(() => s.task('none', () => ops[op]('G', 'other', ...a)), /no view named other in graph G/, op)
-  s.task('h', () => ops['g.addGraph']('H'))
-  assert.throws(() => s.task('bad', () => ops['view.add']('H', v1, ['a'])), /view \d+ is a view of graph G, not of H/)
-  assert.throws(() => s.task('bad', () => ops['view.show']('G', 'tsai', ['zz'])), /no node "zz" in graph G/)
+    assert.throws(() => s.task('none', () => ops[op]('/g/G/other', ...a)), /no view named other in graph G/, op)
+  s.task('h', () => ops['g.addGraph']('/g/H'))
+  assert.throws(() => s.task('bad', () => ops['view.add'](`/g/H/:${v1}`, ['a'])), /view \d+ is a view of graph G, not of H/)
+  assert.throws(() => s.task('bad', () => ops['view.show']('/g/G/tsai', ['zz'])), /no node "zz" in graph G/)
   done()
 })
 
-// A page with no name follows the newest descendant of its view (store.mjs, newestDescendant). A write on a ref makes a
-// child of the view of the ref, as a git commit on a branch or on a detached HEAD. view.make starts no chain, also with
+// A page with no name follows the newest descendant of its view (store.mjs, newestDescendant). A write on a view path makes a
+// child of the view of the path, as a git commit on a branch or on a detached HEAD. view.make starts no chain, also with
 // from, and view.name moves a name with no new view, as git branch -f.
-test('a write on a name or an id makes a child of the view of the ref; view.make and view.name make none', () => {
+test('a write on a name or an id makes a child of the view of the path; view.make and view.name make none', () => {
   const { s, ops, done } = fresh()
   abc(s)
-  const v1 = s.task('show', () => ops['view.show']('G', 'main', ['a']))
-  const v2 = s.task('add', () => ops['view.add']('G', 'main', ['b']))
+  const v1 = s.task('show', () => ops['view.show']('/g/G/main', ['a']))
+  const v2 = s.task('add', () => ops['view.add']('/g/G/main', ['b']))
   assert.equal(s.newestDescendant(v1), v2, 'a write on a name')
-  const d = s.task('detached', () => ops['view.place']('G', v1, [['a', 1, 1]]))
+  const d = s.task('detached', () => ops['view.place'](`/g/G/:${v1}`, [['a', 1, 1]]))
   assert.equal(s.newestDescendant(v1), d, 'a write on an id: a fork')
   assert.equal(s.newestDescendant(v2), v2, 'a sibling is not newer')
-  const r = s.task('refresh', () => ops['view.refresh']('G', d))
+  const r = s.task('refresh', () => ops['view.refresh'](`/g/G/:${d}`))
   assert.equal(s.newestDescendant(d), r, 'view.refresh on an id')
-  const m = s.task('make', () => ops['view.make']('G', { from: r }))
+  const m = s.task('make', () => ops['view.make']('/g/G', { from: `/g/G/:${r}` }))
   assert.equal(s.newestDescendant(r), r, 'view.make with from is not a child')
-  s.task('name', () => ops['view.name']('G', 'main', m))
-  const n = s.task('look', () => ops['view.look']('G', 'main', { nodes: [{ id: 'a', radius: 2 }] }))
+  s.task('name', () => ops['view.name'](`/g/G/main/:${m}`))
+  const n = s.task('look', () => ops['view.look']('/g/G/main', { nodes: [{ id: 'a', radius: 2 }] }))
   assert.deepEqual([s.newestDescendant(v2), s.newestDescendant(m)], [v2, n], 'view.name moves the branch: the next write is a child of m')
+  done()
+})
+
+test('nameMoves gives each move of a name after a commit, and the view that a write made the new view from', () => {
+  const { s, ops, done } = fresh()
+  abc(s)
+  const seq = () => s.logSince(Infinity).seq, moves = (since, upto = seq()) => s.nameMoves('G', 'main', since, upto)
+  const s0 = seq()
+  const v1 = s.task('show', () => ops['view.show']('/g/G/main', ['a']))
+  assert.deepEqual(moves(s0), [{ kind: 'head', view: v1 }], 'a new name on a new view with no parent')
+  const s1 = seq()
+  const v2 = s.task('add', () => ops['view.add']('/g/G/main', ['b']))
+  assert.deepEqual(moves(s1), [{ kind: 'from', view: v2, from: v1 }], 'a write on the name: from the newest view')
+  const s2 = seq()
+  const d = s.task('detached', () => ops['view.place'](`/g/G/:${v1}`, [['a', 1, 1]]))
+  assert.deepEqual(moves(s2), [], 'a write on a view with no name moves no name')
+  s.task('name', () => ops['view.name'](`/g/G/main/:${d}`))
+  assert.deepEqual(moves(s2), [{ kind: 'head', view: d }], 'view.name to a view that an earlier commit made: not a write from its parent')
+  const s3 = seq()
+  s.task('reset', () => ops['view.name'](`/g/G/main/:${v1}`))
+  const w = s.task('from', () => ops['view.place'](`/g/G/main/:${v2}`, [['b', 2, 2]]))
+  assert.ok(v1 < v2 && v2 < w)
+  assert.deepEqual(moves(s3), [{ kind: 'head', view: v1 }, { kind: 'from', view: w, from: v2 }], 'each move, oldest first; a write from a view with a larger id than the newest view')
+  assert.deepEqual(moves(s3, s3 + 1), [{ kind: 'head', view: v1 }], 'only the moves up to a commit')
+  const s4 = seq()
+  const last = s.task('two', () => { ops['view.place'](`/g/G/main/:${v1}`, [['a', 3, 3]]); return ops['view.place']('/g/G/main', [['a', 4, 4]]) })
+  assert.deepEqual(moves(s4), [{ kind: 'from', view: last, from: v1 }], 'one task made two views: from the first view that the task did not make')
+  const s5 = seq()
+  s.task('both', () => { const x = ops['view.place'](`/g/G/:${v2}`, [['b', 5, 5]]); ops['view.name'](`/g/G/main/:${x}`) })
+  assert.deepEqual(moves(s5).map(m => [m.kind, m.from]), [['from', v2]], 'known limit: a task that makes a view and names it is a write from the parent')
+  const s6 = seq()
+  s.task('drop', () => ops['view.drop']('/g/G/main'))
+  assert.deepEqual(moves(s6), [{ kind: 'drop' }])
+  assert.deepEqual(moves(s5, s6), [{ kind: 'from', view: s.viewOf('G', 'main', { version: s6 }), from: v2 }], 'a drop after the last commit of the range is not in it')
+  const again = s.task('again', () => ops['view.show'](`/g/G/main/:${v2}`, ['a']))
+  assert.deepEqual(moves(s6), [{ kind: 'drop' }, { kind: 'from', view: again, from: v2 }], 'a write makes the name again')
+  assert.deepEqual(moves(seq()), [], 'no move after the last commit')
+  assert.deepEqual(s.nameMoves('G', 'other', 0, seq()), [], 'a name that never was')
   done()
 })
 
 test('view.drop removes a name, and an undo gives it back on a copy of its view; view.names() lists the names of all graphs', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addGraph']('H'); ops['g.addNodes']('G', [{ id: 'a' }]) })
-  const w = s.task('show', () => { ops['view.show']('H', 'main', []); return ops['view.show']('G', 'tsai', ['a']) })
-  const h = ops['view.of']('H', 'main').value
-  assert.deepEqual(ops['view.names'](), [{ graph: 'G', name: 'tsai', view: w }, { graph: 'H', name: 'main', view: h }])
-  s.task('drop', () => ops['view.drop']('G', 'tsai'))
-  assert.deepEqual(ops['view.of']('G', 'tsai'), none)
-  assert.deepEqual(ops['view.names']('G'), [])
-  assert.deepEqual(ops['view.get']('G', w).nodes, 1, 'the view stays')
-  assert.throws(() => s.task('again', () => ops['view.drop']('G', 'tsai')), /no view named tsai in graph G/)
-  ops['g.undo']('G')
-  const back = ops['view.of']('G', 'tsai').value
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addGraph']('/g/H'); ops['g.addNodes']('/g/G', [{ id: 'a' }]) })
+  const w = s.task('show', () => { ops['view.show']('/g/H/main', []); return ops['view.show']('/g/G/tsai', ['a']) })
+  const h = ops['view.of']('/g/H/main').value
+  assert.deepEqual(ops['view.names'](), [{ graph: 'G', name: 'tsai', view: w, path: '/g/G/tsai' }, { graph: 'H', name: 'main', view: h, path: '/g/H/main' }])
+  s.task('drop', () => ops['view.drop']('/g/G/tsai'))
+  assert.deepEqual(ops['view.of']('/g/G/tsai'), none)
+  assert.deepEqual(ops['view.names']('/g/G'), [])
+  assert.deepEqual(ops['view.get'](`/g/G/:${w}`).nodes, 1, 'the view stays')
+  assert.throws(() => s.task('again', () => ops['view.drop']('/g/G/tsai')), /no view named tsai in graph G/)
+  ops['g.undo']('/g/G')
+  const back = ops['view.of']('/g/G/tsai').value
   assert.ok(back > w, 'a new view id')
-  assert.deepEqual(ops['view.nodes']('G', back), ops['view.nodes']('G', w))
+  assert.deepEqual(ops['view.nodes'](`/g/G/:${back}`), ops['view.nodes'](`/g/G/:${w}`))
   // In one task, the moves apply in order: a name that the task made can be removed, and a second removal fails.
-  s.task('made and removed', () => { ops['view.show']('G', 'tmp', ['a']); ops['view.drop']('G', 'tmp') })
-  assert.deepEqual(ops['view.of']('G', 'tmp'), none)
-  s.task('named and removed', () => { ops['view.name']('G', 'tmp', w); ops['view.drop']('G', 'tmp') })
-  assert.deepEqual(ops['view.of']('G', 'tmp'), none)
-  assert.throws(() => s.task('twice', () => { ops['view.name']('G', 'tmp', w); ops['view.drop']('G', 'tmp'); ops['view.drop']('G', 'tmp') }), /no view named tmp in graph G/)
+  s.task('made and removed', () => { ops['view.show']('/g/G/tmp', ['a']); ops['view.drop']('/g/G/tmp') })
+  assert.deepEqual(ops['view.of']('/g/G/tmp'), none)
+  s.task('named and removed', () => { ops['view.name'](`/g/G/tmp/:${w}`); ops['view.drop']('/g/G/tmp') })
+  assert.deepEqual(ops['view.of']('/g/G/tmp'), none)
+  assert.throws(() => s.task('twice', () => { ops['view.name'](`/g/G/tmp/:${w}`); ops['view.drop']('/g/G/tmp'); ops['view.drop']('/g/G/tmp') }), /no view named tmp in graph G/)
   // A task that moves a name away and back changes no row, so it makes no version.
-  const w2 = s.task('another', () => ops['view.make']('G'))
+  const w2 = s.task('another', () => ops['view.make']('/g/G'))
   const versions = s.history('G').length
-  s.task('there and back', () => { ops['view.name']('G', 'tsai', w2); ops['view.name']('G', 'tsai', back) })
+  s.task('there and back', () => { ops['view.name'](`/g/G/tsai/:${w2}`); ops['view.name'](`/g/G/tsai/:${back}`) })
   assert.deepEqual([s.viewOf('G', 'tsai'), s.history('G').length], [back, versions])
   done()
 })
@@ -188,39 +226,42 @@ test('view.drop removes a name, and an undo gives it back on a copy of its view;
 test('view.make copies the positions of another view with from', () => {
   const { s, ops, done } = fresh()
   abc(s)
-  const v1 = s.task('v', () => ops['view.make']('G', { positions: [['a', 1, 1], ['c', 3, 3]] }))
-  const v2 = s.task('v2', () => ops['view.make']('G', { ids: ['a', 'b'], from: v1 }))
+  const v1 = s.task('v', () => ops['view.make']('/g/G', { positions: [['a', 1, 1], ['c', 3, 3]] }))
+  const v2 = s.task('v2', () => ops['view.make']('/g/G', { ids: ['a', 'b'], from: `/g/G/:${v1}` }))
   assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['b', null, null]])
   s.task('h', () => { s.addGraph('H'); s.addNodes('H', [{ id: 'a' }]) })
-  assert.throws(() => s.task('bad', () => ops['view.make']('H', { from: v1 })), /view \d+ is a view of graph G, not of H/)
-  assert.throws(() => s.task('bad', () => ops['view.make']('G', { from: v1, positions: 'x' })), /at \.positions must be a list/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('/g/H', { from: `/g/G/:${v1}` })), /view \d+ is a view of graph G, not of H/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('/g/G', { from: `/g/H/:${v1}` })), /view \d+ is a view of graph G, not of H/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('/g/G', { from: v1 })), /^Error: argument 2 of view\.make at \.from must be the path of a view: a string such as \/g\/<graph>\/<name>$/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('/g/G', { from: '/g/G/nope' })), /^Error: no view named nope in graph G$/)
+  assert.throws(() => s.task('bad', () => ops['view.make']('/g/G', { from: `/g/G/:${v1}`, positions: 'x' })), /at \.positions must be a list/)
   done()
 })
 
 test('view.refresh makes a view of the newest version with the nodes and positions that are still there, and moves the name', () => {
   const { s, ops, done } = fresh()
   abc(s)
-  const v1 = s.task('v', () => { const w = ops['view.make']('G', { positions: [['a', 1, 1], ['b', 2, 2]] }); ops['view.name']('G', 'main', w); return w })
+  const v1 = s.task('v', () => { const w = ops['view.make']('/g/G', { positions: [['a', 1, 1], ['b', 2, 2]] }); ops['view.name'](`/g/G/main/:${w}`); return w })
   s.task('change', () => { s.removeNodes('G', ['b']); s.addNodes('G', [{ id: 'd' }]) })
-  const v2 = s.task('refresh', () => ops['view.refresh']('G', 'main'))
+  const v2 = s.task('refresh', () => ops['view.refresh']('/g/G/main'))
   assert.equal(s.viewOf('G', 'main'), v2)
   assert.deepEqual(s.viewNodes(v2), [['a', 1, 1], ['c', null, null]], 'b is gone, d was not in the view')
   assert.ok(s.view(v2).version > s.view(v1).version)
-  assert.throws(() => s.task('none', () => ops['view.refresh']('G', 'other')), /no view named other in graph G/)
+  assert.throws(() => s.task('none', () => ops['view.refresh']('/g/G/other')), /no view named other in graph G/)
   done()
 })
 
 test('the read ops of views', () => {
   const { s, ops, done } = fresh()
   abc(s)
-  const v = s.task('v', () => { const w = ops['view.make']('G'); ops['view.name']('G', 'main', w); return w })
-  assert.deepEqual(ops['view.of']('G', 'main'), some(v))
-  assert.deepEqual(ops['view.of']('G', 'other'), none)
-  assert.deepEqual(ops['view.names']('G'), [{ graph: 'G', name: 'main', view: v }])
-  assert.equal(ops['view.get']('G', v).nodes, 3)
-  assert.deepEqual(ops['view.nodes']('G', v, { limit: 1, offset: 1 }), [['b', none]])
-  const w = s.task('p', () => ops['view.place']('G', v, [['b', 1, 2]]))
-  assert.deepEqual(ops['view.nodes']('G', w, { limit: 1, offset: 1 }), [['b', some({ x: 1, y: 2 })]])
+  const v = s.task('v', () => { const w = ops['view.make']('/g/G'); ops['view.name'](`/g/G/main/:${w}`); return w })
+  assert.deepEqual(ops['view.of']('/g/G/main'), some(v))
+  assert.deepEqual(ops['view.of']('/g/G/other'), none)
+  assert.deepEqual(ops['view.names']('/g/G'), [{ graph: 'G', name: 'main', view: v, path: '/g/G/main' }])
+  assert.equal(ops['view.get'](`/g/G/:${v}`).nodes, 3)
+  assert.deepEqual(ops['view.nodes'](`/g/G/:${v}`, { limit: 1, offset: 1 }), [['b', none]])
+  const w = s.task('p', () => ops['view.place'](`/g/G/:${v}`, [['b', 1, 2]]))
+  assert.deepEqual(ops['view.nodes'](`/g/G/:${w}`, { limit: 1, offset: 1 }), [['b', some({ x: 1, y: 2 })]])
   done()
 })
 
@@ -230,7 +271,7 @@ test('the layout stops at the deadline of the run, and its task rolls back', () 
   abc(s)
   const v = s.task('v', () => s.makeView('G'))
   // The task writes before the layout throws, so the checks below fail if it does not roll back.
-  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); ops['view.layout']('G', v, { rounds: 1e9 }) }), /the layout passed the deadline of the run/)
+  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); ops['view.layout'](`/g/G/:${v}`, { rounds: 1e9 }) }), /the layout passed the deadline of the run/)
   assert.throws(() => s.view(v + 1), /no view/, 'the task rolled back: no new view')
   assert.ok(!s.nodes('G').some(n => n.id === 'z'), 'the task rolled back: no new node')
   done()
@@ -241,7 +282,7 @@ test('a CSV import stops at the deadline of the run, and a path that is not a fi
   const late = makeOps(s, { fly: () => null, viewport: () => null }, { until: Date.now() - 1 })
   fs.writeFileSync(path.join(dir, 'n.csv'), 'id\na\nb\n')
   s.task('g', () => s.addGraph('G'))
-  await assert.rejects(atask(s, 'imp', () => late['io.importCsv']('G', { nodes: { path: path.join(dir, 'n.csv') } })), /passed the deadline of the run/)
+  await assert.rejects(atask(s, 'imp', () => late['io.importCsv']('/g/G', { nodes: { path: path.join(dir, 'n.csv') } })), /passed the deadline of the run/)
   await assert.rejects(late['io.readCsv'](path.join(dir, 'n.csv')), /passed the deadline of the run/)
   assert.deepEqual(s.count('G'), { nodes: 0, edges: 0 })
   const ops = makeOps(s, { fly: () => null, viewport: () => null })
@@ -291,28 +332,97 @@ test('the layout makes no view after the deadline of the run, also with no round
   const late = makeOps(s, { fly: () => null, viewport: () => null }, { until: Date.now() - 1 })
   abc(s)
   const v = s.task('v', () => s.makeView('G'))
-  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); late['view.layout']('G', v, { rounds: 0 }) }), /passed the deadline of the run/)
+  assert.throws(() => s.task('layout', () => { s.addNodes('G', [{ id: 'z' }]); s.makeView('G'); late['view.layout'](`/g/G/:${v}`, { rounds: 0 }) }), /passed the deadline of the run/)
   assert.throws(() => s.view(v + 1), /no view/)
   assert.ok(!s.nodes('G').some(n => n.id === 'z'))
   done()
 })
 
+test('a write on a name at a view id starts from that view, keeps its version and moves the name (#199)', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a' }, { id: 'b' }]) })
+  const v1 = s.task('show', () => ops['view.show']('/g/G/main', ['a', 'b']))
+  // The newest version has no node: a write on the name alone gives an empty view.
+  s.task('clear', () => ops['g.removeNodes']('/g/G', ['a', 'b']))
+  const empty = s.task('place', () => ops['view.place']('/g/G/main', []))
+  assert.deepEqual(ops['view.nodes']('/g/G/main'), [])
+  const v2 = s.task('from v1', () => ops['view.place'](`/g/G/main/:${v1}`, [['a', 1, 2]]))
+  assert.deepEqual(ops['view.of']('/g/G/main'), some(v2), 'the name moved')
+  assert.equal(ops['view.get']('/g/G/main').version, ops['view.get'](`/g/G/:${v1}`).version, 'the version of view 1')
+  assert.deepEqual(ops['view.nodes']('/g/G/main'), [['a', some({ x: 1, y: 2 })], ['b', none]])
+  assert.equal(s.newestDescendant(v1), v2, 'a child of the view of the path')
+  assert.equal(s.newestDescendant(empty), empty, 'not a child of the old head of the name')
+  // A name that has no view is refused, so that a wrong name does not make a new name while the real name stays.
+  // view.show and view.add make a name, as they do for a name alone.
+  for (const [op, ...a] of [['view.remove', ['b']], ['view.place', []], ['view.look', {}], ['view.layout'], ['view.refresh']])
+    assert.throws(() => s.task('typo', () => ops[op](`/g/G/mian/:${v2}`, ...a)), /^Error: no view named mian in graph G$/, op)
+  assert.deepEqual(ops['view.names']('/g/G').map(n => n.name), ['main'])
+  const v3 = s.task('other', () => ops['view.show'](`/g/G/other/:${v2}`, ['a']))
+  assert.deepEqual(ops['view.nodes']('/g/G/other'), [['a', some({ x: 1, y: 2 })]])
+  const added = s.task('add', () => ops['view.add'](`/g/G/added/:${v2}`, []))
+  assert.deepEqual(ops['view.of']('/g/G/added'), some(added))
+  assert.deepEqual(ops['view.of']('/g/G/other'), some(v3))
+  assert.deepEqual(ops['view.of']('/g/G/main'), some(v2))
+  // view.refresh gives the newest version, also from a view id.
+  const v4 = s.task('refresh', () => ops['view.refresh'](`/g/G/main/:${v2}`))
+  assert.deepEqual(ops['view.of']('/g/G/main'), some(v4))
+  assert.deepEqual(ops['view.nodes']('/g/G/main'), [])
+  // A read of a name at a view id reads that view, and the undo of the write moves the name back.
+  assert.deepEqual(ops['view.nodes'](`/g/G/main/:${v1}`), [['a', none], ['b', none]])
+  assert.deepEqual(ops['g.undo']('/g/G'), some('refresh'))
+  assert.deepEqual(ops['view.nodes']('/g/G/main'), [['a', some({ x: 1, y: 2 })], ['b', none]])
+  assert.throws(() => s.task('bad', () => ops['view.place']('/g/G/main/:999', [])), /999/)
+  assert.ok(new Set([v1, empty, v2, v3, v4]).size === 5)
+  done()
+})
+
+test('a run uses each graph that a path names, also a path that an op refuses later', () => {
+  const { s, cam, done } = fresh()
+  const used = []
+  const ops = makeOps(s, cam, { used: g => used.push(g) })
+  const usedBy = f => { used.length = 0; try { f() } catch { /* the graphs count also when the op fails */ } return [...used] }
+  s.task('g', () => { ops['g.addGraph']('/g/A'); ops['g.addGraph']('/g/B'); ops['view.show']('/g/A/main', []) })
+  assert.deepEqual(usedBy(() => s.task('h', () => ops['g.addHom']('/h/h', '/g/A', '/g/B'))), ['A', 'B'], 'the dom and the cod of a hom')
+  assert.deepEqual(usedBy(() => ops['g.mapOf']('/h/h')), [], 'a hom alone names no graph')
+  assert.deepEqual(usedBy(() => ops['g.count']('/g/A')), ['A'])
+  assert.deepEqual(usedBy(() => ops['view.get']('/g/A/main')), ['A'])
+  assert.deepEqual(usedBy(() => ops['view.names']()), [])
+  assert.deepEqual(usedBy(() => ops['g.undo']('/h/h')), [])
+  assert.deepEqual(usedBy(() => ops['g.undo']('/g/B')), ['B'])
+  assert.deepEqual(usedBy(() => ops['cam.go']('/g/A/main', '/g/B/main')), ['A', 'B'])
+  assert.deepEqual(usedBy(() => ops['view.get']('/g/A/nope')), ['A'], 'the op fails, and the run used the graph')
+  assert.deepEqual(usedBy(() => ops['view.get']('A', 'main')), [], 'a path that is refused names no graph')
+  done()
+})
+
+test('g.graphs, g.homs and view.names give the path of each row, which the ops take', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => { ops['g.addGraph']('/g/A'); ops['g.addGraph']('/g/B'); ops['g.addHom']('/h/h', '/g/A', '/g/B'); ops['view.show']('/g/A/main', []) })
+  assert.deepEqual(ops['g.graphs'](), [{ id: 'A', path: '/g/A' }, { id: 'B', path: '/g/B' }])
+  assert.deepEqual(ops['g.homs'](), [{ id: 'h', dom: 'A', cod: 'B', path: '/h/h' }])
+  for (const g of ops['g.graphs']()) assert.deepEqual(ops['g.count'](g.path), { nodes: 0, edges: 0 })
+  for (const h of ops['g.homs']()) assert.deepEqual(ops['g.mapOf'](h.path), { nodes: [], edges: [] })
+  for (const n of ops['view.names']()) assert.equal(ops['view.get'](n.path).id, n.view)
+  assert.deepEqual(ops['g.history']('/h/h').map(c => c.name), ['g'])
+  done()
+})
+
 test('the ops pass a graph to undo and history, a version to the reads, and a source hom to addHom', async () => {
   const { s, ops, done } = fresh()
-  await atask(s, 'one', async () => { ops['g.addGraph']('G'); ops['g.addGraph']('T'); ops['g.addNodes']('G', [{ id: 'a' }]); ops['g.addNodes']('T', [{ id: 'N' }]) })
-  await atask(s, 'hom', async () => { ops['g.addHom']('h', 'G', 'T'); ops['g.mapNodes']('h', [['a', 'N']]) })
-  const v = ops['g.history']('G').at(-1).version
-  await atask(s, 'two', async () => ops['g.addNodes']('G', [{ id: 'b' }]))
-  await atask(s, 'hom2', async () => ops['g.addHom']('h2', 'G', 'T', { from: 'h' }))
-  assert.deepEqual(ops['g.mapOf']('h2').nodes, [['a', 'N']])
-  assert.deepEqual(ops['g.count']('G', { version: v }), { nodes: 1, edges: 0 })
-  assert.deepEqual(ops['g.nodes']('G', { version: v }).map(n => n.id), ['a'])
-  assert.deepEqual(ops['g.history']('G').map(c => c.name), ['one', 'two'])
-  assert.deepEqual(ops['g.undo']('G'), some('two'))
+  await atask(s, 'one', async () => { ops['g.addGraph']('/g/G'); ops['g.addGraph']('/g/T'); ops['g.addNodes']('/g/G', [{ id: 'a' }]); ops['g.addNodes']('/g/T', [{ id: 'N' }]) })
+  await atask(s, 'hom', async () => { ops['g.addHom']('/h/h', '/g/G', '/g/T'); ops['g.mapNodes']('/h/h', [['a', 'N']]) })
+  const v = ops['g.history']('/g/G').at(-1).version
+  await atask(s, 'two', async () => ops['g.addNodes']('/g/G', [{ id: 'b' }]))
+  await atask(s, 'hom2', async () => ops['g.addHom']('/h/h2', '/g/G', '/g/T', { from: '/h/h' }))
+  assert.deepEqual(ops['g.mapOf']('/h/h2').nodes, [['a', 'N']])
+  assert.deepEqual(ops['g.count']('/g/G', { version: v }), { nodes: 1, edges: 0 })
+  assert.deepEqual(ops['g.nodes']('/g/G', { version: v }).map(n => n.id), ['a'])
+  assert.deepEqual(ops['g.history']('/g/G').map(c => c.name), ['one', 'two'])
+  assert.deepEqual(ops['g.undo']('/g/G'), some('two'))
   assert.deepEqual(ops['g.undo'](), some('hom2'), 'with no graph: the last task of this session')
-  assert.deepEqual(ops['g.history']('G').map(c => c.undo), [none, none, some(3)])
-  assert.deepEqual(ops['g.undo']('T'), some('one'))
-  assert.deepEqual(ops['g.undo']('T'), none, 'nothing left to take back')
+  assert.deepEqual(ops['g.history']('/g/G').map(c => c.undo), [none, none, some(3)])
+  assert.deepEqual(ops['g.undo']('/g/T'), some('one'))
+  assert.deepEqual(ops['g.undo']('/g/T'), none, 'nothing left to take back')
   done()
 })
 
@@ -322,25 +432,25 @@ test('an edge label is some or none, also from a CSV with an empty label field',
   const { dir, s, ops, done } = fresh()
   fs.writeFileSync(path.join(dir, 'e.csv'), 'src,tgt,rel\na,b,\nb,a,K\n')
   await atask(s, 'g', async () => {
-    ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }])
-    await ops['io.importCsv']('G', { edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
-    ops['g.addEdges']('G', [{ id: 'x', src: 'a', tgt: 'a' }])
+    ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a' }, { id: 'b' }])
+    await ops['io.importCsv']('/g/G', { edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
+    ops['g.addEdges']('/g/G', [{ id: 'x', src: 'a', tgt: 'a' }])
   })
-  assert.deepEqual(ops['g.edges']('G').map(e => [e.id, e.label]), [['e0', none], ['e1', some('K')], ['x', none]])
-  assert.deepEqual(ops['g.neighbors']('G', 'b').map(e => e.label), [none, some('K')])
-  assert.deepEqual(ops['g.edges']('G', { label: 'K' }).map(e => e.id), ['e1'])
+  assert.deepEqual(ops['g.edges']('/g/G').map(e => [e.id, e.label]), [['e0', none], ['e1', some('K')], ['x', none]])
+  assert.deepEqual(ops['g.neighbors']('/g/G', 'b').map(e => e.label), [none, some('K')])
+  assert.deepEqual(ops['g.edges']('/g/G', { label: 'K' }).map(e => e.id), ['e1'])
   done()
 })
 
 test('a prop patch is {set, remove}', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a', props: { k: 1, gone: 2 } }]); ops['g.addEdges']('G', [{ id: 'e', src: 'a', tgt: 'a', props: { w: 1 } }]) })
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a', props: { k: 1, gone: 2 } }]); ops['g.addEdges']('/g/G', [{ id: 'e', src: 'a', tgt: 'a', props: { w: 1 } }]) })
   s.task('p', () => {
-    ops['g.setNodeProps']('G', [['a', { set: { k: 3, n: 'x' }, remove: ['gone'] }], ['a', { remove: ['n'] }]])
-    ops['g.setEdgeProps']('G', [['e', { set: { w: 2 } }]])
+    ops['g.setNodeProps']('/g/G', [['a', { set: { k: 3, n: 'x' }, remove: ['gone'] }], ['a', { remove: ['n'] }]])
+    ops['g.setEdgeProps']('/g/G', [['e', { set: { w: 2 } }]])
   })
-  assert.deepEqual(ops['g.nodes']('G')[0].props, { k: 3 })
-  assert.deepEqual(ops['g.edges']('G')[0].props, { w: 2 })
+  assert.deepEqual(ops['g.nodes']('/g/G')[0].props, { k: 3 })
+  assert.deepEqual(ops['g.edges']('/g/G')[0].props, { w: 2 })
   const bad = [
     [{ k: 1 }, /argument 2 of g.setNodeProps at \[0\]\[1\]\.k is not a key of it: use set or remove/],
     [{ set: { k: 1 }, remove: ['k'] }, /the patch of node a sets and removes k/],
@@ -348,7 +458,7 @@ test('a prop patch is {set, remove}', () => {
     [{ set: [1] }, /at \[0\]\[1\]\.set must be an object/],
     ['k', /at \[0\]\[1\] must be an object/],
   ]
-  for (const [p, re] of bad) assert.throws(() => s.task('bad', () => ops['g.setNodeProps']('G', [['a', p]])), re)
+  for (const [p, re] of bad) assert.throws(() => s.task('bad', () => ops['g.setNodeProps']('/g/G', [['a', p]])), re)
   done()
 })
 
@@ -369,23 +479,23 @@ test('no op gives a null, at any depth of its result', async () => {
   const called = new Set()
   const call = async (op, ...a) => { called.add(op); const r = await ops[op](...a); assert.deepEqual(nulls(r), [], `${op} gave ${JSON.stringify(r)}`); return r }
   await atask(s, 'g', async () => {
-    await call('g.addGraph', 'G'); await call('g.addGraph', 'T')
-    await call('io.importCsv', 'G', { nodes: { path: path.join(dir, 'n.csv'), label: 'kind' }, edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
-    await call('g.addNodes', 'T', [{ id: 't' }]); await call('g.addEdges', 'T', [{ id: 'tt', src: 't', tgt: 't' }])
-    await call('g.addEdges', 'G', [{ id: 'x', src: 'a', tgt: 'a' }, { id: 'u', ends: ['a', 'b'] }])
-    await call('g.setNodeProps', 'G', [['a', { set: { k: 1 } }]]); await call('g.setEdgeProps', 'G', [['x', { set: { k: 1 } }]])
-    await call('g.addHom', 'h', 'G', 'T'); await call('g.mapNodes', 'h', [['a', 't']]); await call('g.mapEdges', 'h', [['x', 'tt']])
+    await call('g.addGraph', '/g/G'); await call('g.addGraph', '/g/T')
+    await call('io.importCsv', '/g/G', { nodes: { path: path.join(dir, 'n.csv'), label: 'kind' }, edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
+    await call('g.addNodes', '/g/T', [{ id: 't' }]); await call('g.addEdges', '/g/T', [{ id: 'tt', src: 't', tgt: 't' }])
+    await call('g.addEdges', '/g/G', [{ id: 'x', src: 'a', tgt: 'a' }, { id: 'u', ends: ['a', 'b'] }])
+    await call('g.setNodeProps', '/g/G', [['a', { set: { k: 1 } }]]); await call('g.setEdgeProps', '/g/G', [['x', { set: { k: 1 } }]])
+    await call('g.addHom', '/h/h', '/g/G', '/g/T'); await call('g.mapNodes', '/h/h', [['a', 't']]); await call('g.mapEdges', '/h/h', [['x', 'tt']])
   })
   await atask(s, 'v', async () => {
-    const v = await call('view.make', 'G', { positions: [['a', 1, 2]] }); await call('view.name', 'G', 'main', v)
-    const w = await call('view.place', 'G', v, [['b', 3, 4]]); await call('view.layout', 'G', w, { rounds: 1 }); await call('view.refresh', 'G', 'main')
-    await call('view.show', 'G', 'tmp', ['a']); await call('view.add', 'G', 'tmp', ['b']); await call('view.remove', 'G', 'tmp', ['b']); await call('view.drop', 'G', 'tmp')
-    await call('view.look', 'G', 'main', { nodes: [{ id: 'a', radius: 2, color: '#f80' }], edges: [{ id: 'x', title: 'self' }] })
+    const v = await call('view.make', '/g/G', { positions: [['a', 1, 2]] }); await call('view.name', `/g/G/main/:${v}`)
+    const w = await call('view.place', `/g/G/:${v}`, [['b', 3, 4]]); await call('view.layout', `/g/G/:${w}`, { rounds: 1 }); await call('view.refresh', '/g/G/main')
+    await call('view.show', '/g/G/tmp', ['a']); await call('view.add', '/g/G/tmp', ['b']); await call('view.remove', '/g/G/tmp', ['b']); await call('view.drop', '/g/G/tmp')
+    await call('view.look', '/g/G/main', { nodes: [{ id: 'a', radius: 2, color: '#f80' }], edges: [{ id: 'x', title: 'self' }] })
   })
-  await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
-  for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'], ['g.darts', 'G'],
-    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.viewport', '/g/G/main'], ['cam.viewport', '/g/none/main'], ['cam.snapshot', '/g/G/main'], ['cam.snapshot', '/g/G/main', { box: { x: 0, y: 0, width: 4, height: 2 }, px: 800 }],
-    ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
+  await atask(s, 'rm', async () => { await call('g.removeEdges', '/g/G', ['x']); await call('g.addNodes', '/g/G', [{ id: 'z' }]); await call('g.removeNodes', '/g/G', ['z']) })
+  for (const [op, ...a] of [['g.checkHom', '/h/h'], ['g.graphs'], ['g.homs'], ['g.mapOf', '/h/h'], ['g.count', '/g/G'], ['g.nodes', '/g/G'], ['g.edges', '/g/G'], ['g.neighbors', '/g/G', 'a'], ['g.darts', '/g/G'],
+    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'],
+    ['g.undo', '/g/G'], ['g.history', '/g/G'], ['g.history', '/h/h'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', '/g/G/main')
   assert.deepEqual(await call('cam.snapshot', '/g/G/main'), { kind: 'noPage' })
@@ -396,33 +506,33 @@ test('no op gives a null, at any depth of its result', async () => {
 // U: a - b (undirected, u), a -> b and b -> a (directed, d1 and d2), b - b (an undirected loop, l), a -> a (a directed loop, m).
 function sorts(ops, s) {
   s.task('sorts', () => {
-    ops['g.addGraph']('U'); ops['g.addNodes']('U', [{ id: 'a' }, { id: 'b' }, { id: 'c' }])
-    ops['g.addEdges']('U', [{ id: 'u', ends: ['a', 'b'], label: 'cooperates' }, { id: 'd1', src: 'a', tgt: 'b' }, { id: 'd2', src: 'b', tgt: 'a' }, { id: 'l', ends: ['b', 'b'] }, { id: 'm', src: 'a', tgt: 'a' }])
+    ops['g.addGraph']('/g/U'); ops['g.addNodes']('/g/U', [{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+    ops['g.addEdges']('/g/U', [{ id: 'u', ends: ['a', 'b'], label: 'cooperates' }, { id: 'd1', src: 'a', tgt: 'b' }, { id: 'd2', src: 'b', tgt: 'a' }, { id: 'l', ends: ['b', 'b'] }, { id: 'm', src: 'a', tgt: 'a' }])
   })
 }
 
 test('an edge is directed {src, tgt} or undirected {ends}: a read gives the ends in the shape that g.addEdges takes', () => {
   const { s, ops, done } = fresh()
   sorts(ops, s)
-  const edges = ops['g.edges']('U')
+  const edges = ops['g.edges']('/g/U')
   assert.deepEqual(edges.find(e => e.id === 'u'), { id: 'u', ends: ['a', 'b'], label: some('cooperates'), props: {} })
   assert.deepEqual(edges.find(e => e.id === 'd1'), { id: 'd1', src: 'a', tgt: 'b', label: none, props: {} })
   assert.deepEqual(edges.map(e => 'ends' in e), [false, false, true, false, true], 'd1, d2, l, m, u')
-  assert.deepEqual(ops['g.count']('U'), { nodes: 3, edges: 5 })
-  assert.deepEqual(ops['g.neighbors']('U', 'b').map(e => e.id), ['d1', 'd2', 'l', 'u'], 'each edge once, also the loop')
+  assert.deepEqual(ops['g.count']('/g/U'), { nodes: 3, edges: 5 })
+  assert.deepEqual(ops['g.neighbors']('/g/U', 'b').map(e => e.id), ['d1', 'd2', 'l', 'u'], 'each edge once, also the loop')
   // The ends of a read go back into a write with no change, in a second graph. The label is an Option in a read and a string in a write.
   s.task('copy', () => {
-    ops['g.addGraph']('V'); ops['g.addNodes']('V', [{ id: 'a' }, { id: 'b' }])
-    ops['g.addEdges']('V', edges.map(({ label, ...e }) => label.tag === 'some' ? { ...e, label: label.value } : e))
+    ops['g.addGraph']('/g/V'); ops['g.addNodes']('/g/V', [{ id: 'a' }, { id: 'b' }])
+    ops['g.addEdges']('/g/V', edges.map(({ label, ...e }) => label.tag === 'some' ? { ...e, label: label.value } : e))
   })
-  assert.deepEqual(ops['g.edges']('V'), edges)
+  assert.deepEqual(ops['g.edges']('/g/V'), edges)
   done()
 })
 
 test('g.addEdges refuses an edge with both shapes, with half a shape, or with ends that are not two node ids', () => {
   const { s, ops, done } = fresh()
   sorts(ops, s)
-  const add = e => () => s.task('bad', () => ops['g.addEdges']('U', [e]))
+  const add = e => () => s.task('bad', () => ops['g.addEdges']('/g/U', [e]))
   const cases = [
     [{ id: 'x', ends: ['a', 'b'], src: 'a' }, /^Error: argument 2 of g\.addEdges at \[0\]\.src is not a key of it: use id, ends, label or props$/],
     [{ id: 'x', src: 'a' }, /^Error: argument 2 of g\.addEdges at \[0\]\.tgt is missing: it must be a string$/],
@@ -435,14 +545,14 @@ test('g.addEdges refuses an edge with both shapes, with half a shape, or with en
     ['x', /^Error: argument 2 of g\.addEdges at \[0\] must be an object$/],
   ]
   for (const [e, re] of cases) assert.throws(add(e), re, JSON.stringify(e))
-  assert.equal(ops['g.count']('U').edges, 5, 'no refused edge is in the graph')
+  assert.equal(ops['g.count']('/g/U').edges, 5, 'no refused edge is in the graph')
   done()
 })
 
 test('g.darts: a directed edge is one dart, an undirected edge is two, and an undirected self-loop is its own rev', () => {
   const { s, ops, done } = fresh()
   sorts(ops, s)
-  const darts = ops['g.darts']('U')
+  const darts = ops['g.darts']('/g/U')
   assert.deepEqual(darts, [
     { edge: 'd1', half: 0, src: 'a', tgt: 'b', rev: none },
     { edge: 'd2', half: 0, src: 'b', tgt: 'a', rev: none },
@@ -468,15 +578,15 @@ test('g.darts: a directed edge is one dart, an undirected edge is two, and an un
   assert.deepEqual(degree('b'), { out: 1, in: 1, undirected: 2 }, 'the undirected loop l counts 1')
   assert.deepEqual(degree('c'), { out: 0, in: 0, undirected: 0 })
   const sum = ['a', 'b', 'c'].map(degree).reduce((n, d) => n + d.out + d.in + d.undirected, 0)
-  assert.equal(sum, 2 * ops['g.count']('U').edges - 1, 'the sum of the degrees is 2|E| minus the undirected self-loops')
+  assert.equal(sum, 2 * ops['g.count']('/g/U').edges - 1, 'the sum of the degrees is 2|E| minus the undirected self-loops')
   // A page is a page of edges, and a filter selects edges.
-  assert.deepEqual(ops['g.darts']('U', { label: 'cooperates' }).map(d => [d.edge, d.half]), [['u', 0], ['u', 1]])
-  assert.deepEqual(ops['g.darts']('U', { limit: 1, offset: 4 }).map(d => [d.edge, d.half]), [['u', 0], ['u', 1]], 'the two darts of an edge stay in one page')
-  assert.deepEqual(ops['g.darts']('U', { limit: 2 }).map(d => d.edge), ['d1', 'd2'])
-  s.task('more', () => ops['g.removeEdges']('U', ['u']))
-  const older = ops['g.history']('U')[0].version
-  assert.equal(ops['g.darts']('U', { version: older }).length, 6, 'the darts of an older version')
-  assert.equal(ops['g.darts']('U').length, 4)
+  assert.deepEqual(ops['g.darts']('/g/U', { label: 'cooperates' }).map(d => [d.edge, d.half]), [['u', 0], ['u', 1]])
+  assert.deepEqual(ops['g.darts']('/g/U', { limit: 1, offset: 4 }).map(d => [d.edge, d.half]), [['u', 0], ['u', 1]], 'the two darts of an edge stay in one page')
+  assert.deepEqual(ops['g.darts']('/g/U', { limit: 2 }).map(d => d.edge), ['d1', 'd2'])
+  s.task('more', () => ops['g.removeEdges']('/g/U', ['u']))
+  const older = ops['g.history']('/g/U')[0].version
+  assert.equal(ops['g.darts']('/g/U', { version: older }).length, 6, 'the darts of an older version')
+  assert.equal(ops['g.darts']('/g/U').length, 4)
   done()
 })
 
@@ -484,13 +594,13 @@ test('a hom through the ops: the ends of an undirected edge match in either orde
   const { s, ops, done } = fresh()
   sorts(ops, s)
   s.task('kinds', () => {
-    ops['g.addGraph']('K'); ops['g.addNodes']('K', [{ id: 'x' }, { id: 'y' }])
-    ops['g.addEdges']('K', [{ id: 'U', ends: ['y', 'x'] }, { id: 'D', src: 'x', tgt: 'y' }])
+    ops['g.addGraph']('/g/K'); ops['g.addNodes']('/g/K', [{ id: 'x' }, { id: 'y' }])
+    ops['g.addEdges']('/g/K', [{ id: 'U', ends: ['y', 'x'] }, { id: 'D', src: 'x', tgt: 'y' }])
   })
-  s.task('typing', () => { ops['g.addHom']('t', 'U', 'K'); ops['g.mapNodes']('t', [['a', 'x'], ['b', 'y']]); ops['g.mapEdges']('t', [['u', 'U'], ['d1', 'D']]) })
-  assert.deepEqual(ops['g.checkHom']('t').broken, [])
-  assert.throws(() => s.task('bad', () => ops['g.mapEdges']('t', [['d2', 'U']])), /hom t: these mapped edges do not go to an edge of their sort between the images of their ends: d2/)
-  assert.throws(() => s.task('bad', () => ops['g.mapEdges']('t', [['d2', 'D']])), /images of their ends: d2/, 'a directed edge keeps its order')
+  s.task('typing', () => { ops['g.addHom']('/h/t', '/g/U', '/g/K'); ops['g.mapNodes']('/h/t', [['a', 'x'], ['b', 'y']]); ops['g.mapEdges']('/h/t', [['u', 'U'], ['d1', 'D']]) })
+  assert.deepEqual(ops['g.checkHom']('/h/t').broken, [])
+  assert.throws(() => s.task('bad', () => ops['g.mapEdges']('/h/t', [['d2', 'U']])), /hom t: these mapped edges do not go to an edge of their sort between the images of their ends: d2/)
+  assert.throws(() => s.task('bad', () => ops['g.mapEdges']('/h/t', [['d2', 'D']])), /images of their ends: d2/, 'a directed edge keeps its order')
   done()
 })
 
@@ -499,25 +609,25 @@ test('import CSV: undirected makes each row an undirected edge between its two c
   fs.writeFileSync(path.join(dir, 'n.csv'), 'id\na\nb\n')
   fs.writeFileSync(path.join(dir, 'e.csv'), 'id,from,to,rel,since\ne1,a,b,KNOWS,2020\ne2,b,b,KNOWS,2021\n')
   await atask(s, 'import', async () => {
-    ops['g.addGraph']('G')
-    assert.deepEqual(await ops['io.importCsv']('G', { nodes: { path: path.join(dir, 'n.csv') }, edges: { path: path.join(dir, 'e.csv'), id: 'id', src: 'from', tgt: 'to', label: 'rel', undirected: true } }), { nodes: 2, edges: 2 })
+    ops['g.addGraph']('/g/G')
+    assert.deepEqual(await ops['io.importCsv']('/g/G', { nodes: { path: path.join(dir, 'n.csv') }, edges: { path: path.join(dir, 'e.csv'), id: 'id', src: 'from', tgt: 'to', label: 'rel', undirected: true } }), { nodes: 2, edges: 2 })
   })
-  assert.deepEqual(ops['g.edges']('G'), [
+  assert.deepEqual(ops['g.edges']('/g/G'), [
     { id: 'e1', ends: ['a', 'b'], label: some('KNOWS'), props: { since: '2020' } },
     { id: 'e2', ends: ['b', 'b'], label: some('KNOWS'), props: { since: '2021' } },
   ])
   await atask(s, 'directed', async () => {
-    ops['g.addGraph']('H'); ops['g.addNodes']('H', [{ id: 'a' }, { id: 'b' }])
-    await ops['io.importCsv']('H', { edges: { path: path.join(dir, 'e.csv'), id: 'id', src: 'from', tgt: 'to', undirected: false } })
+    ops['g.addGraph']('/g/H'); ops['g.addNodes']('/g/H', [{ id: 'a' }, { id: 'b' }])
+    await ops['io.importCsv']('/g/H', { edges: { path: path.join(dir, 'e.csv'), id: 'id', src: 'from', tgt: 'to', undirected: false } })
   })
-  assert.deepEqual(ops['g.edges']('H').map(e => [e.src, e.tgt]), [['a', 'b'], ['b', 'b']], 'undirected: false, or no undirected: directed edges')
+  assert.deepEqual(ops['g.edges']('/g/H').map(e => [e.src, e.tgt]), [['a', 'b'], ['b', 'b']], 'undirected: false, or no undirected: directed edges')
   done()
 })
 
 test('a where value that is not a scalar is refused, and the error names no null', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a', props: { k: 1 } }]) })
-  assert.throws(() => ops['g.nodes']('G', { where: { k: [1] } }), /^Error: argument 2 of g.nodes at \.where\.k must be a string, a number or a boolean$/)
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a', props: { k: 1 } }]) })
+  assert.throws(() => ops['g.nodes']('/g/G', { where: { k: [1] } }), /^Error: argument 2 of g.nodes at \.where\.k must be a string, a number or a boolean$/)
   done()
 })
 
@@ -526,7 +636,7 @@ function declaredParams() {
   const dir = path.join(REPO, 'plugins/quiver/server/edsl')
   const out = new Map()
   for (const ns of fs.readdirSync(dir).map(f => f.replace(/\.d\.ts$/, '')).filter(n => n !== 'types' && n !== 'run'))
-    for (const [, name, params] of fs.readFileSync(path.join(dir, `${ns}.d.ts`), 'utf8').matchAll(/function (\w+)\((.*)\): Op</g)) {
+    for (const [, name, params] of fs.readFileSync(path.join(dir, `${ns}.d.ts`), 'utf8').matchAll(/function (\w+)(?:<[^(]*>)?\((.*)\): Op</g)) {
       const parts = []; let depth = 0, cur = ''
       for (const ch of params) {
         if ('{[(<'.includes(ch)) depth++
@@ -548,29 +658,60 @@ test('each op has a shape for each param that edsl/ declares, and the optional o
 
 test('an op refuses an unknown key, a wrong shape, an extra argument and a missing one, with the place', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a', props: { k: 1 } }, { id: 'b' }]) })
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a', props: { k: 1 } }, { id: 'b' }]) })
   const cases = [
-    [() => ops['g.nodes']('G', { wher: { k: 1 } }), /^Error: argument 2 of g\.nodes at \.wher is not a key of it: use label, where, version, limit or offset$/],
-    [() => ops['g.nodes']('G', { limt: 1 }), /at \.limt is not a key of it/],
-    [() => ops['g.nodes']('G', { where: 'k=1' }), /^Error: argument 2 of g\.nodes at \.where must be an object$/],
-    [() => ops['g.count']('G', {}, 'extra'), /^Error: g\.count takes up to 2 arguments, not 3$/],
-    [() => ops['g.addGraph'](), /^Error: argument 1 of g\.addGraph is missing: it must be a string$/],
-    [() => ops['g.addNodes']('G', [{ id: 'c', prop: { k: 1 } }]), /^Error: argument 2 of g\.addNodes at \[0\]\.prop is not a key of it: use id, labels or props$/],
-    [() => ops['g.addNodes']('G', [{ labels: [] }]), /^Error: argument 2 of g\.addNodes at \[0\]\.id is missing: it must be a string$/],
-    [() => ops['g.addNodes']('G', [{ id: 'c', labels: 'P' }]), /at \[0\]\.labels must be a list$/],
-    [() => ops['g.setNodeProps']('G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
+    [() => ops['g.nodes']('/g/G', { wher: { k: 1 } }), /^Error: argument 2 of g\.nodes at \.wher is not a key of it: use label, where, version, limit or offset$/],
+    [() => ops['g.nodes']('/g/G', { limt: 1 }), /at \.limt is not a key of it/],
+    [() => ops['g.nodes']('/g/G', { where: 'k=1' }), /^Error: argument 2 of g\.nodes at \.where must be an object$/],
+    [() => ops['g.count']('/g/G', {}, 'extra'), /^Error: g\.count takes up to 2 arguments, not 3$/],
+    [() => ops['g.addGraph'](), /^Error: argument 1 of g\.addGraph is missing: it must be the path of a graph: a string such as \/g\/<graph>$/],
+    [() => ops['g.addNodes']('/g/G', [{ id: 'c', prop: { k: 1 } }]), /^Error: argument 2 of g\.addNodes at \[0\]\.prop is not a key of it: use id, labels or props$/],
+    [() => ops['g.addNodes']('/g/G', [{ labels: [] }]), /^Error: argument 2 of g\.addNodes at \[0\]\.id is missing: it must be a string$/],
+    [() => ops['g.addNodes']('/g/G', [{ id: 'c', labels: 'P' }]), /at \[0\]\.labels must be a list$/],
+    [() => ops['g.setNodeProps']('/g/G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
     [() => ops['cam.fly']('/g/G/main', { node: 'a', zoom: 1, x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node, zoom or ms$/],
     [() => ops['cam.fly']('/g/G/main', { x: 1, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
     [() => ops['cam.fly']('/g/G/main', { node: 'a' }), /^Error: argument 2 of cam\.fly at \.zoom is missing: it must be a number$/],
-    [() => ops['view.place']('G', 1, [['a', 1]]), /at \[0\] must be a list of 3$/],
-    [() => ops['cam.go']('/g/G/main'), /^Error: argument 2 of cam\.go is missing: it must be a place: a string such as \/g\/<graph>\/<name>\/:<id>$/],
-    [() => ops['cam.go'](true, '/g/G/main'), /^Error: argument 1 of cam\.go must be a place: a string such as \/g\/<graph>\/<name>\/:<id>$/],
-    [() => ops['cam.go']('G', '/g/G/main'), /^Error: G is not a place: give \/g\/<graph>\/<name>, \/g\/<graph>\/<name>\/:<id> or \/g\/<graph>\/:<id>$/],
-    [() => ops['cam.go']('/g/G/main/:3?t=abc', '/g/G/main'), /is not a place: .*: give the path without the token \(\?t=\.\.\.\)$/],
-    [() => ops['cam.viewport']('/g/G'), /^Error: \/g\/G is not a place/],
-    [() => ops['cam.viewport']('/g/G/v/:3'), /^Error: \/g\/G\/v\/:3 is not a place/],
-    [() => ops['g.undo']({ hom: 1 }), /^Error: argument 1 of g\.undo at \.hom must be a string$/],
-    [() => ops['g.undo'](3), /^Error: argument 1 of g\.undo must be a string or an object$/],
+    [() => ops['view.place']('/g/G/:1', [['a', 1]]), /at \[0\] must be a list of 3$/],
+    [() => ops['cam.go']('/g/G/main'), /^Error: argument 2 of cam\.go is missing: it must be the path of a view: a string such as \/g\/<graph>\/<name>$/],
+    [() => ops['cam.go'](true, '/g/G/main'), /^Error: argument 1 of cam\.go must be the path of a view: a string such as \/g\/<graph>\/<name>$/],
+    [() => ops['cam.go']('G', '/g/G/main'), /^Error: G is not the path of a view: give \/g\/<graph>\/<name>, \/g\/<graph>\/<name>\/:<id> or \/g\/<graph>\/:<id>$/],
+    [() => ops['cam.go']('/g/G/main/:3?t=abc', '/g/G/main'), /is not the path of a view: .* \(the path without the token, \?t=\.\.\.\)$/],
+    [() => ops['cam.viewport']('/g/G'), /^Error: \/g\/G is not the path of a view/],
+    [() => ops['cam.viewport']('/g/G/v/:3'), /^Error: \/g\/G\/v\/:3 is not the path of a view/],
+    // A call of 0.13 gets the form of the path, not the error of its argument count or of a later argument.
+    [() => ops['view.show']('G', 'main', ['a']), /^Error: G is not the path of a view: give /],
+    [() => ops['view.get']('G', 'main'), /^Error: G is not the path of a view: give /],
+    [() => ops['view.get']('G', 1), /^Error: G is not the path of a view: give /],
+    [() => ops['view.nodes']('G', 'main', { limit: 1 }), /^Error: G is not the path of a view: give /],
+    [() => ops['view.name']('G', 'main', 1), /^Error: G is not the path of a view name at a view id: give \/g\/<graph>\/<name>\/:<id>$/],
+    [() => ops['view.of']('G', 'main'), /^Error: G is not the path of a view name: give /],
+    [() => ops['g.mapNodes']('h', 'not pairs'), /^Error: h is not the path of a hom: give /],
+    [() => ops['g.addHom']('h', 'G', 'G'), /^Error: h is not the path of a hom: give /],
+    // Each kind of path refuses the forms of the other kinds, and an id of the old form.
+    [() => ops['g.nodes']('G'), /^Error: G is not the path of a graph: give \/g\/<graph>$/],
+    [() => ops['g.nodes']('/g/G/main'), /^Error: \/g\/G\/main is not the path of a graph: give \/g\/<graph>$/],
+    [() => ops['g.nodes']('/g/a b'), /is not the path of a graph/],
+    [() => ops['g.nodes']('/h/G'), /is not the path of a graph/],
+    [() => ops['view.get']('/g/G'), /^Error: \/g\/G is not the path of a view/],
+    [() => ops['view.get']('/g/G/main/:0'), /is not the path of a view/],
+    [() => ops['view.get']('/g/G/main/:1/x'), /is not the path of a view/],
+    [() => ops['view.name']('/g/G/main'), /^Error: \/g\/G\/main is not the path of a view name at a view id: give \/g\/<graph>\/<name>\/:<id>$/],
+    [() => ops['view.name']('/g/G/:1'), /is not the path of a view name at a view id/],
+    [() => ops['view.name']('/g/G/v/:1'), /is not the path of a view name at a view id/],
+    [() => ops['view.name']('/g/G/main/:1', 1), /^Error: view\.name takes up to 1 arguments, not 2$/],
+    [() => ops['view.drop']('/g/G/v'), /is not the path of a view name/],
+    [() => ops['view.drop']('/g/G/:1'), /is not the path of a view name/],
+    [() => ops['view.of']('/g/G'), /is not the path of a view name/],
+    [() => ops['g.mapOf']('h'), /^Error: h is not the path of a hom: give \/h\/<hom>$/],
+    [() => ops['g.mapOf']('/g/G'), /is not the path of a hom/],
+    [() => ops['g.addHom']('/h/h', 'G', '/g/G'), /^Error: G is not the path of a graph/],
+    [() => ops['g.addHom']('/h/h', '/g/G', '/g/G', { from: 'k' }), /^Error: k is not the path of a hom/],
+    [() => ops['g.addHom']('/h/h', '/g/G', '/g/G', { from: 1 }), /^Error: argument 4 of g\.addHom at \.from must be the path of a hom: a string such as \/h\/<hom>$/],
+    [() => ops['g.undo']('/g/G/main'), /^Error: \/g\/G\/main is not the path of a graph or a hom: give \/g\/<graph> or \/h\/<hom>$/],
+    [() => ops['g.undo']('G'), /is not the path of a graph or a hom/],
+    [() => ops['g.undo']({ hom: 'h' }), /^Error: argument 1 of g\.undo must be the path of a graph or a hom: a string such as \/g\/<graph> or \/h\/<hom>$/],
+    [() => ops['g.history'](3), /^Error: argument 1 of g\.history must be the path of a graph or a hom/],
   ]
   for (const [call, re] of cases) assert.throws(call, re)
   assert.equal(s.nodes('G').length, 2, 'no refused call wrote')
@@ -579,17 +720,17 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
 
 test('a prop value that is an Option is refused: the store keeps values, not Options', () => {
   const { s, ops, done } = fresh()
-  s.task('g', () => { ops['g.addGraph']('G'); ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }]); ops['g.addEdges']('G', [{ id: 'e', src: 'a', tgt: 'b' }]) })
+  s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a' }, { id: 'b' }]); ops['g.addEdges']('/g/G', [{ id: 'e', src: 'a', tgt: 'b' }]) })
   const msg = 'is an Option: for some(v) give v, and for none leave the key out (in a patch, remove the key)'
   const cases = [
-    [() => ops['g.addNodes']('G', [{ id: 'c', props: { note: none } }]), `argument 2 of g.addNodes at [0].props.note ${msg}`],
-    [() => ops['g.addEdges']('G', [{ id: 'f', src: 'a', tgt: 'b', props: { w: some(1) } }]), `argument 2 of g.addEdges at [0].props.w ${msg}`],
-    [() => ops['g.setNodeProps']('G', [['a', { set: { note: { value: 'x', tag: 'some' } } }]]), `argument 2 of g.setNodeProps at [0][1].set.note ${msg}`],
-    [() => ops['g.setEdgeProps']('G', [['e', { set: { note: { tag: 'none' } } }]]), `argument 2 of g.setEdgeProps at [0][1].set.note ${msg}`],
+    [() => ops['g.addNodes']('/g/G', [{ id: 'c', props: { note: none } }]), `argument 2 of g.addNodes at [0].props.note ${msg}`],
+    [() => ops['g.addEdges']('/g/G', [{ id: 'f', src: 'a', tgt: 'b', props: { w: some(1) } }]), `argument 2 of g.addEdges at [0].props.w ${msg}`],
+    [() => ops['g.setNodeProps']('/g/G', [['a', { set: { note: { value: 'x', tag: 'some' } } }]]), `argument 2 of g.setNodeProps at [0][1].set.note ${msg}`],
+    [() => ops['g.setEdgeProps']('/g/G', [['e', { set: { note: { tag: 'none' } } }]]), `argument 2 of g.setEdgeProps at [0][1].set.note ${msg}`],
   ]
   for (const [call, text] of cases) assert.throws(call, { message: text })
   // Only those two exact shapes: a value with a tag field and other keys, or an Option deeper inside, is a value.
-  s.task('ok', () => ops['g.addNodes']('G', [{ id: 'd', props: { kind: { tag: 'none', why: 'x' }, list: [none], t: { tag: 'some' } } }]))
+  s.task('ok', () => ops['g.addNodes']('/g/G', [{ id: 'd', props: { kind: { tag: 'none', why: 'x' }, list: [none], t: { tag: 'some' } } }]))
   assert.equal(s.nodes('G').length, 3)
   done()
 })
@@ -629,10 +770,10 @@ test('import CSV: a column that the file does not have is refused, with the colu
   const { dir, s, ops, done } = fresh()
   fs.writeFileSync(path.join(dir, 'n.csv'), 'id,kind\na,P\n')
   fs.writeFileSync(path.join(dir, 'e.csv'), 'from,to,relation\na,a,K\n')
-  s.task('g', () => ops['g.addGraph']('G'))
+  s.task('g', () => ops['g.addGraph']('/g/G'))
   const n = path.join(dir, 'n.csv'), e = path.join(dir, 'e.csv')
   for (const [o, col] of [[{ nodes: { path: n, label: 'knd' } }, 'knd'], [{ nodes: { path: n, id: 'key' } }, 'key'], [{ edges: { path: e, src: 'from', tgt: 'to', label: 'rel' } }, 'rel'], [{ edges: { path: e } }, 'src']])
-    await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', o)), { message: new RegExp(`has no column "${col}": its columns are `) })
+    await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('/g/G', o)), { message: new RegExp(`has no column "${col}": its columns are `) })
   assert.equal(s.nodes('G').length, 0)
   done()
 })
@@ -644,9 +785,9 @@ test('CSV: a row with another number of fields than the header is refused, unles
   const msg = /r\.csv: the row on line 2 has 2 fields, and the header \(line 1\) has 3: fix the file, or give ragged: true/
   await assert.rejects(ops['io.readCsv'](f), msg)
   assert.deepEqual(await ops['io.readCsv'](f, { ragged: true }), [{ id: 'a', k: '1', m: '' }, { id: 'b', k: '2', m: '3' }])
-  s.task('g', () => ops['g.addGraph']('G'))
-  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f } })), msg)
-  await atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, ragged: true } }))
+  s.task('g', () => ops['g.addGraph']('/g/G'))
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('/g/G', { nodes: { path: f } })), msg)
+  await atask(s, 'i', () => ops['io.importCsv']('/g/G', { nodes: { path: f, ragged: true } }))
   assert.equal(s.nodes('G').length, 2)
   done()
 })
@@ -675,10 +816,10 @@ test('CSV: a repeated column name gets a number, and a name that JavaScript give
   const f = path.join(dir, 'h.csv')
   fs.writeFileSync(f, 'id,k,k,k (2)\na,1,2,3\n')
   assert.deepEqual(await ops['io.readCsv'](f), [{ id: 'a', k: '1', 'k (3)': '2', 'k (2)': '3' }])
-  s.task('g', () => ops['g.addGraph']('G'))
-  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, label: 'k' } })),
+  s.task('g', () => ops['g.addGraph']('/g/G'))
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('/g/G', { nodes: { path: f, label: 'k' } })),
     /h\.csv has the column "k" 2 times: rename one of them/)
-  await atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, label: 'k (2)' } }))
+  await atask(s, 'i', () => ops['io.importCsv']('/g/G', { nodes: { path: f, label: 'k (2)' } }))
   assert.deepEqual(s.nodes('G').map(n => [n.labels, n.props]), [[['3'], { k: '1', 'k (3)': '2' }]])
   fs.writeFileSync(f, 'id,toJSON\na,1\n')
   await assert.rejects(ops['io.readCsv'](f), /h\.csv: the column "toJSON" has a name that JavaScript gives a meaning to: rename the column/)
@@ -702,10 +843,10 @@ test('CSV: an empty column name in importCsv is a name, and the file must have i
   const { dir, s, ops, done } = fresh()
   const f = path.join(dir, 'e.csv')
   fs.writeFileSync(f, 'id,kind\na,P\n')
-  s.task('g', () => ops['g.addGraph']('G'))
-  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { nodes: { path: f, label: '' } })), /e\.csv has no column "": its columns are id, kind/)
+  s.task('g', () => ops['g.addGraph']('/g/G'))
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('/g/G', { nodes: { path: f, label: '' } })), /e\.csv has no column "": its columns are id, kind/)
   fs.writeFileSync(f, 'src,tgt\na,b\n')
-  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('G', { edges: { path: f, id: '' } })), /has no column ""/)
+  await assert.rejects(atask(s, 'i', () => ops['io.importCsv']('/g/G', { edges: { path: f, id: '' } })), /has no column ""/)
   done()
 })
 
@@ -713,18 +854,18 @@ test('a paged read with no limit refuses more than 1000 rows, and a read with a 
   const { s, ops, done } = fresh()
   const many = Array.from({ length: 1001 }, (_, i) => ({ id: `n${String(i).padStart(4, '0')}` }))
   s.task('g', () => {
-    ops['g.addGraph']('G'); ops['g.addNodes']('G', [...many, { id: 'hub' }])
-    ops['g.addEdges']('G', many.map((n, i) => ({ id: `e${i}`, src: 'hub', tgt: n.id })))
+    ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [...many, { id: 'hub' }])
+    ops['g.addEdges']('/g/G', many.map((n, i) => ({ id: `e${i}`, src: 'hub', tgt: n.id })))
   })
-  const v = s.task('v', () => ops['view.make']('G'))
+  const v = s.task('v', () => ops['view.make']('/g/G'))
   const msg = (what, more = '') => ({ message: `${what} gives more than 1000 rows: give limit (and offset) to read a page${more}` })
-  assert.throws(() => ops['g.nodes']('G'), msg('g.nodes', '; g.count gives the number of nodes of the graph'))
-  assert.throws(() => ops['g.edges']('G', {}), msg('g.edges', '; g.count gives the number of edges of the graph'))
-  assert.throws(() => ops['g.neighbors']('G', 'hub'), msg('g.neighbors'))
-  assert.throws(() => ops['view.nodes']('G', v), msg('view.nodes', '; view.get(graph, ref).nodes gives the number of nodes of the view'))
-  assert.equal(ops['g.nodes']('G', { limit: 2000 }).length, 1002)
-  assert.equal(ops['g.nodes']('G', { offset: 1000, limit: 1000 }).length, 2)
-  assert.equal(ops['g.nodes']('G', { label: 'none' }).length, 0, 'a filter that gives few rows needs no limit')
+  assert.throws(() => ops['g.nodes']('/g/G'), msg('g.nodes', '; g.count gives the number of nodes of the graph'))
+  assert.throws(() => ops['g.edges']('/g/G', {}), msg('g.edges', '; g.count gives the number of edges of the graph'))
+  assert.throws(() => ops['g.neighbors']('/g/G', 'hub'), msg('g.neighbors'))
+  assert.throws(() => ops['view.nodes'](`/g/G/:${v}`), msg('view.nodes', '; view.get(at).nodes gives the number of nodes of the view'))
+  assert.equal(ops['g.nodes']('/g/G', { limit: 2000 }).length, 1002)
+  assert.equal(ops['g.nodes']('/g/G', { offset: 1000, limit: 1000 }).length, 2)
+  assert.equal(ops['g.nodes']('/g/G', { label: 'none' }).length, 0, 'a filter that gives few rows needs no limit')
   done()
 })
 
@@ -732,9 +873,9 @@ test('a paged read with no limit refuses more than 1000 rows, and a read with a 
 function looked() {
   const t = fresh()
   t.s.task('g', () => {
-    t.ops['g.addGraph']('G')
-    t.ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }])
-    t.ops['g.addEdges']('G', [{ id: 'ab', src: 'a', tgt: 'b' }, { id: 'bc', src: 'b', tgt: 'c' }])
+    t.ops['g.addGraph']('/g/G')
+    t.ops['g.addNodes']('/g/G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+    t.ops['g.addEdges']('/g/G', [{ id: 'ab', src: 'a', tgt: 'b' }, { id: 'bc', src: 'b', tgt: 'c' }])
   })
   return t
 }
@@ -742,9 +883,9 @@ const nodeLook = (radius, color, title) => ({ radius, color, title })
 
 test('looks: view.show takes a look with an id, and view.nodeLooks gives each field as the value or none', () => {
   const { s, ops, done } = looked()
-  s.task('v', () => ops['view.show']('G', 'main', ['a', { id: 'b', radius: 3, color: '#f80' }], { edges: [{ id: 'ab', width: 0.5, title: 'knows' }] }))
-  assert.deepEqual(ops['view.nodeLooks']('G', 'main'), [['b', nodeLook(3, '#f80', none)]], 'a node with no look has no row')
-  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [['ab', { width: 0.5, color: none, title: 'knows' }]])
+  s.task('v', () => ops['view.show']('/g/G/main', ['a', { id: 'b', radius: 3, color: '#f80' }], { edges: [{ id: 'ab', width: 0.5, title: 'knows' }] }))
+  assert.deepEqual(ops['view.nodeLooks']('/g/G/main'), [['b', nodeLook(3, '#f80', none)]], 'a node with no look has no row')
+  assert.deepEqual(ops['view.edgeLooks']('/g/G/main'), [['ab', { width: 0.5, color: none, title: 'knows' }]])
   const d = s.drawView(s.viewOf('G', 'main'))
   assert.deepEqual(d.nodes.map(n => n[4]), [[], [['radius', 3], ['color', '#f80']]])
   assert.deepEqual(d.edges.map(e => e[4]), [[['width', 0.5], ['title', 'knows']]])
@@ -754,54 +895,54 @@ test('looks: view.show takes a look with an id, and view.nodeLooks gives each fi
 test('looks: a write on a view keeps the looks of the items that stay, and an edge that leaves loses its look', () => {
   const { s, ops, done } = looked()
   s.task('v', () => {
-    ops['view.show']('G', 'main', [{ id: 'a', title: 'A' }, 'b', 'c'], { edges: [{ id: 'ab', color: '#00ff00' }, { id: 'bc', width: 2 }] })
-    ops['view.place']('G', 'main', [['a', 1, 1]])
-    ops['view.layout']('G', 'main', { rounds: 1, keep: true })
-    ops['view.add']('G', 'main', ['a'])
-    ops['view.remove']('G', 'main', ['c'])
+    ops['view.show']('/g/G/main', [{ id: 'a', title: 'A' }, 'b', 'c'], { edges: [{ id: 'ab', color: '#00ff00' }, { id: 'bc', width: 2 }] })
+    ops['view.place']('/g/G/main', [['a', 1, 1]])
+    ops['view.layout']('/g/G/main', { rounds: 1, keep: true })
+    ops['view.add']('/g/G/main', ['a'])
+    ops['view.remove']('/g/G/main', ['c'])
   })
-  assert.deepEqual(ops['view.nodeLooks']('G', 'main'), [['a', nodeLook(none, none, 'A')]])
-  assert.deepEqual(ops['view.edgeLooks']('G', 'main').map(r => r[0]), ['ab'], 'bc left with c, with no error')
-  s.task('rm', () => ops['g.removeEdges']('G', ['ab']))
-  s.task('r', () => ops['view.refresh']('G', 'main'))
-  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [], 'the newest version has no edge ab')
-  assert.deepEqual(ops['view.nodeLooks']('G', 'main').map(r => r[0]), ['a'])
+  assert.deepEqual(ops['view.nodeLooks']('/g/G/main'), [['a', nodeLook(none, none, 'A')]])
+  assert.deepEqual(ops['view.edgeLooks']('/g/G/main').map(r => r[0]), ['ab'], 'bc left with c, with no error')
+  s.task('rm', () => ops['g.removeEdges']('/g/G', ['ab']))
+  s.task('r', () => ops['view.refresh']('/g/G/main'))
+  assert.deepEqual(ops['view.edgeLooks']('/g/G/main'), [], 'the newest version has no edge ab')
+  assert.deepEqual(ops['view.nodeLooks']('/g/G/main').map(r => r[0]), ['a'])
   done()
 })
 
 test('looks: view.look changes only the fields given, none removes one, and the nodes and positions stay', () => {
   const { s, ops, done } = looked()
   s.task('v', () => {
-    ops['view.show']('G', 'main', [{ id: 'a', radius: 1, color: '#123' }, 'b'], { edges: [{ id: 'ab', width: 1, title: 't' }] })
-    ops['view.place']('G', 'main', [['b', 5, 6]])
-    ops['view.look']('G', 'main', { nodes: [{ id: 'a', color: none, title: 'A' }, { id: 'b', radius: 2 }], edges: [{ id: 'ab', title: none }] })
+    ops['view.show']('/g/G/main', [{ id: 'a', radius: 1, color: '#123' }, 'b'], { edges: [{ id: 'ab', width: 1, title: 't' }] })
+    ops['view.place']('/g/G/main', [['b', 5, 6]])
+    ops['view.look']('/g/G/main', { nodes: [{ id: 'a', color: none, title: 'A' }, { id: 'b', radius: 2 }], edges: [{ id: 'ab', title: none }] })
   })
-  assert.deepEqual(ops['view.nodeLooks']('G', 'main'), [['a', nodeLook(1, none, 'A')], ['b', nodeLook(2, none, none)]])
-  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [['ab', { width: 1, color: none, title: none }]])
-  assert.deepEqual(ops['view.nodes']('G', 'main'), [['a', none], ['b', some({ x: 5, y: 6 })]])
-  s.task('clear', () => ops['view.look']('G', 'main', { edges: [{ id: 'ab', width: none }] }))
-  assert.deepEqual(ops['view.edgeLooks']('G', 'main'), [], 'a look with no field is no look')
+  assert.deepEqual(ops['view.nodeLooks']('/g/G/main'), [['a', nodeLook(1, none, 'A')], ['b', nodeLook(2, none, none)]])
+  assert.deepEqual(ops['view.edgeLooks']('/g/G/main'), [['ab', { width: 1, color: none, title: none }]])
+  assert.deepEqual(ops['view.nodes']('/g/G/main'), [['a', none], ['b', some({ x: 5, y: 6 })]])
+  s.task('clear', () => ops['view.look']('/g/G/main', { edges: [{ id: 'ab', width: none }] }))
+  assert.deepEqual(ops['view.edgeLooks']('/g/G/main'), [], 'a look with no field is no look')
   done()
 })
 
 test('looks: a look that the code reads can be written back as it is', () => {
   const { s, ops, done } = looked()
   s.task('v', () => {
-    ops['view.show']('G', 'main', [{ id: 'a', radius: 1, title: 'A' }, { id: 'b', color: '#123' }, 'c'], { edges: [{ id: 'ab', width: 2, color: '#fff' }, { id: 'bc', title: 't' }] })
-    ops['view.show']('G', 'copy', ['a', 'b', 'c'])
+    ops['view.show']('/g/G/main', [{ id: 'a', radius: 1, title: 'A' }, { id: 'b', color: '#123' }, 'c'], { edges: [{ id: 'ab', width: 2, color: '#fff' }, { id: 'bc', title: 't' }] })
+    ops['view.show']('/g/G/copy', ['a', 'b', 'c'])
   })
-  const nodes = ops['view.nodeLooks']('G', 'main'), edges = ops['view.edgeLooks']('G', 'main')
-  s.task('back', () => ops['view.look']('G', 'copy', { nodes: nodes.map(([id, l]) => ({ id, ...l })), edges: edges.map(([id, l]) => ({ id, ...l })) }))
-  assert.deepEqual([ops['view.nodeLooks']('G', 'copy'), ops['view.edgeLooks']('G', 'copy')], [nodes, edges])
+  const nodes = ops['view.nodeLooks']('/g/G/main'), edges = ops['view.edgeLooks']('/g/G/main')
+  s.task('back', () => ops['view.look']('/g/G/copy', { nodes: nodes.map(([id, l]) => ({ id, ...l })), edges: edges.map(([id, l]) => ({ id, ...l })) }))
+  assert.deepEqual([ops['view.nodeLooks']('/g/G/copy'), ops['view.edgeLooks']('/g/G/copy')], [nodes, edges])
   done()
 })
 
 test('looks: a look of an item that is not in the view is refused', () => {
   const { s, ops, done } = looked()
-  s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
-  assert.throws(() => s.task('n', () => ops['view.look']('G', 'main', { nodes: [{ id: 'c', radius: 1 }] })), /look of node "c", which is not in the view/)
-  assert.throws(() => s.task('e', () => ops['view.look']('G', 'main', { edges: [{ id: 'bc', width: 1 }] })), /look of edge "bc", which is not in the view/)
-  assert.throws(() => s.task('x', () => ops['view.add']('G', 'main', ['a'], { edges: [{ id: 'nope', width: 1 }] })), /look of edge "nope", which is not in the view/)
+  s.task('v', () => ops['view.show']('/g/G/main', ['a', 'b']))
+  assert.throws(() => s.task('n', () => ops['view.look']('/g/G/main', { nodes: [{ id: 'c', radius: 1 }] })), /look of node "c", which is not in the view/)
+  assert.throws(() => s.task('e', () => ops['view.look']('/g/G/main', { edges: [{ id: 'bc', width: 1 }] })), /look of edge "bc", which is not in the view/)
+  assert.throws(() => s.task('x', () => ops['view.add']('/g/G/main', ['a'], { edges: [{ id: 'nope', width: 1 }] })), /look of edge "nope", which is not in the view/)
   done()
 })
 
@@ -813,27 +954,27 @@ test('looks: the shape of a look is checked, with the place', () => {
     [[{ id: 'a', title: 'x'.repeat(1025) }], /at \[0\]\.title must be a string of at most 1024 characters/],
     [[{ id: 'a', size: 1 }], /at \[0\]\.size is not a key of it/],
     [[{ id: 'a', radius: some(1) }], /at \[0\]\.radius must be a finite number of 0 or more, or none/],
-  ]) assert.throws(() => s.task('v', () => ops['view.show']('G', 'main', items)), re, JSON.stringify(items))
-  for (const c of ['#abc', '#AABBCC', '#aabbcc80']) s.task('ok', () => ops['view.show']('G', 'main', [{ id: 'a', color: c }]))
+  ]) assert.throws(() => s.task('v', () => ops['view.show']('/g/G/main', items)), re, JSON.stringify(items))
+  for (const c of ['#abc', '#AABBCC', '#aabbcc80']) s.task('ok', () => ops['view.show']('/g/G/main', [{ id: 'a', color: c }]))
   done()
 })
 
 test('looks: view.make takes looks, and with from copies the looks of that view', () => {
   const { s, ops, done } = looked()
   const [v, w] = s.task('v', () => {
-    const v = ops['view.make']('G', { ids: [{ id: 'a', radius: 4 }, 'b', 'c'], edges: [{ id: 'bc', color: '#fff' }] })
-    return [v, ops['view.make']('G', { ids: ['a', { id: 'b', title: 'B' }], from: v })]
+    const v = ops['view.make']('/g/G', { ids: [{ id: 'a', radius: 4 }, 'b', 'c'], edges: [{ id: 'bc', color: '#fff' }] })
+    return [v, ops['view.make']('/g/G', { ids: ['a', { id: 'b', title: 'B' }], from: `/g/G/:${v}` })]
   })
-  assert.deepEqual(ops['view.nodeLooks']('G', v).map(r => r[0]), ['a'])
-  assert.deepEqual(ops['view.nodeLooks']('G', w), [['a', nodeLook(4, none, none)], ['b', nodeLook(none, none, 'B')]])
-  assert.deepEqual(ops['view.edgeLooks']('G', w), [], 'c is not in w, so bc is not')
+  assert.deepEqual(ops['view.nodeLooks'](`/g/G/:${v}`).map(r => r[0]), ['a'])
+  assert.deepEqual(ops['view.nodeLooks'](`/g/G/:${w}`), [['a', nodeLook(4, none, none)], ['b', nodeLook(none, none, 'B')]])
+  assert.deepEqual(ops['view.edgeLooks'](`/g/G/:${w}`), [], 'c is not in w, so bc is not')
   done()
 })
 
 test('looks: a change of a look only is a change of the drawn view', () => {
   const { s, ops, done } = looked()
-  const v = s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
-  const w = s.task('l', () => ops['view.look']('G', 'main', { nodes: [{ id: 'a', color: '#f00' }], edges: [{ id: 'ab', width: 2 }] }))
+  const v = s.task('v', () => ops['view.show']('/g/G/main', ['a', 'b']))
+  const w = s.task('l', () => ops['view.look']('/g/G/main', { nodes: [{ id: 'a', color: '#f00' }], edges: [{ id: 'ab', width: 2 }] }))
   const dv = s.drawView(v), dw = s.drawView(w)
   assert.deepEqual(dw.nodes.filter((n, i) => JSON.stringify(n) !== JSON.stringify(dv.nodes[i])).map(n => n[0]), ['a'])
   assert.deepEqual(dw.edges.map(e => [e[3], e[4]]), [['ab', [['width', 2]]]])
@@ -847,32 +988,32 @@ test('a read of a view that does not match its graph gives what it can, and one 
   const warnings = []
   const ops = makeOps(s, { pages: () => [], fly: () => ({ pages: 0 }), viewport: () => none }, { warn: w => warnings.push(w) })
   s.task('g', () => {
-    ops['g.addGraph']('G')
-    ops['g.addNodes']('G', [{ id: 'a' }, { id: 'b' }])
-    ops['g.addEdges']('G', [{ id: 'ab', src: 'a', tgt: 'b' }])
-    ops['view.show']('G', 'main', [{ id: 'a', radius: 1 }, 'b'], { edges: [{ id: 'ab', width: 2 }] })
+    ops['g.addGraph']('/g/G')
+    ops['g.addNodes']('/g/G', [{ id: 'a' }, { id: 'b' }])
+    ops['g.addEdges']('/g/G', [{ id: 'ab', src: 'a', tgt: 'b' }])
+    ops['view.show']('/g/G/main', [{ id: 'a', radius: 1 }, 'b'], { edges: [{ id: 'ab', width: 2 }] })
   })
   const w = s.viewOf('G', 'main'), at = s.view(w).version
-  assert.deepEqual(ops['view.nodes']('G', 'main').map(r => r[0]), ['a', 'b'])
+  assert.deepEqual(ops['view.nodes']('/g/G/main').map(r => r[0]), ['a', 'b'])
   assert.deepEqual(warnings, [], 'a view that matches gives no warning')
   const db = new DatabaseSync(file)
   db.exec("DELETE FROM node WHERE graph = 'G' AND id = 'b'; DELETE FROM edge WHERE graph = 'G' AND id = 'ab'")
   db.close()
   const again = makeOps(s, { pages: () => [], fly: () => ({ pages: 0 }), viewport: () => none }, { warn: w => warnings.push(w) })
-  assert.deepEqual(again['view.nodes']('G', 'main').map(r => r[0]), ['a', 'b'])
-  assert.deepEqual(again['view.nodeLooks']('G', 'main').map(r => r[0]), ['a'])
-  assert.deepEqual(again['view.edgeLooks']('G', 'main').map(r => r[0]), ['ab'])
-  assert.equal(again['view.get']('G', 'main').nodes, 2)
+  assert.deepEqual(again['view.nodes']('/g/G/main').map(r => r[0]), ['a', 'b'])
+  assert.deepEqual(again['view.nodeLooks']('/g/G/main').map(r => r[0]), ['a'])
+  assert.deepEqual(again['view.edgeLooks']('/g/G/main').map(r => r[0]), ['ab'])
+  assert.equal(again['view.get']('/g/G/main').nodes, 2)
   assert.deepEqual(warnings, [
     `view ${w} does not match version ${at} of graph G: it has nodes that the version does not have: "b"`,
     `view ${w} does not match version ${at} of graph G: it has looks of edges that the version does not have: "ab"`,
   ], 'each problem once, for all the reads of the view in one run')
   // A write on the name reads the old view too, and the new view matches its graph.
   warnings.length = 0
-  const fixed = s.task('fix', () => again['view.refresh']('G', 'main'))
+  const fixed = s.task('fix', () => again['view.refresh']('/g/G/main'))
   assert.equal(warnings.length, 0, 'the old view warned once in this run already')
   assert.deepEqual(s.viewProblems(fixed), [])
-  assert.deepEqual(again['view.nodes']('G', 'main').map(r => r[0]), ['a'])
+  assert.deepEqual(again['view.nodes']('/g/G/main').map(r => r[0]), ['a'])
   s.close(); fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -881,31 +1022,31 @@ test('a run does not check a view that it made: the view matched when it was mad
   const checked = []
   const viewProblems = s.viewProblems
   s.viewProblems = w => { checked.push(w); return viewProblems(w) }
-  s.task('v', () => ops['view.show']('G', 'main', ['a', 'b']))
+  s.task('v', () => ops['view.show']('/g/G/main', ['a', 'b']))
   const first = s.viewOf('G', 'main')
   assert.deepEqual(checked, [], 'a new name has no old view')
   // A second run. Each write on a name reads the old view: after the first write, the view that the write before it made.
   const run = makeOps(s, { pages: () => [], fly: () => ({ pages: 0 }), viewport: () => none })
-  s.task('loop', () => { for (let i = 0; i < 3; i++) run['view.place']('G', 'main', [['a', i, i]]) })
-  s.task('add', () => run['view.add']('G', 'main', ['c']))
-  const made = s.task('make', () => run['view.make']('G', { from: s.viewOf('G', 'main') }))
-  assert.deepEqual(run['view.nodes']('G', made).map(r => r[0]), ['a', 'b', 'c'])
+  s.task('loop', () => { for (let i = 0; i < 3; i++) run['view.place']('/g/G/main', [['a', i, i]]) })
+  s.task('add', () => run['view.add']('/g/G/main', ['c']))
+  const made = s.task('make', () => run['view.make']('/g/G', { from: '/g/G/main' }))
+  assert.deepEqual(run['view.nodes'](`/g/G/:${made}`).map(r => r[0]), ['a', 'b', 'c'])
   assert.deepEqual(checked, [first], 'only the view that this run did not make')
   done()
 })
 
 test('looks: a task fails when a later write replaces the edge of a look that a write on the view carried, with an end outside the view', () => {
   const { s, ops, done } = looked()
-  s.task('v', () => ops['view.show']('G', 'main', ['a', 'b'], { edges: [{ id: 'ab', width: 2 }] }))
+  s.task('v', () => ops['view.show']('/g/G/main', ['a', 'b'], { edges: [{ id: 'ab', width: 2 }] }))
   const move = tgt => s.task('carry', () => {
-    ops['g.addNodes']('G', [{ id: 'd' }])
-    ops['view.place']('G', 'main', [['a', 1, 1]])
-    ops['g.removeEdges']('G', ['ab'])
-    ops['g.addEdges']('G', [{ id: 'ab', src: 'a', tgt }])
+    ops['g.addNodes']('/g/G', [{ id: 'd' }])
+    ops['view.place']('/g/G/main', [['a', 1, 1]])
+    ops['g.removeEdges']('/g/G', ['ab'])
+    ops['g.addEdges']('/g/G', [{ id: 'ab', src: 'a', tgt }])
   })
   assert.throws(() => move('c'), /view \d+ has looks of edges with an end outside the view: "ab"/)
-  assert.throws(() => s.task('node', () => { ops['g.addNodes']('G', [{ id: 'd' }]); ops['view.place']('G', 'main', [['a', 1, 1]]); ops['g.removeNodes']('G', ['b']) }), /view \d+ has nodes that its version does not have: "b"/)
+  assert.throws(() => s.task('node', () => { ops['g.addNodes']('/g/G', [{ id: 'd' }]); ops['view.place']('/g/G/main', [['a', 1, 1]]); ops['g.removeNodes']('/g/G', ['b']) }), /view \d+ has nodes that its version does not have: "b"/)
   move('b')
-  assert.deepEqual(ops['view.edgeLooks']('G', 'main').map(r => r[0]), ['ab'], 'both ends in the view: the carried look stays')
+  assert.deepEqual(ops['view.edgeLooks']('/g/G/main').map(r => r[0]), ['ab'], 'both ends in the view: the carried look stays')
   done()
 })

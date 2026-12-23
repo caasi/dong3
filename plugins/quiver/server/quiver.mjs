@@ -51,22 +51,27 @@ let running = null   // { id, token, app, sock, ctl, version, cfg, url, also }
 let runs = Promise.resolve()  // one run at a time in a session: the store has one connection
 // The open event streams of the pages (#190, the model NavPage.tla in the design of #190). The URL of a page is the fact:
 // the page shows the view of its URL. The server holds the place of each stream and decides every change of it: a move of
-// a name takes the streams of that name at the old view to the new view, a new descendant of a view takes the streams with no
+// a name takes the streams of that name at the view that the new view was made from (placeAfter), a new descendant of a view takes the streams with no
 // name at their newest view to it, and a cam.go takes the streams that it selects. A stream: { graph, name, view, newest (the newest view in the last event: null when the name was
-// dropped), res, vp, vpAt, ping }.
+// dropped), seq (the last commit that the server had seen when it placed the stream or looked at its graph), res, vp, vpAt, ping }.
 const streams = new Set()
 const NO_VIEWPORT = { kind: 'none' }
 const streamsOf = graph => [...streams].filter(st => st.graph === graph)
 
 // The newest view of the place of a stream: of its name, or for a page with no name the newest descendant of its view (store.mjs).
-const newestOf = st => st.name != null ? reader().viewOf(st.graph, st.name) : reader().newestDescendant(st.view)
+// The last commit, and the newest view of a place at a commit. A stream keeps the commit that its place and its newest
+// view come from (seq). The server reads that commit first, and then reads the name at that commit: a commit of another
+// session between two reads then stays after seq, and the next notify applies it.
+const lastSeq = () => reader().logSince(Infinity).seq
+const newestAt = (st, seq) => st.name != null ? reader().viewOf(st.graph, st.name, { version: seq }) : reader().newestDescendant(st.view)
 // The one event: at {to, newest}. The SSE id gives the place after the event, and whether it was the newest view: the browser
 // sends it again in Last-Event-ID when the stream opens again, and the place of the page comes from it (openPlace).
-// newest: the read that placed the stream (notify, openPlace, go), so that a commit of another session between two reads
-// cannot leave the stream behind: the next notify would see no change.
-function sendAt(st, newest = newestOf(st)) {
+// newest and seq: the reads that placed the stream (notify, openPlace, go), see newestAt.
+// The SSE id ends with seq, so that a stream that opens again gets the place that an open stream has (openPlace).
+function sendAt(st, newest, seq) {
   st.newest = newest
-  const eid = `${st.name ?? ''}/${st.view}/${st.newest === st.view ? 1 : 0}`
+  st.seq = seq
+  const eid = `${st.name ?? ''}/${st.view}/${st.newest === st.view ? 1 : 0}/${seq}`
   st.res.write(`id: ${eid}\ndata: ${JSON.stringify({ kind: 'at', to: { graph: st.graph, name: st.name, view: st.view }, newest: st.newest })}\n\n`)
 }
 // Each place that has an open stream, for view.pages and behind: { graph, name, view, newest, pages }. placeOut in ops.mjs
@@ -88,15 +93,31 @@ function placesOf(graph) {
 // NavPage.tla, and of NavParent.tla for a stream with no name. Every other stream of the graph also gets the new newest
 // view, so that its hint is right.
 let watcher = null, sentSeq = null
+// The view of a stream of a name after the moves of the name since the commit st.seq, one move at a time (nameMoves).
+// A write makes a child of the view of its path, so the streams of the name at that view go to the child: for a write
+// on the name that is the newest view, and for a write on the name at an older view ('/g/G/main/:12') it is that
+// older view. Then a stream at the newest view stays, because the new view was not made from its view. A name that
+// moved in another way (view.name) takes the streams at the newest view. A stream that opens again uses the same
+// moves (openPlace), so it gets the place that an open stream has.
+// Known limit: a task that writes on a view with no name and gives its new view a name is a write from that view.
+function placeAfter(st, upto) {
+  let view = st.view, head = st.newest
+  for (const m of reader().nameMoves(st.graph, st.name, st.seq, upto)) {
+    if (m.kind === 'drop') { head = null; continue }
+    if (view === (m.kind === 'from' ? m.from : head)) view = m.view
+    head = m.view
+  }
+  return view
+}
 function notify() {
   if (sentSeq == null || !streams.size) return
   const log = reader().logSince(sentSeq), graphs = new Set()
   for (const row of log.rows) for (const g of [...row.scopes, ...row.views]) if (!g.startsWith('hom:')) graphs.add(g)
   for (const g of graphs) for (const st of streamsOf(g)) {
-    const n = newestOf(st)
-    if (n === st.newest) continue
-    if (st.view === st.newest && n != null) st.view = n
-    sendAt(st, n)
+    const n = newestAt(st, log.seq), view = st.name == null ? (st.view === st.newest && n != null ? n : st.view) : placeAfter(st, log.seq)
+    if (n === st.newest && view === st.view) { st.seq = log.seq; continue }
+    st.view = view
+    sendAt(st, n, log.seq)
   }
   sentSeq = log.seq
 }
@@ -164,24 +185,30 @@ function refuseBody(req, res, j) {
   if (j.kind === 'too-large') { req.resume(); res.writeHead(413, { ...HEADERS, Connection: 'close' }).end('the body is too large'); return }
   res.writeHead(400, HEADERS).end('the body must be a JSON object')
 }
-// Last-Event-ID: "<name>/<view>/<1 if it was the newest view>", from sendAt. The browser sends it back, so it is input from
+// Last-Event-ID: "<name>/<view>/<1 if it was the newest view>/<seq>", from sendAt. The browser sends it back, so it is input from
 // outside: anything else is ignored, and the stream opens at its URL. The graph comes from the view, not from the URL of the
 // stream: the browser opens the stream again at the URL that it first had, and a cam.go can have sent the page to another
 // graph since then (the spike model of 0.9, LeiAnyGraph). The token gives every graph of the session, so this gives no access
 // that a typed URL does not give.
-const LEI = /^([A-Za-z0-9_-]{0,64})\/([1-9][0-9]{0,15})\/([01])$/
-// It gives [place, newest]: newest is undefined when openPlace did not read it, so that sendAt reads it.
-function openPlace(graph, place, header) {
+const LEI = /^([A-Za-z0-9_-]{0,64})\/([1-9][0-9]{0,15})\/([01])\/([0-9]{1,15})$/
+// It gives [place, newest] at the commit seq. For a page with no name, the newest descendant has no commit to read it at,
+// so newest is the one read that placed the page: a second read could see a child that a commit made between the two,
+// and the stream would then keep an old view with a new newest view, and follow no more.
+function openPlace(graph, place, header, seq) {
+  const withNewest = at => [at, newestAt(at, seq)]
   const m = LEI.exec(header ?? '')
-  if (!m || m[1] === 'v') return [place, undefined]
+  if (!m || m[1] === 'v') return withNewest(place)
   const view = Number(m[2])
   let v = null
   try { v = reader().view(view) } catch {}
-  if (v == null) return [place, undefined]
+  if (v == null) return withNewest(place)
   const at = { graph: v.graph, name: m[1] || null, view }
-  if (m[3] !== '1') return [at, undefined]
-  // A page that was at the newest view goes to the newest view now: a reconnect replays no move (NavPage.tla, LeiAt).
-  const newest = newestOf(at)
+  // A page of a name gets the place that an open stream has: the moves of notify since the seq of its last event.
+  if (at.name != null)
+    return withNewest({ ...at, view: placeAfter({ ...at, newest: m[3] === '1' ? view : null, seq: Number(m[4]) }, seq) })
+  if (m[3] !== '1') return withNewest(at)
+  // A page with no name that was at its newest view goes to the newest view now: a reconnect replays no move (NavParent.tla, LeiAt).
+  const newest = newestAt(at, seq)
   return [{ ...at, view: newest ?? view }, newest]
 }
 async function handle(req, res) {
@@ -215,11 +242,13 @@ async function handle(req, res) {
     res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(reader().drawView(view)))
   } else if (route === 'GET /events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', ...HEADERS })
-    const [place, newest] = openPlace(graph, { graph, name: pageName, view }, req.headers['last-event-id'])
+    // The watcher starts before the stream reads its commit: a commit between the two is then after the commit of the
+    // watcher too, and the next notify looks at its graph.
+    watchCommits()
+    const seq = lastSeq(), [place, newest] = openPlace(graph, { graph, name: pageName, view }, req.headers['last-event-id'], seq)
     const st = { ...place, newest: null, res, vp: NO_VIEWPORT, vpAt: 0, ping: setInterval(() => res.write(': ping\n\n'), 15000) }
     streams.add(st)
-    watchCommits()
-    sendAt(st, newest)
+    sendAt(st, newest, seq)
     req.on('close', () => { clearInterval(st.ping); streams.delete(st); if (asked?.sts.delete(st) && !asked.sts.size) asked.end({ kind: 'closed' }) })
   } else if (route === 'POST /viewport') {
     const j = await readJson(req, 1024)
@@ -436,7 +465,7 @@ async function view({ graph, name, view: id, on }) {
     name ??= 'main'
     const w = reader().viewOf(graph, name)
     where = name; about = `graph ${graph}, view name ${name} (the page follows the name)`
-    if (w == null) about += `. No view has this name yet: the URL answers 404 until the agent runs view.show or view.add on the name`
+    if (w == null) about += `. No view has this name yet: the URL answers 404 until the agent runs view.show, view.add or view.name on the name`
   }
   // start() sets running before the daemon answers, so a call in that window must wait for the start too.
   let notes = []
@@ -447,7 +476,7 @@ async function view({ graph, name, view: id, on }) {
   return [`The page of ${about}: ${urlOf(r, graph, where)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
 }
 
-// A place of a cam op (parsePlace in ops.mjs) selects streams: /g/G/main (each stream of main, at any view), /g/G/main/:12
+// The place of a cam op (the record that parsePlace in ops.mjs gives for its path) selects streams: /g/G/main (each stream of main, at any view), /g/G/main/:12
 // (the streams of main at 12) or /g/G/:12 (the streams at 12 with no name). The code is not a trust boundary, but a view id that is
 // not a view of the graph (of another graph, or of none) must be said. A name with no stream selects none.
 function ownView(graph, id) {
@@ -547,13 +576,12 @@ async function snapshot(p, o = {}, until = Infinity) {
 // reaches the stream by the graph that it holds, not by the graph of its URL (the spike model of 0.9, NotifyByStream). A stream
 // that is down is not counted. The camera stays: a page fits a view only at its first draw, and when it shows no node.
 function go(from, to) {
-  const hit = selected(from), t = { ...to }
-  let newest
+  const hit = selected(from), t = { ...to }, seq = lastSeq()
   if (t.view == null) {
-    t.view = newest = reader().viewOf(t.graph, t.name)
+    t.view = newestAt(t, seq)
     if (t.view == null) throw new Error(`no view named ${t.name} in graph ${t.graph}`)
   } else ownView(t.graph, t.view)
-  for (const st of hit) { st.graph = t.graph; st.name = t.name; st.view = t.view; sendAt(st, newest) }
+  for (const st of hit) { st.graph = t.graph; st.name = t.name; st.view = t.view; sendAt(st, newestAt(st, seq), seq) }
   return { pages: hit.length }
 }
 
@@ -613,7 +641,7 @@ const TOOLS = [{
   inputSchema: {
     type: 'object',
     properties: {
-      code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield* g.addGraph(\'G\') })' },
+      code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield* g.addGraph(\'/g/G\') })' },
       lang: { type: 'string', enum: ['js', 'ts'], description: 'Optional. "ts": the code is TypeScript, and the host checks its types before the run. The default is "js".' },
     },
     required: ['code'],

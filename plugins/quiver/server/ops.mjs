@@ -194,7 +194,7 @@ export function forceLayout(ids, edges, { rounds = 200, seed = 1, fixed = new Ma
 
 const ALL = { limit: 1e9 }
 
-// A paged read with no limit reads 1000 rows. An agent that lists or counts the nodes with g.nodes('G') read
+// A paged read with no limit reads 1000 rows. An agent that lists or counts the nodes with g.nodes('/g/G') read
 // the first 1000 as the whole graph, so with no limit, more rows are an error, not a cut.
 const PAGE = 1000
 // count: the op that gives the number of these rows, when there is one.
@@ -214,19 +214,58 @@ const option = v => v == null ? none : some(v)
 // cam op takes (parsePlace).
 export const placeOut = p => ({ path: pathOf(p), name: option(p.name), view: p.view, newest: option(p.newest), pages: p.pages })
 
-// A place that a cam op names is the path of a page URL after the session id, without the token: /g/<graph>/<name>/:<id>,
-// /g/<graph>/:<id> (a view with no name) or /g/<graph>/<name> (view null: the name at any view, or its newest view). The
-// same form as the routes of the page server, so that the agent can copy it from a URL that the user gives. A query is
-// refused, so that the token does not go into the code of a run.
-const PLACE = /^\/g\/([A-Za-z0-9_-]{1,64})\/(?:([A-Za-z0-9_-]{1,64})(?:\/:([1-9][0-9]{0,15}))?|:([1-9][0-9]{0,15}))$/
+// An op names a graph, a view or a hom with a path. A path of a view is the path of a page URL after the session id,
+// without the token: /g/<graph>/<name>/:<id>, /g/<graph>/:<id> (a view with no name) or /g/<graph>/<name> (view null:
+// the name, at its newest view or at any view). The same form as the routes of the page server, so that the agent can
+// copy it from a URL that the user gives. /g/<graph> is a graph and /h/<hom> is a hom: these two are not page routes.
+// A query is refused, so that the token does not go into the code of a run.
+const ID = '[A-Za-z0-9_-]{1,64}', VIEW_ID = '[1-9][0-9]{0,15}'
+const PLACE = new RegExp(`^/g/(${ID})/(?:(${ID})(?:/:(${VIEW_ID}))?|:(${VIEW_ID}))$`)
+const NAME_AT = new RegExp(`^/g/(${ID})/(${ID})/:(${VIEW_ID})$`)
+const GRAPH = new RegExp(`^/g/(${ID})$`), NAME = new RegExp(`^/g/(${ID})/(${ID})$`), HOM = new RegExp(`^/h/(${ID})$`)
+export const FORMS = {
+  graph: '/g/<graph>',
+  view: '/g/<graph>/<name>, /g/<graph>/<name>/:<id> or /g/<graph>/:<id>',
+  name: '/g/<graph>/<name>',
+  nameAt: '/g/<graph>/<name>/:<id>',
+  hom: '/h/<hom>',
+  target: '/g/<graph> or /h/<hom>',
+}
+const WHAT = { graph: 'a graph', view: 'a view', name: 'a view name', nameAt: 'a view name at a view id', hom: 'a hom', target: 'a graph or a hom' }
+const notPath = (path, kind) => new Error(`${path} is not the path of ${WHAT[kind]}: give ${FORMS[kind]}${path.includes('?') ? ' (the path without the token, ?t=...)' : ''}`)
+// Each parser gives the record of its kind. The name v stays reserved (the old route /v/<view id>).
 export function parsePlace(path) {
   const m = PLACE.exec(path)
-  if (!m || m[2] === 'v') {
-    const why = path.includes('?') ? ': give the path without the token (?t=...)' : ''
-    throw new Error(`${path} is not a place: give /g/<graph>/<name>, /g/<graph>/<name>/:<id> or /g/<graph>/:<id>${why}`)
-  }
+  if (!m || m[2] === 'v') throw notPath(path, 'view')
   const id = m[3] ?? m[4]
   return { graph: m[1], name: m[2] ?? null, view: id == null ? null : Number(id) }
+}
+export function parseGraph(path) {
+  const m = GRAPH.exec(path)
+  if (!m) throw notPath(path, 'graph')
+  return { graph: m[1] }
+}
+export function parseName(path) {
+  const m = NAME.exec(path)
+  if (!m || m[2] === 'v') throw notPath(path, 'name')
+  return { graph: m[1], name: m[2] }
+}
+export function parseNameAt(path) {
+  const m = NAME_AT.exec(path)
+  if (!m || m[2] === 'v') throw notPath(path, 'nameAt')
+  return { graph: m[1], name: m[2], view: Number(m[3]) }
+}
+export function parseHom(path) {
+  const m = HOM.exec(path)
+  if (!m) throw notPath(path, 'hom')
+  return { hom: m[1] }
+}
+// The target of g.undo and g.history. scope: the argument that the store takes.
+export function parseTarget(path) {
+  const g = GRAPH.exec(path), h = HOM.exec(path)
+  if (g) return { graph: g[1], scope: g[1] }
+  if (h) return { scope: { hom: h[1] } }
+  throw notPath(path, 'target')
 }
 export const pathOf = p => `/g/${p.graph}/${p.name == null ? '' : p.name}${p.name != null && p.view != null ? '/' : ''}${p.view == null ? '' : `:${p.view}`}`
 const edgeOut = e => ({ ...e, label: option(e.label) })
@@ -257,10 +296,16 @@ const want = (text, test) => Object.assign((v, p) => { if (!test(v, p)) throw ne
 // The boundary (runtime.mjs) refuses a string with half of a character, at each depth.
 const str = Object.assign(want('must be a string', v => typeof v === 'string'), { ts: 'string' })
 const num = Object.assign(want('must be a number', v => typeof v === 'number'), { ts: 'number' })
-const viewId = Object.assign(want('must be a number', v => typeof v === 'number'), { ts: 'ViewId' })
-// A view name, or a view id: a write on an id moves no name, as a commit on a detached HEAD of git.
-const ref = Object.assign(want('must be a view name (a string) or a view id (a number)', v => typeof v === 'string' || typeof v === 'number'), { ts: 'Ref' })
-const place = Object.assign(want('must be a place: a string such as /g/<graph>/<name>/:<id>', v => typeof v === 'string'), { ts: 'Place', place: true })
+// A path: the check takes a string, and the op gets the record that parse gives (makeOps). ts: the type of the param
+// in edsl/, with the type argument that Parameters gives it.
+const pathOfKind = (kind, parse, ts) => Object.assign(want(`must be the path of ${WHAT[kind]}: a string such as ${kind === 'view' ? '/g/<graph>/<name>' : FORMS[kind]}`, v => typeof v === 'string'), { ts, parse })
+const graphAt = pathOfKind('graph', parseGraph, 'Graph<Path>'), viewAt = pathOfKind('view', parsePlace, 'View<Path>')
+const nameAt = pathOfKind('name', parseName, 'Name<Path>'), homAt = pathOfKind('hom', parseHom, 'Hom<Path>')
+const targetAt = pathOfKind('target', parseTarget, 'Target<Path>')
+const nameAtView = pathOfKind('nameAt', parseNameAt, 'NameAt<Path>')
+// A path inside an option: the op parses it.
+const homPath = Object.assign(want(homAt.want, v => typeof v === 'string'), { ts: 'Hom<Path>' })
+const viewPath = Object.assign(want(viewAt.want, v => typeof v === 'string'), { ts: 'View<Path>' })
 const bool = Object.assign(want('must be a boolean', v => typeof v === 'boolean'), { ts: 'boolean' })
 const scalar = Object.assign(want('must be a string, a number or a boolean', v => ['string', 'number', 'boolean'].includes(typeof v)), { ts: 'Scalar' })
 const words = ks => ks.length < 2 ? ks.join('') : `${ks.slice(0, -1).join(', ')} or ${ks.at(-1)}`
@@ -299,8 +344,6 @@ const unionTs = variants => variants.map(c => {
   const never = [...new Set(variants.flatMap(o => Object.keys(o.fields ?? {}).map(k => k.replace(/\?$/, ''))))].filter(k => !own.includes(k))
   return tsOf({ fields: { ...c.fields, ...Object.fromEntries(never.map(k => [`${k}?`, { ts: 'never' }])) } })
 }).join(' | ')
-const hom = obj({ hom: str })
-const target = Object.assign(want('must be a string or an object', (v, p) => typeof v === 'string' || (isPlain(v) && hom(v, p) === undefined)), { ts: unionTs([str, hom]) })
 const position = tuple(str, num, num)
 // A look (0.7). A field given as none removes the value that the item had, so the page uses its default.
 const isNone = v => isPlain(v) && v.tag === 'none' && keysAre(v, ['tag'])
@@ -326,63 +369,65 @@ const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: nu
 const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
   { ts: unionTs([toNode, toPoint]) })
 export const SHAPES = {
-  'g.addGraph': [['id', str]],
+  'g.addGraph': [['graph', graphAt]],
   'g.graphs': [],
-  'g.count': [['graph', str], ['o?', obj({ 'version?': num })]],
-  'g.addNodes': [['graph', str], ['nodes', listOf(obj({ id: str, 'labels?': listOf(str), 'props?': props }))]],
-  'g.addEdges': [['graph', str], ['edges', listOf(newEdge)]],
-  'g.removeNodes': [['graph', str], ['ids', listOf(str)]],
-  'g.removeEdges': [['graph', str], ['ids', listOf(str)]],
-  'g.setNodeProps': [['graph', str], ['patches', listOf(patch)]],
-  'g.setEdgeProps': [['graph', str], ['patches', listOf(patch)]],
-  'g.nodes': [['graph', str], ['o?', read]],
-  'g.edges': [['graph', str], ['o?', read]],
-  'g.neighbors': [['graph', str], ['id', str], ['o?', obj(page)]],
-  'g.darts': [['graph', str], ['o?', read]],
-  'g.addHom': [['id', str], ['dom', str], ['cod', str], ['o?', obj({ 'from?': str })]],
-  'g.mapNodes': [['hom', str], ['pairs', pairs]],
-  'g.mapEdges': [['hom', str], ['pairs', pairs]],
+  'g.count': [['graph', graphAt], ['o?', obj({ 'version?': num })]],
+  'g.addNodes': [['graph', graphAt], ['nodes', listOf(obj({ id: str, 'labels?': listOf(str), 'props?': props }))]],
+  'g.addEdges': [['graph', graphAt], ['edges', listOf(newEdge)]],
+  'g.removeNodes': [['graph', graphAt], ['ids', listOf(str)]],
+  'g.removeEdges': [['graph', graphAt], ['ids', listOf(str)]],
+  'g.setNodeProps': [['graph', graphAt], ['patches', listOf(patch)]],
+  'g.setEdgeProps': [['graph', graphAt], ['patches', listOf(patch)]],
+  'g.nodes': [['graph', graphAt], ['o?', read]],
+  'g.edges': [['graph', graphAt], ['o?', read]],
+  'g.neighbors': [['graph', graphAt], ['id', str], ['o?', obj(page)]],
+  'g.darts': [['graph', graphAt], ['o?', read]],
+  'g.addHom': [['hom', homAt], ['dom', graphAt], ['cod', graphAt], ['o?', obj({ 'from?': homPath })]],
+  'g.mapNodes': [['hom', homAt], ['pairs', pairs]],
+  'g.mapEdges': [['hom', homAt], ['pairs', pairs]],
   'g.homs': [],
-  'g.mapOf': [['hom', str]],
-  'g.checkHom': [['hom', str]],
-  'g.undo': [['target?', target]],
-  'g.history': [['target?', target]],
-  'view.make': [['graph', str], ['o?', obj({ 'ids?': listOf(item), 'from?': viewId, 'version?': num, 'positions?': listOf(position), 'edges?': listOf(edgeLook) })]],
-  'view.show': [['graph', str], ['ref', ref], ['ids', listOf(item)], ['o?', obj({ 'edges?': listOf(edgeLook) })]],
-  'view.add': [['graph', str], ['ref', ref], ['ids', listOf(item)], ['o?', obj({ 'edges?': listOf(edgeLook) })]],
-  'view.look': [['graph', str], ['ref', ref], ['o', obj({ 'nodes?': listOf(nodeLook), 'edges?': listOf(edgeLook) })]],
-  'view.remove': [['graph', str], ['ref', ref], ['ids', listOf(str)]],
-  'view.place': [['graph', str], ['ref', ref], ['rows', listOf(position)]],
-  'view.layout': [['graph', str], ['ref', ref], ['o?', obj({ 'rounds?': num, 'keep?': bool, 'seed?': num })]],
-  'view.refresh': [['graph', str], ['ref', ref]],
-  'view.name': [['graph', str], ['name', str], ['view', viewId]],
-  'view.drop': [['graph', str], ['name', str]],
-  'view.of': [['graph', str], ['name', str], ['o?', obj({ 'version?': num })]],
-  'view.names': [['graph?', str]],
-  'view.get': [['graph', str], ['ref', ref]],
-  'view.nodes': [['graph', str], ['ref', ref], ['o?', obj(page)]],
-  'view.nodeLooks': [['graph', str], ['ref', ref], ['o?', obj(page)]],
-  'view.edgeLooks': [['graph', str], ['ref', ref], ['o?', obj(page)]],
-  'view.pages': [['graph', str]],
+  'g.mapOf': [['hom', homAt]],
+  'g.checkHom': [['hom', homAt]],
+  'g.undo': [['target?', targetAt]],
+  'g.history': [['target?', targetAt]],
+  'view.make': [['graph', graphAt], ['o?', obj({ 'ids?': listOf(item), 'from?': viewPath, 'version?': num, 'positions?': listOf(position), 'edges?': listOf(edgeLook) })]],
+  'view.show': [['at', viewAt], ['ids', listOf(item)], ['o?', obj({ 'edges?': listOf(edgeLook) })]],
+  'view.add': [['at', viewAt], ['ids', listOf(item)], ['o?', obj({ 'edges?': listOf(edgeLook) })]],
+  'view.look': [['at', viewAt], ['o', obj({ 'nodes?': listOf(nodeLook), 'edges?': listOf(edgeLook) })]],
+  'view.remove': [['at', viewAt], ['ids', listOf(str)]],
+  'view.place': [['at', viewAt], ['rows', listOf(position)]],
+  'view.layout': [['at', viewAt], ['o?', obj({ 'rounds?': num, 'keep?': bool, 'seed?': num })]],
+  'view.refresh': [['at', viewAt]],
+  'view.name': [['at', nameAtView]],
+  'view.drop': [['name', nameAt]],
+  'view.of': [['name', nameAt], ['o?', obj({ 'version?': num })]],
+  'view.names': [['graph?', graphAt]],
+  'view.get': [['at', viewAt]],
+  'view.nodes': [['at', viewAt], ['o?', obj(page)]],
+  'view.nodeLooks': [['at', viewAt], ['o?', obj(page)]],
+  'view.edgeLooks': [['at', viewAt], ['o?', obj(page)]],
+  'view.pages': [['graph', graphAt]],
   'io.readCsv': [['path', str], ['o?', obj({ ...page, 'ragged?': bool })]],
-  'io.importCsv': [['graph', str], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'undirected?': bool, 'ragged?': bool }) })]],
-  'cam.go': [['from', place], ['to', place]],
-  'cam.fly': [['at', place], ['target', flyTo]],
-  'cam.viewport': [['at', place]],
-  'cam.snapshot': [['at', place], ['o?', obj({ 'box?': obj({ x: num, y: num, width: num, height: num }), 'px?': num })]],
+  'io.importCsv': [['graph', graphAt], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'undirected?': bool, 'ragged?': bool }) })]],
+  'cam.go': [['from', viewAt], ['to', viewAt]],
+  'cam.fly': [['at', viewAt], ['target', flyTo]],
+  'cam.viewport': [['at', viewAt]],
+  'cam.snapshot': [['at', viewAt], ['o?', obj({ 'box?': obj({ x: num, y: num, width: num, height: num }), 'px?': num })]],
 }
 const placeOf = path => path.map(k => typeof k === 'number' ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join('')
+function checkArg(op, i, check, value) {
+  try { check(value, []) } catch (e) {
+    if (!(e instanceof Bad)) throw e
+    throw new Error(`argument ${i + 1} of ${op}${e.path.length ? ` at ${placeOf(e.path)}` : ''} ${e.message}`)
+  }
+}
 function checkArgs(op, params, args) {
   let n = args.length
   while (n && args[n - 1] === undefined) n--
   if (n > params.length) throw new Error(params.length ? `${op} takes up to ${params.length} arguments, not ${n}` : `${op} takes no argument, not ${n}`)
   params.forEach(([name, check], i) => {
-    const of = `argument ${i + 1} of ${op}`
-    if (i >= n) { if (!name.endsWith('?')) throw new Error(`${of} is missing: it ${check.want}`); return }
-    try { check(args[i], []) } catch (e) {
-      if (!(e instanceof Bad)) throw e
-      throw new Error(`${of}${e.path.length ? ` at ${placeOf(e.path)}` : ''} ${e.message}`)
-    }
+    if (i >= n) { if (!name.endsWith('?')) throw new Error(`argument ${i + 1} of ${op} is missing: it ${check.want}`); return }
+    checkArg(op, i, check, args[i])
   })
 }
 
@@ -428,38 +473,47 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
   // A view that this run made matched when it was made, and the commit checks each write after it. So it is not
   // checked again: in a loop of writes on a name, each write reads the view that the write before it made.
   const makeView = (graph, opts) => { const w = s.makeView(graph, opts); checked.add(w); return w }
-  // The view of a ref: a name gives the view that it points to (or null when it has none), an id gives itself.
-  const viewOfRef = (graph, r) => {
-    if (typeof r === 'string') return s.viewOf(graph, r)
-    const g = s.view(r).graph
-    if (g !== graph) throw new Error(`view ${r} is a view of graph ${g}, not of ${graph}`)
-    return r
+  // The view of a path: a path with an id gives that view, and a name alone gives the view that it points to (or null
+  // when it has none).
+  const viewOfPath = p => {
+    if (p.view == null) return s.viewOf(p.graph, p.name)
+    const g = s.view(p.view).graph
+    if (g !== p.graph) throw new Error(`view ${p.view} is a view of graph ${g}, not of ${p.graph}`)
+    return p.view
   }
   // All rows of a view with their looks: [[id, x, y, look]].
   const rowsOf = w => { checkView(w); const looks = new Map(s.viewNodeLooks(w, ALL)); return s.viewNodes(w, ALL).map(row => [...row, looks.get(row[0]) ?? []]) }
-  const mustHave = (graph, r, w) => { if (w == null) throw new Error(`no view named ${r} in graph ${graph}`); return w }
-  // A write on a ref: f gets the rows of the old view ([[id, x, y, look]], x and y null for a node with no position),
-  // the version of the new view, and all rows of the old view, and gives the rows of the new one. A name gives a view of the newest
-  // version, with the old nodes that the newest version still has, and moves to it. An id keeps its version
-  // and moves no name. The new view is made also when it has the same rows: its id is the result. Its parent is the old
-  // view, as a git commit on a branch (a name) or on a detached HEAD (an id).
+  const mustHave = (p, w) => { if (w == null) throw new Error(`no view named ${p.name} in graph ${p.graph}`); return w }
+  const viewAtPath = p => checkView(mustHave(p, viewOfPath(p)))
+  // A write on a view path: f gets the rows of the old view ([[id, x, y, look]], x and y null for a node with no position),
+  // the version of the new view, and all rows of the old view, and gives the rows of the new one. A name alone
+  // (/g/G/main) gives a view of the newest version, with the old nodes that the newest version still has. A path with an
+  // id (/g/G/main/:12, /g/G/:12) starts from that view and keeps its version (keep: false gives the newest version, for
+  // view.refresh). A path with a name moves the name to the new view: with an id too, as git reset and a commit (#199).
+  // create: the op makes a name that has no view (view.show, view.add; view.name makes one too, with no rewrite). The
+  // other writes refuse such a name, also with an id, so that a wrong name does not make a new name while the real name stays.
+  // The new view is made also when it has the same rows: its id is the result. Its parent is the old view, as a git
+  // commit on a branch (a name) or on a detached HEAD (an id alone).
   // f changes no look: a node keeps the look that it had in the old view, and the looks of the old edges go to
   // the new view (makeView drops an edge that left). looks and edges: the items of the agent, merged over the
   // old looks (lookOf).
-  const rewrite = (graph, r, f, { create = false, looks = [], edges = [] } = {}) => {
-    const old = viewOfRef(graph, r)
-    if (old == null && !create) mustHave(graph, r, old)
+  const rewrite = (p, f, { create = false, keep = p.view != null, looks = [], edges = [] } = {}) => {
+    const { graph } = p
+    const old = viewOfPath(p)
+    // The name of a path with an id must have a view too: of the ops that call rewrite, only view.show and view.add make a name.
+    if (!create && p.name != null) mustHave(p, s.viewOf(graph, p.name))
     const all = old == null ? [] : rowsOf(old)
     let rows = all, version
-    if (typeof r === 'string') {
+    if (keep) version = s.view(old).version
+    else {
       const alive = new Set(s.present(graph, rows.map(row => row[0])))
       rows = rows.filter(row => alive.has(row[0]))
-    } else version = s.view(old).version
+    }
     const next = f(rows, version, all)
     const had = new Map(all.map(row => [row[0], row[3]]))
     const w = makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null), parent: old,
       ...looksOf(next.map(row => [row[0], row[1], row[2], had.get(row[0]) ?? []]), looks, edges, old == null ? [] : s.viewEdgeLooks(old, ALL)) })
-    if (typeof r === 'string') s.nameView(graph, r, w)
+    if (p.name != null) s.nameView(graph, p.name, w)
     return w
   }
   // A page reads only committed views: a cam op in a task would send the pages to the committed view, not to the writes of the
@@ -467,35 +521,35 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
   const outside = op => { if (s.openTasks()) throw new Error(`${op} cannot run inside a task: a page reads only committed views, so call the cam op after the task ends`) }
   const ops = {
     begin: name => s.begin(name), commit: () => { s.commit(); if (!s.openTasks()) committed() }, rollback: () => s.rollback(),
-    'g.addGraph': id => s.addGraph(id),
-    'g.addNodes': (graph, nodes) => s.addNodes(graph, nodes),
-    'g.addEdges': (graph, edges) => s.addEdges(graph, edges),
-    'g.removeNodes': (graph, ids) => s.removeNodes(graph, ids),
-    'g.removeEdges': (graph, ids) => s.removeEdges(graph, ids),
-    'g.setNodeProps': (graph, patches) => s.setNodeProps(graph, patchesIn('node', patches)),
-    'g.setEdgeProps': (graph, patches) => s.setEdgeProps(graph, patchesIn('edge', patches)),
-    'g.addHom': (id, dom, cod, opts) => s.addHom(id, dom, cod, opts),
-    'g.mapNodes': (hom, pairs) => s.mapNodes(hom, pairs),
-    'g.mapEdges': (hom, pairs) => s.mapEdges(hom, pairs),
-    'g.checkHom': hom => s.checkHom(hom),
-    'g.graphs': () => s.graphs(),
-    'g.homs': () => s.homs(),
-    'g.mapOf': hom => s.mapOf(hom),
-    'g.count': (graph, opts) => s.count(graph, opts),
-    'g.nodes': (graph, opts) => paged('g.nodes', opts, o => s.nodes(graph, o), 'g.count gives the number of nodes of the graph'),
-    'g.edges': (graph, opts) => paged('g.edges', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').map(edgeOut),
-    'g.neighbors': (graph, id, opts) => paged('g.neighbors', opts, o => s.neighbors(graph, id, o)).map(edgeOut),
+    'g.addGraph': ({ graph }) => s.addGraph(graph),
+    'g.addNodes': ({ graph }, nodes) => s.addNodes(graph, nodes),
+    'g.addEdges': ({ graph }, edges) => s.addEdges(graph, edges),
+    'g.removeNodes': ({ graph }, ids) => s.removeNodes(graph, ids),
+    'g.removeEdges': ({ graph }, ids) => s.removeEdges(graph, ids),
+    'g.setNodeProps': ({ graph }, patches) => s.setNodeProps(graph, patchesIn('node', patches)),
+    'g.setEdgeProps': ({ graph }, patches) => s.setEdgeProps(graph, patchesIn('edge', patches)),
+    'g.addHom': ({ hom }, dom, cod, { from } = {}) => s.addHom(hom, dom.graph, cod.graph, from == null ? {} : { from: parseHom(from).hom }),
+    'g.mapNodes': ({ hom }, pairs) => s.mapNodes(hom, pairs),
+    'g.mapEdges': ({ hom }, pairs) => s.mapEdges(hom, pairs),
+    'g.checkHom': ({ hom }) => s.checkHom(hom),
+    'g.graphs': () => s.graphs().map(g => ({ ...g, path: `/g/${g.id}` })),
+    'g.homs': () => s.homs().map(h => ({ ...h, path: `/h/${h.id}` })),
+    'g.mapOf': ({ hom }) => s.mapOf(hom),
+    'g.count': ({ graph }, opts) => s.count(graph, opts),
+    'g.nodes': ({ graph }, opts) => paged('g.nodes', opts, o => s.nodes(graph, o), 'g.count gives the number of nodes of the graph'),
+    'g.edges': ({ graph }, opts) => paged('g.edges', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').map(edgeOut),
+    'g.neighbors': ({ graph }, id, opts) => paged('g.neighbors', opts, o => s.neighbors(graph, id, o)).map(edgeOut),
     // A page is a page of edges: each edge gives 1 or 2 darts, so the darts of an edge stay in one page.
-    'g.darts': (graph, opts) => paged('g.darts', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').flatMap(dartsOf),
-    'g.history': graph => s.history(graph).map(c => ({ ...c, undo: option(c.undo) })),
-    'g.undo': graph => { const r = option(s.undo(graph)); committed(); return r },
+    'g.darts': ({ graph }, opts) => paged('g.darts', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').flatMap(dartsOf),
+    'g.history': target => s.history(target?.scope).map(c => ({ ...c, undo: option(c.undo) })),
+    'g.undo': target => { const r = option(s.undo(target?.scope)); committed(); return r },
     // The view ops. A view never changes: each write makes a new view (rewrite).
     // from copies the positions and the looks of a view, for the nodes and the edges of the new one.
-    'view.make': (graph, { ids: items, from, version, positions = [], edges = [] } = {}) => {
+    'view.make': ({ graph }, { ids: items, from: source, version, positions = [], edges = [] } = {}) => {
       let { ids, looks } = items == null ? { looks: [] } : split(items)
-      if (from == null) return makeView(graph, { ids, version, positions, ...looksOf((ids ?? []).map(id => [id]), looks, edges, []) })
-      const source = s.view(from).graph
-      if (source !== graph) throw new Error(`view ${from} is a view of graph ${source}, not of ${graph}`)
+      if (source === undefined) return makeView(graph, { ids, version, positions, ...looksOf((ids ?? []).map(id => [id]), looks, edges, []) })
+      const from = viewAtPath(parsePlace(source))
+      if (s.view(from).graph !== graph) throw new Error(`view ${from} is a view of graph ${s.view(from).graph}, not of ${graph}`)
       ids ??= s.nodes(graph, { ...ALL, version }).map(n => n.id)
       const inView = new Set(ids)
       const prior = new Map(rowsOf(from).filter(r => inView.has(r[0])).map(r => [r[0], r]))
@@ -504,78 +558,72 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
       return makeView(graph, { ids, version, positions: [...copied, ...positionRows(positions)], ...looksOf(rows, looks, edges, s.viewEdgeLooks(from, ALL)) })
     },
     // The positions and the looks of the nodes that stay are kept. makeView refuses an id that the version does not have.
-    'view.show': (graph, r, items, { edges = [] } = {}) => {
+    'view.show': (p, items, { edges = [] } = {}) => {
       const { ids, looks } = split(items)
-      return rewrite(graph, r, rows => {
+      return rewrite(p, rows => {
         const at = new Map(rows.map(row => [row[0], row]))
         return [...new Set(ids)].map(id => at.get(id) ?? [id, null, null])
       }, { create: true, looks, edges })
     },
-    'view.add': (graph, r, items, { edges = [] } = {}) => {
+    'view.add': (p, items, { edges = [] } = {}) => {
       const { ids, looks } = split(items)
-      return rewrite(graph, r, rows => {
+      return rewrite(p, rows => {
         const have = new Set(rows.map(row => row[0]))
         return [...rows, ...[...new Set(ids)].filter(id => !have.has(id)).map(id => [id, null, null])]
       }, { create: true, looks, edges })
     },
-    // The looks of the items change, and the positions stay. On a name, the new view is of the newest version, as
-    // for every write on a name: a node that the newest version does not have leaves. On an id, the nodes stay.
-    'view.look': (graph, r, { nodes = [], edges = [] }) => rewrite(graph, r, rows => rows, { looks: nodes, edges }),
+    // The looks of the items change, and the positions stay. On a name alone, the new view is of the newest version, as
+    // for every such write: a node that the newest version does not have leaves. On a path with an id, the nodes stay.
+    'view.look': (p, { nodes = [], edges = [] }) => rewrite(p, rows => rows, { looks: nodes, edges }),
     // An id that the old view does not have is an error, as in view.place. A node that the newest version
     // removed is still in the old view, so its removal is not an error.
-    'view.remove': (graph, r, ids) => rewrite(graph, r, (rows, version, all) => {
+    'view.remove': (p, ids) => rewrite(p, (rows, version, all) => {
       const had = new Set(all.map(row => row[0]))
       const missing = ids.find(id => !had.has(id))
       if (missing != null) throw new Error(`node ${JSON.stringify(missing)} is not in the view`)
       const gone = new Set(ids)
       return rows.filter(row => !gone.has(row[0]))
     }),
-    'view.place': (graph, r, rows) => rewrite(graph, r, old => {
+    'view.place': (p, rows) => rewrite(p, old => {
       const placed = new Map(positionRows(rows).map(row => [row[0], row]))
       const inView = new Set(old.map(row => row[0]))
       for (const id of placed.keys()) if (!inView.has(id)) throw new Error(`position of node ${JSON.stringify(id)}, which is not in the view`)
       return old.map(row => placed.get(row[0]) ?? row)
     }),
-    'view.layout': (graph, r, opts = {}) => rewrite(graph, r, (rows, version) => {
+    'view.layout': (p, opts = {}) => rewrite(p, (rows, version) => {
       const ids = rows.map(row => row[0])
-      const edges = s.edgesAmong(graph, ids, { version })
+      const edges = s.edgesAmong(p.graph, ids, { version })
       const fixed = new Map(opts.keep ? rows.filter(row => row[1] != null).map(row => [row[0], [row[1], row[2]]]) : [])
       const pos = forceLayout(ids, edges, { rounds: opts.rounds, seed: opts.seed, fixed, until })
       late(until, 'the layout (use fewer rounds)')
       return pos
     }),
-    // A name: the nodes of its view that the newest version still has (rewrite). An id: the same, as a new view of the newest version.
-    'view.refresh': (graph, r) => {
-      if (typeof r === 'string') return rewrite(graph, r, rows => rows)
-      const old = viewOfRef(graph, r), all = rowsOf(old)
-      const alive = new Set(s.present(graph, all.map(row => row[0])))
-      const rows = all.filter(row => alive.has(row[0]))
-      return makeView(graph, { ids: rows.map(row => row[0]), positions: rows.filter(row => row[1] != null), parent: old, ...looksOf(rows, [], [], s.viewEdgeLooks(old, ALL)) })
+    // The nodes of the view that the newest version still has, as a view of the newest version, also for a path with an id.
+    'view.refresh': p => rewrite(p, rows => rows, { keep: false }),
+    'view.name': ({ graph, name, view }) => s.nameView(graph, name, view),
+    'view.drop': ({ graph, name }) => s.dropName(graph, name),
+    'view.of': ({ graph, name }, opts) => option(s.viewOf(graph, name, opts)),
+    'view.names': g => (g == null ? s.allNames() : s.names(g.graph).map(n => ({ graph: g.graph, ...n }))).map(n => ({ ...n, path: `/g/${n.graph}/${n.name}` })),
+    'view.get': p => s.view(viewAtPath(p)),
+    'view.nodes': (p, opts) => {
+      const w = viewAtPath(p)
+      return paged('view.nodes', opts, o => s.viewNodes(w, o), 'view.get(at).nodes gives the number of nodes of the view').map(([id, x, y]) => [id, x == null ? none : some({ x, y })])
     },
-    'view.name': (graph, name, view) => s.nameView(graph, name, view),
-    'view.drop': (graph, name) => s.dropName(graph, name),
-    'view.of': (graph, name, opts) => option(s.viewOf(graph, name, opts)),
-    'view.names': graph => graph == null ? s.allNames() : s.names(graph).map(n => ({ graph, ...n })),
-    'view.get': (graph, r) => s.view(checkView(mustHave(graph, r, viewOfRef(graph, r)))),
-    'view.nodes': (graph, r, opts) => {
-      const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
-      return paged('view.nodes', opts, o => s.viewNodes(w, o), 'view.get(graph, ref).nodes gives the number of nodes of the view').map(([id, x, y]) => [id, x == null ? none : some({ x, y })])
-    },
-    'view.nodeLooks': (graph, r, opts) => {
-      const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
+    'view.nodeLooks': (p, opts) => {
+      const w = viewAtPath(p)
       return paged('view.nodeLooks', opts, o => s.viewNodeLooks(w, o)).map(([id, l]) => [id, lookOut(LOOK.node, l)])
     },
-    'view.edgeLooks': (graph, r, opts) => {
-      const w = checkView(mustHave(graph, r, viewOfRef(graph, r)))
+    'view.edgeLooks': (p, opts) => {
+      const w = viewAtPath(p)
       return paged('view.edgeLooks', opts, o => s.viewEdgeLooks(w, o)).map(([id, l]) => [id, lookOut(LOOK.edge, l)])
     },
-    'view.pages': graph => cam.pages(graph).map(placeOut),
+    'view.pages': ({ graph }) => cam.pages(graph).map(placeOut),
     'io.readCsv': (path, opts) => readCsv(path, opts, until),
     // Many rows in one op: a row through the sandbox costs about 11 us with the boundary check (100k nodes built and
     // sent in one op, 2026-12-11, on one machine; another machine measured 16 us; about 5 to 10 us without the
     // check), and its memory is limited. The copy of the boundary counts in the limit of a step (2 s): 200000 rows
     // passed it on one machine, and 50000 rows of 40 props did not, so reference.mjs gives a number of values (runtime.mjs).
-    'io.importCsv': async (graph, { nodes, edges } = {}) => {
+    'io.importCsv': async ({ graph }, { nodes, edges } = {}) => {
       let n = 0, m = 0
       if (nodes) {
         const idCol = nodes.id ?? 'id', labelCol = nodes.label
@@ -603,22 +651,27 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
       }
       return { nodes: n, edges: m }
     },
-    'cam.go': (from, to) => (outside('cam.go'), cam.go(parsePlace(from), parsePlace(to))),
-    'cam.fly': (at, target) => (outside('cam.fly'), cam.fly(parsePlace(at), target)),
-    'cam.viewport': at => (outside('cam.viewport'), cam.viewport(parsePlace(at))),
-    'cam.snapshot': (at, o) => (outside('cam.snapshot'), cam.snapshot(parsePlace(at), o, until)),
+    'cam.go': (from, to) => (outside('cam.go'), cam.go(from, to)),
+    'cam.fly': (at, target) => (outside('cam.fly'), cam.fly(at, target)),
+    'cam.viewport': at => (outside('cam.viewport'), cam.viewport(at)),
+    'cam.snapshot': (at, o) => (outside('cam.snapshot'), cam.snapshot(at, o, until)),
   }
   for (const [op, params] of Object.entries(SHAPES)) {
     const fn = ops[op]
-    // g.undo names its graph in target: an undo that commits nothing (refused, or nothing to undo) still uses the graph.
-    const named = params[0]?.[0].startsWith('graph') || op === 'g.undo'
-    // A cam op names its graphs in its places: a go to another graph uses both graphs, so behind can name the page there.
-    const places = params.flatMap(([, check], i) => check.place ? [i] : [])
     ops[op] = (...args) => {
+      // The paths first, before the count and the other shapes: a call of an older form (view.get('G', 'main')) then
+      // gets the form of the path, not "takes up to 1 arguments". The op gets the record of each path. A run uses each
+      // graph that a path names, also when the op commits nothing (an undo that is refused) and when the graph is the
+      // target of a go: behind can name a page there.
+      const parsed = args.map((a, i) => {
+        const check = params[i]?.[1]
+        if (a === undefined || !check?.parse) return a
+        checkArg(op, i, check, a)
+        return check.parse(a)
+      })
       checkArgs(op, params, args)
-      if (named && typeof args[0] === 'string') used(args[0])
-      for (const i of places) used(parsePlace(args[i]).graph)
-      return fn(...args)
+      for (const [i, a] of parsed.entries()) if (params[i]?.[1].parse && a !== undefined && a.graph !== undefined) used(a.graph)
+      return fn(...parsed)
     }
   }
   return ops
