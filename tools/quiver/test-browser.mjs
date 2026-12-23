@@ -42,17 +42,17 @@ async function test(name, fn) {
 
 // Graph g: names a, b, c with different views, and a view id.
 await run(`yield* task('make', function* () {
-  yield* g.addGraph('g')
-  yield* g.addNodes('g', ['n1', 'n2', 'n3', 'n4', 'n5'].map(id => ({ id, labels: ['L'] })))
-  yield* g.addEdges('g', [{ id: 'e1', src: 'n1', tgt: 'n2' }, { id: 'e2', src: 'n2', tgt: 'n3' }, { id: 'e3', src: 'n3', tgt: 'n4' }])
-  yield* view.show('g', 'a', ['n1', 'n2'])
-  yield* view.place('g', 'a', [['n1', 0, 0], ['n2', 5, 0]])
-  yield* view.show('g', 'b', ['n2', 'n3', 'n4'])
-  yield* view.place('g', 'b', [['n2', 0, 0], ['n3', 5, 0], ['n4', 10, 0]])
-  yield* view.show('g', 'c', ['n1', 'n5'])
-  yield* view.place('g', 'c', [['n1', 0, 0], ['n5', 5, 5]])
+  yield* g.addGraph('/g/g')
+  yield* g.addNodes('/g/g', ['n1', 'n2', 'n3', 'n4', 'n5'].map(id => ({ id, labels: ['L'] })))
+  yield* g.addEdges('/g/g', [{ id: 'e1', src: 'n1', tgt: 'n2' }, { id: 'e2', src: 'n2', tgt: 'n3' }, { id: 'e3', src: 'n3', tgt: 'n4' }])
+  yield* view.show('/g/g/a', ['n1', 'n2'])
+  yield* view.place('/g/g/a', [['n1', 0, 0], ['n2', 5, 0]])
+  yield* view.show('/g/g/b', ['n2', 'n3', 'n4'])
+  yield* view.place('/g/g/b', [['n2', 0, 0], ['n3', 5, 0], ['n4', 10, 0]])
+  yield* view.show('/g/g/c', ['n1', 'n5'])
+  yield* view.place('/g/g/c', [['n1', 0, 0], ['n5', 5, 5]])
 })`)
-const idOf = async name => (await run(`return (yield* view.of('g', '${name}')).value`))
+const idOf = async name => (await run(`return (yield* view.of('/g/g/${name}')).value`))
 const A = await idOf('a'), B = await idOf('b'), C = await idOf('c')
 const url = (await call('view', { graph: 'g', name: 'a' })).content[0].text.match(/https:\/\/\S+/)[0]
 const withRef = seg => url.replace('/g/g/a?', `/g/g/${seg}?`)
@@ -78,11 +78,11 @@ async function open(u = url) {
 const nodesOf = page => page.evaluate(() => [...window.__quiver.G.ids].sort())
 const segOf = page => page.evaluate(() => location.pathname.replace(/^.*\/g\/g\//, ''))
 const hintOf = page => page.evaluate(() => window.__quiver.hint)
-const pagesOf = async () => (await run(`return yield view.pages('g')`)).map(p => [p.name.tag === 'some' ? p.name.value : null, p.view, p.newest.tag === 'some' ? p.newest.value : null, p.pages]).sort()
+const pagesOf = async () => (await run(`return yield view.pages('/g/g')`)).map(p => [p.name.tag === 'some' ? p.name.value : null, p.view, p.newest.tag === 'some' ? p.newest.value : null, p.pages]).sort()
 const segIs = (page, seg) => page.waitForFunction(s => location.pathname.endsWith(`/g/g/${s}`), seg, { timeout: 8000 })
 const drawnIs = (page, ids) => page.waitForFunction(w => JSON.stringify([...window.__quiver.G.ids].sort()) === w, JSON.stringify(ids), { timeout: 8000 })
 const hintIs = (page, text) => page.waitForFunction(t => window.__quiver.hint === t, text, { timeout: 8000 })
-const refresh = name => run(`return yield* task('refresh ${name}', function* () { return yield view.refresh('g', '${name}') })`)
+const refresh = name => run(`return yield* task('refresh ${name}', function* () { return yield view.refresh('/g/g/${name}') })`)
 const closed = async ctx => { await ctx.close(); await sleep(300) }
 
 await test('the bare name answers 302 to its newest view: the page shows it, with no hint, and keeps nothing in history.state', async () => {
@@ -98,7 +98,7 @@ await test('the bare name answers 302 to its newest view: the page shows it, wit
 await test('a move of the name: the page at the newest view follows with a new entry; Back shows the older view with the hint, Forward returns', async () => {
   const { ctx, page } = await open()
   const n = await page.evaluate(() => history.length)
-  await run(`yield* task('show', function* () { yield view.add('g', 'a', ['n3']) })`)
+  await run(`yield* task('show', function* () { yield view.add('/g/g/a', ['n3']) })`)
   const A2 = await idOf('a')
   await segIs(page, `a/:${A2}`); await drawnIs(page, ['n1', 'n2', 'n3'])
   assert.equal(await page.evaluate(() => history.length), n + 1, 'the move pushed a new entry')
@@ -107,9 +107,9 @@ await test('a move of the name: the page at the newest view follows with a new e
   await segIs(page, `a/:${A}`); await drawnIs(page, ['n1', 'n2'])
   await hintIs(page, 'a newer view of a')
   await until('the server holds the place of the page', async () => JSON.stringify(await pagesOf()) === JSON.stringify([['a', A, A2, 1]]))
-  const late = JSON.parse((await call('run', { code: `return yield g.count('g')` })).content[0].text)
+  const late = JSON.parse((await call('run', { code: `return yield g.count('/g/g')` })).content[0].text)
   assert.deepEqual(late.behind, [{ graph: 'g', path: `/g/g/a/:${A}`, name: { tag: 'some', value: 'a' }, view: A, newest: { tag: 'some', value: A2 }, pages: 1 }])
-  await run(`yield* task('again', function* () { yield view.add('g', 'a', ['n4']) })`)
+  await run(`yield* task('again', function* () { yield view.add('/g/g/a', ['n4']) })`)
   const A3 = await idOf('a')
   await sleep(500)
   assert.equal(await segOf(page), `a/:${A}`, 'a page at an older view stays when the name moves')
@@ -141,12 +141,12 @@ await test('cam.go sends the page to another name and pushes an entry, so Back r
 
 await test('cam.go sends the page to another graph with no reload: the title, the camera and Back', async () => {
   await run(`yield* task('h', function* () {
-    yield* g.addGraph('h')
-    yield* g.addNodes('h', [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }])
-    yield* view.show('h', 'main', ['m1', 'm2', 'm3'])
-    yield* view.place('h', 'main', [['m1', 100, 100], ['m2', 105, 100], ['m3', 110, 100]])
+    yield* g.addGraph('/g/h')
+    yield* g.addNodes('/g/h', [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }])
+    yield* view.show('/g/h/main', ['m1', 'm2', 'm3'])
+    yield* view.place('/g/h/main', [['m1', 100, 100], ['m2', 105, 100], ['m3', 110, 100]])
   })`)
-  const H = (await run(`return (yield* view.of('h', 'main')).value`)), head = await idOf('a')
+  const H = (await run(`return (yield* view.of('/g/h/main')).value`)), head = await idOf('a')
   const { ctx, page } = await open()
   await page.evaluate(() => { window.__doc = 1 })
   const cam0 = await page.evaluate(() => ({ ...window.__quiver.cam }))
@@ -161,9 +161,9 @@ await test('cam.go sends the page to another graph with no reload: the title, th
   assert.equal(await hintOf(page), null)
   // A move of the name of h reaches the page; a move of g does not.
   await refresh('a')
-  const H2 = await run(`return yield* task('rh', function* () { return yield view.refresh('h', 'main') })`)
+  const H2 = await run(`return yield* task('rh', function* () { return yield view.refresh('/g/h/main') })`)
   await page.waitForFunction(h => location.pathname.endsWith(`/g/h/main/:${h}`), H2, { timeout: 8000 })
-  assert.deepEqual((await run(`return yield view.pages('h')`)).map(p => [p.path, p.pages]), [[`/g/h/main/:${H2}`, 1]])
+  assert.deepEqual((await run(`return yield view.pages('/g/h')`)).map(p => [p.path, p.pages]), [[`/g/h/main/:${H2}`, 1]])
   await page.goBack(); await page.goBack()
   await segIs(page, `a/:${head}`); await drawnIs(page, ['n1', 'n2', 'n3', 'n4'])
   assert.equal(await page.title(), 'quiver: g')
@@ -225,7 +225,7 @@ await test('a page of one view (:id) at the newest view follows it; at an older 
 
 await test('a drop of the name shows the hint with no link', async () => {
   const { ctx, page } = await open(withRef('c'))
-  await run(`yield* task('drop', function* () { yield view.drop('g', 'c') })`)
+  await run(`yield* task('drop', function* () { yield view.drop('/g/g/c') })`)
   await hintIs(page, 'the name c was dropped')
   assert.equal(await page.locator('#hint a').count(), 0)
   await closed(ctx)
@@ -290,7 +290,7 @@ await test('while the view of the URL loads, the page shows the bar at the top; 
 })
 
 await test('two loads that answer in the other order: the page draws the view of its URL, not the late answer', async () => {
-  const [x, y] = await run(`return yield* task('xy', function* () { return [yield view.make('g', { ids: ['n4'] }), yield view.make('g', { ids: ['n5'] })] })`)
+  const [x, y] = await run(`return yield* task('xy', function* () { return [yield view.make('/g/g', { ids: ['n4'] }), yield view.make('/g/g', { ids: ['n5'] })] })`)
   const { ctx, page } = await open()
   await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
   let slow = null
@@ -485,11 +485,11 @@ await test('a coordinate fly that comes before the first draw plays after it: th
 await test('a directed edge has the head of an arrow at its tgt end, as a line and as a curve; an undirected edge has none', async () => {
   // Four edges from left (x 0) to right (x 20): rows 0 and 1 are plain GL lines, rows 2 and 3 are curves (a width look).
   await run(`yield* task('arrows', function* () {
-    yield* g.addGraph('arrows')
-    yield* g.addNodes('arrows', [0, 1, 2, 3].flatMap(i => [{ id: 'l' + i }, { id: 'r' + i }]))
-    yield* g.addEdges('arrows', [{ id: 'e0', src: 'l0', tgt: 'r0' }, { id: 'e1', ends: ['l1', 'r1'] }, { id: 'e2', src: 'r2', tgt: 'l2' }, { id: 'e3', ends: ['r3', 'l3'] }])
-    yield* view.show('arrows', 'main', [0, 1, 2, 3].flatMap(i => ['l' + i, 'r' + i]), { edges: [{ id: 'e2', width: 0.1 }, { id: 'e3', width: 0.1 }] })
-    yield* view.place('arrows', 'main', [0, 1, 2, 3].flatMap(i => [['l' + i, 0, 6 * i], ['r' + i, 20, 6 * i]]))
+    yield* g.addGraph('/g/arrows')
+    yield* g.addNodes('/g/arrows', [0, 1, 2, 3].flatMap(i => [{ id: 'l' + i }, { id: 'r' + i }]))
+    yield* g.addEdges('/g/arrows', [{ id: 'e0', src: 'l0', tgt: 'r0' }, { id: 'e1', ends: ['l1', 'r1'] }, { id: 'e2', src: 'r2', tgt: 'l2' }, { id: 'e3', ends: ['r3', 'l3'] }])
+    yield* view.show('/g/arrows/main', [0, 1, 2, 3].flatMap(i => ['l' + i, 'r' + i]), { edges: [{ id: 'e2', width: 0.1 }, { id: 'e3', width: 0.1 }] })
+    yield* view.place('/g/arrows/main', [0, 1, 2, 3].flatMap(i => [['l' + i, 0, 6 * i], ['r' + i, 20, 6 * i]]))
   })`)
   const { ctx, page } = await open(url.replace('/g/g/a?', '/g/arrows/main?'))
   assert.deepEqual(await page.evaluate(() => { const { lines, heads, curves } = window.__quiver.G; return { lines, heads, curves } }), { lines: 2, heads: 1, curves: 2 })
@@ -524,11 +524,11 @@ await test('a directed loop has a head and keeps its stroke, also with a wide st
   // Four nodes with no radius, each with one loop: directed and undirected with no width, then directed and undirected
   // with a width. Each node is alone, so each loop has the same direction, and the drawings differ only by the head.
   await run(`yield* task('loops', function* () {
-    yield* g.addGraph('loops')
-    yield* g.addNodes('loops', [0, 1, 2, 3].map(i => ({ id: 'n' + i })))
-    yield* g.addEdges('loops', [{ id: 'l0', src: 'n0', tgt: 'n0' }, { id: 'l1', ends: ['n1', 'n1'] }, { id: 'l2', src: 'n2', tgt: 'n2' }, { id: 'l3', ends: ['n3', 'n3'] }])
-    yield* view.show('loops', 'main', [0, 1, 2, 3].map(i => 'n' + i), { edges: [{ id: 'l2', width: 1 }, { id: 'l3', width: 1 }] })
-    yield* view.place('loops', 'main', [0, 1, 2, 3].map(i => ['n' + i, 10 * i, 0]))
+    yield* g.addGraph('/g/loops')
+    yield* g.addNodes('/g/loops', [0, 1, 2, 3].map(i => ({ id: 'n' + i })))
+    yield* g.addEdges('/g/loops', [{ id: 'l0', src: 'n0', tgt: 'n0' }, { id: 'l1', ends: ['n1', 'n1'] }, { id: 'l2', src: 'n2', tgt: 'n2' }, { id: 'l3', ends: ['n3', 'n3'] }])
+    yield* view.show('/g/loops/main', [0, 1, 2, 3].map(i => 'n' + i), { edges: [{ id: 'l2', width: 1 }, { id: 'l3', width: 1 }] })
+    yield* view.place('/g/loops/main', [0, 1, 2, 3].map(i => ['n' + i, 10 * i, 0]))
   })`)
   const { ctx, page } = await open(url.replace('/g/g/a?', '/g/loops/main?'))
   await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
@@ -590,7 +590,7 @@ await test('cam.snapshot: the page draws a picture of a box for its own camera, 
   // So the picture is the one that a later run gets, and not the picture of the view before the write.
   const far = `cam.snapshot('/g/loops/main', { box: { x: 0, y: 30, width: 40, height: 100 }, px: 400 })`
   const old = await run(`return yield ${far}`)
-  const wrote = await run(`const id = yield* task('move', function* () { return yield view.place('loops', 'main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
+  const wrote = await run(`const id = yield* task('move', function* () { return yield view.place('/g/loops/main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
   assert.equal(wrote.shot.view, wrote.id, `the picture is of the view that the run made: ${JSON.stringify(wrote)}`)
   await sleep(1000)
   const later = await run(`return yield ${far}`)
@@ -599,16 +599,16 @@ await test('cam.snapshot: the page draws a picture of a box for its own camera, 
   // A second page of the name that is behind (Back) is not asked: the picture is still of the newest view.
   const two = await open(url.replace('/g/g/a?', '/g/loops/main?'))
   await sleep(500)
-  await run(`yield* task('move', function* () { yield view.place('loops', 'main', [['n0', 0, 50]]) })`)
+  await run(`yield* task('move', function* () { yield view.place('/g/loops/main', [['n0', 0, 50]]) })`)
   await sleep(500)
   await two.page.goBack()
   await sleep(500)
-  const again = await run(`const id = yield* task('move', function* () { return yield view.place('loops', 'main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
+  const again = await run(`const id = yield* task('move', function* () { return yield view.place('/g/loops/main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
   assert.equal(again.shot.view, again.id, `a page that is behind does not answer: ${JSON.stringify(again)}`)
   assert.ok(fs.readFileSync(again.shot.path).equals(laterPng), 'the same positions give the same picture')
   await closed(two.ctx)
   // Two curved edges of one pair of nodes, too short to see at the zoom of the picture, show as a mark.
-  await run(`yield* task('edge', function* () { yield g.addEdges('loops', [{ id: 'e12', src: 'n1', tgt: 'n2' }, { id: 'e21', src: 'n2', tgt: 'n1' }]); yield view.refresh('loops', 'main') })`)
+  await run(`yield* task('edge', function* () { yield g.addEdges('/g/loops', [{ id: 'e12', src: 'n1', tgt: 'n2' }, { id: 'e21', src: 'n2', tgt: 'n1' }]); yield view.refresh('/g/loops/main') })`)
   await sleep(800)
   const marksBefore = await page.screenshot()
   const small = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 0, y: 0, width: 8000, height: 8000 }, px: 400 })`)

@@ -436,7 +436,7 @@ async function view({ graph, name, view: id, on }) {
     name ??= 'main'
     const w = reader().viewOf(graph, name)
     where = name; about = `graph ${graph}, view name ${name} (the page follows the name)`
-    if (w == null) about += `. No view has this name yet: the URL answers 404 until the agent runs view.show or view.add on the name`
+    if (w == null) about += `. No view has this name yet: the URL answers 404 until the agent runs view.show, view.add or view.name on the name`
   }
   // start() sets running before the daemon answers, so a call in that window must wait for the start too.
   let notes = []
@@ -447,7 +447,7 @@ async function view({ graph, name, view: id, on }) {
   return [`The page of ${about}: ${urlOf(r, graph, where)}`, 'The URL holds the token of this session: show it only to the user.', ...notes].join('\n')
 }
 
-// A place of a cam op (parsePlace in ops.mjs) selects streams: /g/G/main (each stream of main, at any view), /g/G/main/:12
+// The place of a cam op (the record that parsePlace in ops.mjs gives for its path) selects streams: /g/G/main (each stream of main, at any view), /g/G/main/:12
 // (the streams of main at 12) or /g/G/:12 (the streams at 12 with no name). The code is not a trust boundary, but a view id that is
 // not a view of the graph (of another graph, or of none) must be said. A name with no stream selects none.
 function ownView(graph, id) {
@@ -613,7 +613,7 @@ const TOOLS = [{
   inputSchema: {
     type: 'object',
     properties: {
-      code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield* g.addGraph(\'G\') })' },
+      code: { type: 'string', description: 'The body of a generator function, as in: yield* task(\'add\', function* () { yield* g.addGraph(\'/g/G\') })' },
       lang: { type: 'string', enum: ['js', 'ts'], description: 'Optional. "ts": the code is TypeScript, and the host checks its types before the run. The default is "js".' },
     },
     required: ['code'],
