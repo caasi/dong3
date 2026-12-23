@@ -5,6 +5,9 @@
 //   "stream": null in tts.request leaves the stream field out;
 // - the PCM of the server goes to every listener unchanged, in writes of whole samples;
 // - texts are said one after the other, in order;
+// - a text goes out in as few requests as its length permits, cut at the end of a sentence, with a pause between two
+//   requests of one reply; a piece with no letter and no digit joins its neighbour; a stop or an error on one request
+//   drops the other requests of its reply;
 // - stop() closes the open request, drops the queue, and sends no more audio of the stopped texts;
 // - a server that is not up yet is tried again until tts.wait has passed;
 // - an HTTP error, a stalled stream or a stream cut before its end is reported, and the next text is still said;
@@ -27,7 +30,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const { openaiSpeech } = await import(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/speech.mjs'))
+const { openaiSpeech, sentences, requests: requests_ } = await import(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/speech.mjs'))
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 async function until(ok, what, ms = 3000) {
   for (const end = Date.now() + ms; !ok();) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(10) }
@@ -39,6 +42,8 @@ async function until(ok, what, ms = 3000) {
 // 'badslow' -> HTTP 500, then a part of the body every 50 ms until the client closes. 'cut' -> a chunk, then the connection is cut. 'slow' -> a chunk every 50 ms until the client closes.
 // 'fast' -> a chunk every 10 ms until the client closes. 'gappy' -> a chunk, 150 ms of nothing, a chunk, the end.
 // 'delayed' -> 150 ms of nothing, then a chunk. 'long' -> 0.3 s of audio (at 24000 Hz) at once.
+// 'hold' -> 0.1 s of audio, the end 600 ms later. A text that starts with 'tardy ' -> 1300 ms of nothing, then a chunk;
+// with 'soon ' -> 750 ms of nothing, then a chunk.
 // 'leadzero' -> 0.1 s of exact zeros, 10 ms later a chunk.
 // 'zeros' -> a chunk, 10 ms later 0.2 s of exact zeros (a chunk of its own), 150 ms of nothing, a chunk.
 // 'tone' -> the samples of TONE, the first chunk ends inside a sample.
@@ -69,6 +74,9 @@ function handler(req, res) {
     if (t === 'delayed') { await sleep(150); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
     if (t === 'leadzero') { res.write(Buffer.alloc(2 * 2400)); await sleep(10); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
     if (t === 'zeros') { res.write(Buffer.alloc(200, 1)); await sleep(10); res.write(Buffer.alloc(2 * 4800)); await sleep(150); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
+    if (t === 'hold') { res.write(Buffer.alloc(2 * 2400, 1)); await sleep(600); rec.done = true; res.end(); return }
+    if (t.startsWith('soon ')) { await sleep(750); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
+    if (t.startsWith('tardy ')) { await sleep(1300); res.write(Buffer.alloc(200, 1)); rec.done = true; res.end(); return }
     if (t === 'long') { res.write(Buffer.alloc(2 * 7200, 1)); rec.done = true; res.end(); return }
     if (t === 'slow') { const i = setInterval(() => res.write(Buffer.alloc(200, 1)), 50); res.on('close', () => clearInterval(i)); return }
     const pcm = t === 'tone' ? int16(TONE) : pcmOf(t)
@@ -118,6 +126,87 @@ try {
     assert.equal(a.body.ref_audio, `data:audio/wav;base64,${Buffer.from('RIFF-fake-wav').toString('base64')}`)
     assert.equal(b.body.input, 'world')
     assert.notEqual(a.socket, b.socket, 'each text opens its own connection: a reused idle one can be closed by the server as the text is sent')
+    s.close()
+  }
+
+  // --- as few requests as the length permits: an engine loses the end of a text of more than about 25 s of audio
+  // (backends.md, "TTS with an OpenAI-compatible server"), and it says a short text slowly
+  {
+    const W = n => Array.from({ length: n }, (_, i) => `w${i}`).join(' ') + '.'  // a sentence of n words: 2n units
+    const zh = n => '字'.repeat(n) + '。'                                         // a sentence of n characters: n units
+    for (const [text, want] of [
+      // A request is a part of the text as it is: a reply of one request goes out with no change but its outer white space.
+      ['One. Two!  v1.2 is out?\n三。四；five', ['One. Two!  v1.2 is out?\n三。四；five']],
+      ['  He said "Stop!" Then he left.\n', ['He said "Stop!" Then he left.']],
+      ['First item\nSecond item', ['First item\nSecond item']],
+      [`${W(20)} ${W(20)} ${W(20)}`, [`${W(20)} ${W(20)}`, W(20)]],
+      [`${W(40)}\n${W(10)}`, [W(40), W(10)]],
+      [zh(50) + zh(30) + zh(20), [zh(50) + zh(30), zh(20)]],
+      [`${zh(40)}${W(20)}`, [`${zh(40)}${W(20)}`]],
+      [W(60), [W(60)]],
+      // A request of less than 16 units is said slowly: it joins a neighbour when the two have at most 100 units.
+      [`${W(40)} Shall I merge it?`, [`${W(40)} Shall I merge it?`]],
+      [`Done. ${W(40)}`, [`Done. ${W(40)}`]],
+      [`${W(30)} ${W(30)} ok.`, [W(30), `${W(30)} ok.`]],
+      [`Done. ${W(60)} ok.`, ['Done.', W(60), 'ok.']],
+      [`${W(40)} ${W(7)} ${W(40)}`, [`${W(40)} ${W(7)}`, W(40)]],
+      [' \n ', []],
+    ]) assert.deepEqual(requests_(text), want, `requests(${JSON.stringify(text.slice(0, 40))})`)
+    // A piece with no letter and no digit is not a sentence of its own: the server makes a sound for "!" (IndexTTS).
+    for (const [text, want] of [
+      ['What?! Really!!', ['What?!', 'Really!!']],
+      ['真的嗎？！太好了。', ['真的嗎？！', '太好了。']],
+      ['她問「好嗎？」', ['她問「好嗎？」']],
+      ['Hmm.\n...\nok', ['Hmm.\n...', 'ok']],
+      ['... ok', ['... ok']],
+      ['?!\n...', []],
+      ['1. First.', ['1.', 'First.']],
+      // A closing quote or bracket directly after the end of a sentence belongs to that sentence.
+      ['他問「好嗎？」然後他走了。', ['他問「好嗎？」', '然後他走了。']],
+      ['He said "Stop!" Then he left.', ['He said "Stop!"', 'Then he left.']],
+      ['(Really?) Yes. He said "No." Then "v1.2." And', ['(Really?)', 'Yes.', 'He said "No."', 'Then "v1.2."', 'And']],
+      ['Is it? "Yes" he said.', ['Is it?', '"Yes" he said.']],
+    ]) assert.deepEqual(sentences(text), want, `sentences(${JSON.stringify(text)})`)
+
+    const s = make({})
+    const l = new Listener()
+    s.listen(l)
+    const before = requests.length
+    s.say('One. Two!')
+    await until(() => requests.at(-1).body.input === 'One. Two!' && requests.at(-1).done, 'a short reply is said')
+    assert.equal(requests.length, before + 1, 'a short reply is one request')
+    assert.deepEqual(l.audio, pcmOf('One. Two!'), 'a reply of one request has no pause added')
+    // Two requests of one reply: 0.5 s of samples of value 1 between them. The page skips exact zeros.
+    const pause = int16(Array(12000).fill(1))
+    const two = Buffer.concat([pcmOf('One. Two!'), pcmOf(W(40)), pause, pcmOf(W(10))])
+    s.say(`${W(40)} ${W(10)}`)
+    await until(() => l.audio.length === two.length, 'the audio of both requests and the pause arrives')
+    assert.deepEqual(requests.slice(before + 1).map(r => r.body.input), [W(40), W(10)], 'the requests of a long reply, in order')
+    assert.deepEqual(l.audio, two, 'a pause between two requests of one reply, and none after the last')
+    s.say(' \n ')
+    s.say('last')
+    await until(() => requests.at(-1).body.input === 'last' && requests.at(-1).done, 'the text after an empty one is said')
+    assert.equal(requests.length, before + 4, 'a text with no sentence makes no request')
+    assert.equal(l.audio.length, two.length + pcmOf('last').length, 'no pause between two replies')
+    // An error on one request drops the other requests of that reply: one error line and one wait for a reply.
+    errors.length = 0
+    const mark = requests.length
+    s.say(`bad\n${W(50)} ${W(10)}`)
+    s.say('next')
+    await until(() => requests.at(-1).body.input === 'next' && requests.at(-1).done, 'the reply after a failed one is said')
+    assert.deepEqual(requests.slice(mark).map(r => r.body.input), ['bad', 'next'], 'an error drops the other requests of its reply')
+    assert.equal(errors.length, 1, 'one error for the reply')
+    // A stop drops the requests of the reply that are not sent yet.
+    const stopFrom = requests.length
+    s.say(`slow\n${W(50)} ${W(10)}`)
+    await until(() => requests.at(-1).body.input === 'slow' && l.audio.length > two.length + pcmOf('last').length, 'the first request plays')
+    const chunksBefore = l.chunks.length
+    s.stop()
+    s.say('after')
+    await until(() => requests.at(-1).body.input === 'after' && requests.at(-1).done, 'the text after the stop is said')
+    await sleep(20)
+    assert.deepEqual(requests.slice(stopFrom).map(r => r.body.input), ['slow', 'after'], 'a stop drops the other requests')
+    assert.ok(!l.chunks.slice(chunksBefore).some(c => c.equals(pause)), 'no pause after the request that a stop closed')
     s.close()
   }
 
@@ -319,6 +408,25 @@ try {
     assert.equal(s.pauses()?.count, 1, 'a text that was queued while audio played, and came after it: one pause')
     s.say('long'); await said('delayed')
     assert.equal(s.pauses(), null, 'a late text while the page still plays the text before it: no pause')
+    // The pause between two requests of one reply is on the same clock: the page plays it after the audio that it has.
+    {
+      const W50 = `${Array.from({ length: 50 }, (_, i) => `w${i}`).join(' ')}.`
+      const run = async (leadS, second, what) => {
+        const s = make({}, { leadS })
+        s.listen(new Listener())
+        s.say(`hold\n${second}`)
+        await until(() => requests.at(-1).body.input === second && requests.at(-1).done, what, 5000)
+        await sleep(20)
+        const p = s.pauses()
+        s.close()
+        return p
+      }
+      // hold: 0.1 s of audio from 1.0 s, its end at 0.6 s, then 0.5 s of pause: the page has audio to 1.6 s.
+      assert.equal(await run(1, `soon ${W50}`, 'the request at 1.35 s'), null, 'a request that comes while the added pause plays: no pause')
+      assert.equal((await run(1, `tardy ${W50}`, 'the request at 1.9 s'))?.count, 1, 'a request that comes after the added pause has played: one pause')
+      // hold: 0.1 s of audio from 0.2 s, so the page runs out at 0.3 s, before the end of the request at 0.6 s.
+      assert.equal((await run(0.2, W50, 'the request after a late end'))?.count, 1, 'a request that ends after its audio has played: one pause before the added pause')
+    }
     await sleep(400)
     await said('hello')  // its audio still plays (lead 50 ms) when the stop comes
     s.stop(); await said('delayed')

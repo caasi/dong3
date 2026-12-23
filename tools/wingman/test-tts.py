@@ -30,7 +30,7 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 BACKENDS = os.path.join(REPO, "plugins/wingman/examples/tts")
 FAKE = os.path.join(REPO, "tools/wingman/fake-tts-engine.py")
 sys.path.insert(0, BACKENDS)
-from ttslib import Resampler, split_sentences  # noqa: E402
+from ttslib import Resampler, pack_requests, split_sentences  # noqa: E402
 
 
 def ok(what):
@@ -86,11 +86,51 @@ for text, want in [
     ("沒有標點", ["沒有標點"]),
     ("第一行\n第二行", ["第一行", "第二行"]),
     ("  ", []),
+    ("What?! Really!!", ["What?!", "Really!!"]),
+    ("真的嗎？！太好了。", ["真的嗎？！", "太好了。"]),
+    ("她問「好嗎？」", ["她問「好嗎？」"]),
+    ("Hmm.\n...\nok", ["Hmm.\n...", "ok"]),
+    ("... ok", ["... ok"]),
+    ("他問「好嗎？」然後他走了。", ["他問「好嗎？」", "然後他走了。"]),
+    ('He said "Stop!" Then he left.', ['He said "Stop!"', "Then he left."]),
+    ('(Really?) Yes. He said "No." Then "v1.2." And', ["(Really?)", "Yes.", 'He said "No."', 'Then "v1.2."', "And"]),
+    ('Is it? "Yes" he said.', ["Is it?", '"Yes" he said.']),
 ]:
     got = split_sentences(text)
     assert got == want, (text, got)
-    assert "".join(got).replace(" ", "") == "".join(text.split()), text
+    assert "".join("".join(got).split()) == "".join(text.split()), text
 ok("the sentence split keeps every character")
+assert split_sentences("?!\n...") == [], split_sentences("?!\n...")
+ok("a text with no letter and no digit gives no sentence")
+
+
+def words(n):  # a sentence of n words: 2n units
+    return " ".join(f"w{i}" for i in range(n)) + "."
+
+
+def zh(n):  # a sentence of n characters: n units
+    return "字" * n + "。"
+
+
+for text, want in [
+    ("One. Two!  v1.2 is out?\n三。四；five", ["One. Two!  v1.2 is out?\n三。四；five"]),
+    ('  He said "Stop!" Then he left.\n', ['He said "Stop!" Then he left.']),
+    ("First item\nSecond item", ["First item\nSecond item"]),
+    (f"{words(20)} {words(20)} {words(20)}", [f"{words(20)} {words(20)}", words(20)]),
+    (f"{words(40)}\n{words(10)}", [words(40), words(10)]),
+    (zh(50) + zh(30) + zh(20), [zh(50) + zh(30), zh(20)]),
+    (f"{zh(40)}{words(20)}", [f"{zh(40)}{words(20)}"]),
+    (words(60), [words(60)]),
+    (f"{words(40)} Shall I merge it?", [f"{words(40)} Shall I merge it?"]),
+    (f"Done. {words(40)}", [f"Done. {words(40)}"]),
+    (f"{words(30)} {words(30)} ok.", [words(30), f"{words(30)} ok."]),
+    (f"Done. {words(60)} ok.", ["Done.", words(60), "ok."]),
+    (f"{words(40)} {words(7)} {words(40)}", [f"{words(40)} {words(7)}", words(40)]),
+    (" \n ", []),
+]:
+    got = pack_requests(text)
+    assert got == want, (text, got)
+ok("a text is cut into requests at the end of a sentence; a request is a part of the text as it is; a short request joins a neighbour")
 
 
 # --- the HTTP shell with a fake engine
@@ -119,7 +159,7 @@ class Listener:
     """Reads /audio of one session in a thread, without the silence blocks."""
 
     def __init__(self, base, sid):
-        self.pcm, self.r = bytearray(), urllib.request.urlopen(f"{base}/audio?s={sid}")
+        self.pcm, self.odd, self.r = bytearray(), b"", urllib.request.urlopen(f"{base}/audio?s={sid}")
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -128,8 +168,10 @@ class Listener:
                 b = self.r.read1(65536)
                 if not b:
                     return
-                a = np.frombuffer(b, "<i2")
-                if a.any():
+                b = self.odd + b  # a read can end inside a sample
+                n = len(b) - len(b) % 2
+                b, self.odd = b[:n], b[n:]
+                if any(b):
                     self.pcm += b
         except Exception:
             return
@@ -275,6 +317,30 @@ try:
     post(f"{base}/say?s=a", "12".encode())
     wait("the text after an HTTP 500", lambda: a.seconds() - before >= 0.19)
     ok("openai-speech: an HTTP error stops only its text; the next text is said")
+    n, before = len(FakeSpeech.bodies), a.seconds()
+    post(f"{base}/say?s=a", "ab. cd! 中文。".encode())
+    wait("the audio of a short text", lambda: a.seconds() - before >= 1.09)  # 11 characters, 0.1 s each
+    assert [b["input"] for b in FakeSpeech.bodies[n:]] == ["ab. cd! 中文。"], FakeSpeech.bodies[n:]
+    ok("openai-speech: a short text is one request")
+    n, before, long_one, at = len(FakeSpeech.bodies), a.seconds(), words(40), len(a.pcm)
+    post(f"{base}/say?s=a", f"{long_one} {words(10)}".encode())
+    total = 0.1 * len(long_one) + 0.5 + 0.1 * len(words(10))
+    wait("the audio of two requests and the pause", lambda: a.seconds() - before >= total - 0.01, seconds=30)
+    time.sleep(0.3)
+    assert abs(a.seconds() - before - total) < 0.02, (a.seconds() - before, total)
+    assert [b["input"] for b in FakeSpeech.bodies[n:]] == [long_one, words(10)], FakeSpeech.bodies[n:]
+    # The page skips a chunk of exact zeros as a keep-alive, so no sample of the pause is zero. The listener does
+    # not show this: at this rate the resampler leaves some samples of a zero pause non-zero, and the chunk stays.
+    first = int(0.1 * len(long_one) * 24000)
+    pause = np.frombuffer(bytes(a.pcm[at:]), "<i2")[first + 240:first + 12000 - 240]
+    assert len(pause) == 12000 - 480 and pause.all(), (len(pause), int((pause == 0).sum()))
+    ok("openai-speech: a long text is two requests in order, with 0.5 s between them that the page plays")
+    n, before = len(FakeSpeech.bodies), a.seconds()
+    post(f"{base}/say?s=a", f"fail.\n{words(50)} {words(10)}".encode())
+    post(f"{base}/say?s=a", "ef.".encode())
+    wait("the text after a failed request", lambda: len(FakeSpeech.bodies) >= n + 2 and a.seconds() - before >= 0.29)
+    assert [b["input"] for b in FakeSpeech.bodies[n:]] == ["fail.", "ef."], FakeSpeech.bodies[n:]
+    ok("openai-speech: an HTTP error on one request drops the other requests of its text; the next text is said")
     fake.shutdown()
     fake.server_close()
     post(f"{base}/say?s=a", "12".encode())

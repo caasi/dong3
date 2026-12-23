@@ -73,13 +73,85 @@ class Resampler:
         return out[:max(0, want - (self.emitted - len(out)))]
 
 
-# A sentence ends at 。！？；!?; or a newline, or at . followed by white space (so "v1.2" stays whole).
-_END = re.compile(r"(?<=[。！？；!?;])|(?<=\.)(?=\s)|\n")
+# The length of a request to a server that loses the end of a long text: the rules of server/speech.mjs (requests()).
+# A Chinese, Japanese or Korean character is 1 unit, another run of letters and digits is 2 units.
+BUDGET, SHORT, LIMIT = 80, 16, 100
+_CJK = "\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af"
+_UNIT = re.compile(f"[{_CJK}]|[^\\W_{_CJK}]+")
+_ONE = re.compile(f"[{_CJK}]$")
+PAUSE_S = 0.5  # between two requests of one text: a server gives almost no silence at the ends of a request
+_SAYS = re.compile(r"[^\W_]")  # a letter or a digit
+_SPACE = re.compile(r"\s")
+_ENDS, _CLOSERS = "。！？；!?;", "\"'”’」』）)]】》〉»"
+
+
+def _spans(text):
+    """[start, end] of each sentence in text. A sentence ends at 。！？；!?; or a newline, or at . followed by white
+    space (so "v1.2" stays whole). The closing quotes and brackets directly after such a mark belong to the sentence.
+    A piece with no letter and no digit ("!" of "?!", a closing quote at the end of a
+    line, "...") joins the piece before it, or the piece after it when it is the first: an engine makes a sound for
+    such a piece. A text with no letter and no digit gives no sentence. The same rules are in server/speech.mjs."""
+    raw, start = [], 0
+    for i, c in enumerate(text):
+        if c == "\n":
+            raw.append((start, i))
+            start = i + 1
+        elif c in _ENDS or c == ".":
+            j = i + 1
+            while j < len(text) and text[j] in _CLOSERS:
+                j += 1
+            if j > start and (c != "." or (j < len(text) and _SPACE.match(text[j]))):
+                raw.append((start, j))
+                start = j
+    raw.append((start, len(text)))
+    out, lead = [], -1
+    for a, b in raw:
+        while a < b and _SPACE.match(text[a]):
+            a += 1
+        while b > a and _SPACE.match(text[b - 1]):
+            b -= 1
+        if a == b:
+            continue
+        if _SAYS.search(text, a, b):
+            out.append([a if lead < 0 else lead, b])
+            lead = -1
+        elif out:
+            out[-1][1] = b
+        elif lead < 0:
+            lead = a
+    return out
 
 
 def split_sentences(text):
     """Cuts text into sentences, for an engine that gives no audio before the whole text is done."""
-    return [s.strip() for s in _END.split(text) if s.strip()]
+    return [text[a:b] for a, b in _spans(text)]
+
+
+def pack_requests(text):
+    """Cuts text into as few requests as its length permits, for a server that loses the end of a long text and
+    says a short text slowly. Sentences fill a request up to BUDGET units. A request of less than SHORT units then
+    joins a neighbour, when the two have at most LIMIT units. One sentence that is longer is a request of its own.
+    A request is a part of text as it is, so a text of one request goes to the server with no change."""
+    packed = []  # [start, end, units]
+    for a, b in _spans(text):
+        n = sum(1 if _ONE.match(u) else 2 for u in _UNIT.findall(text, a, b))
+        if packed and packed[-1][2] + n <= BUDGET:
+            packed[-1][1] = b
+            packed[-1][2] += n
+        else:
+            packed.append([a, b, n])
+    out = []
+    for i, r in enumerate(packed):
+        after = packed[i + 1] if i + 1 < len(packed) else None
+        if r[2] < SHORT and out and out[-1][2] + r[2] <= LIMIT:
+            out[-1][1] = r[1]
+            out[-1][2] += r[2]
+        elif r[2] < SHORT and after and after[2] + r[2] <= LIMIT:
+            after[0] = r[0]
+            after[2] += r[2]
+        else:
+            out.append(r)
+    return [text[a:b] for a, b, _ in out]
 
 
 def load_engine(name):
