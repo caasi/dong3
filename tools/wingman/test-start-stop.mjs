@@ -392,14 +392,14 @@ try {
   assert.ok(!evA.text.includes('hello'), 'the utterance of B must not reach A')
   assert.equal((await request(`${base}/${idA}/msg?t=${tokA}`, { method: 'POST', body: 'typed for A' })).status, 204)
   await until('the channel messages reach their sessions', () => a.channel.length && b.channel.length)
-  assert.deepEqual(b.channel, [{ content: 'hello', meta: { via: 'voice' } }], 'the ASR text goes into session B only')
-  assert.deepEqual(a.channel, [{ content: 'typed for A', meta: { via: 'text' } }], 'the /msg text goes into session A only')
+  assert.deepEqual(b.channel, [{ content: 'hello', meta: { via: 'voice', lock: 'off' } }], 'the ASR text goes into session B only')
+  assert.deepEqual(a.channel, [{ content: 'typed for A', meta: { via: 'text', lock: 'off' } }], 'the /msg text goes into session A only')
   assert.deepEqual(checked, [{ text: 'hello', ptt: null, bytes: 44 + 32000, header: '1' }], 'the speaker backend gets the WAV, the ASR text and the header; a failed ASR is not checked')
   assert.deepEqual([timing[0].speaker, timing[0].score, timing[0].accept, typeof timing[0].speaker_ms], ['checking', 0.8, true, 'number'], 'the timing line has the check')
   const say = (secs, more = '') => request(`${base}/${idB}/utt?t=${tokB}&end=0${more}`, { method: 'POST', body: Buffer.alloc(44 + 32000 * secs) })
   assert.equal((await say(1, '&ptt=1&dev=0123456789ab&mic=Headset%20(BT)')).status, 204)
   await until('the push-to-talk utterance reaches B', () => b.channel.length === 2)
-  assert.deepEqual(b.channel[1], { content: 'hello', meta: { via: 'voice', ptt: 'true' } }, 'push-to-talk is marked for the session')
+  assert.deepEqual(b.channel[1], { content: 'hello', meta: { via: 'voice', lock: 'off', ptt: 'true' } }, 'push-to-talk is marked for the session')
   assert.equal(checked.at(-1).ptt, '1', 'and for the speaker backend')
   const dropped = await say(0.5)
   assert.deepEqual([dropped.status, dropped.body], [200, 'dropped'], 'the page learns of a drop, to play its own sound')
@@ -427,9 +427,27 @@ try {
   assert.equal((await say(0.5, '&check=0&ptt=1')).status, 204, 'an utterance that the check would drop passes')
   await until('the unchecked utterance reaches B', () => b.channel.length === 6)
   assert.equal(checked.length, asked, 'the speaker backend is not asked, so it learns nothing')
-  assert.deepEqual(b.channel[5].meta, { via: 'voice', ptt: 'true', speaker: 'off' }, 'the session learns that a guest can be speaking')
+  assert.deepEqual(b.channel[5].meta, { via: 'voice', lock: 'off', ptt: 'true', speaker: 'off' }, 'the session learns that a guest can be speaking')
   await until('its timing line is written', () => fs.readFileSync(timingFile, 'utf8').trim().split('\n').length === 8)
   assert.equal(JSON.parse(fs.readFileSync(timingFile, 'utf8').trim().split('\n').at(-1)).speaker, 'off', 'timing.jsonl records that the check was off')
+  // LOCK (#170): each message says whether the page that sent it is in the mode, and a change of the mode is a notice.
+  // The server keeps no state for it: the query of the utterance and the notice carry it.
+  assert.equal((await say(1, '&lock=1')).status, 204)
+  await until('the utterance of a locked page reaches B', () => b.channel.length === 7)
+  assert.deepEqual(b.channel[6].meta, { via: 'voice', lock: 'on' }, 'the session learns that the user cannot see the page')
+  for (const on of ['1', '0']) assert.equal((await request(`${base}/${idB}/lock?t=${tokB}&on=${on}`, { method: 'POST' })).status, 204)
+  await until('the two notices reach B', () => b.channel.length === 9)
+  assert.deepEqual(b.channel.slice(7).map(m => m.meta), [{ via: 'page', lock: 'on' }, { via: 'page', lock: 'off' }], 'a change of the mode is a notice from the page')
+  assert.ok(/cannot see the page/.test(b.channel[7].content) && /can see the page/.test(b.channel[8].content), 'the notice says what the state means')
+  assert.equal((await request(`${base}/${idB}/lock?t=${tokB}&on=yes`, { method: 'POST' })).status, 400, 'a state that is not 1 or 0 is refused')
+  assert.equal(b.channel.length, 9, 'and gives no notice')
+  assert.equal((await say(1)).status, 204)
+  await until('the next utterance reaches B', () => b.channel.length === 10)
+  assert.equal(b.channel[9].meta.lock, 'off', 'the server keeps no state: the message after a notice gives the state of its own page')
+  // The events of this session are in order, so the line of a notice would be there before the ping below comes back.
+  assert.equal((await request(`${base}/${idB}/msg?t=${tokB}`, { method: 'POST', body: 'after the notices' })).status, 204)
+  await until('the next line reaches the page', () => evB.text.includes('after the notices'))
+  assert.ok(!evB.text.includes('LOCK is'), 'a notice is not a message of the user: the page shows no line for it')
   // Streaming ASR (#169): pieces of raw PCM, one request at a time; partial text only to the page; the final text from /finish.
   const asrCalls = async id => (await (await fetch(`http://127.0.0.1:${asrPort}/calls`)).json()).filter(c => c[1] === `${idB}-${id}`).map(c => c.slice(0, 1).concat(c[2]))
   const piece = (id, seq, bytes, more = '') => request(`${base}/${idB}/piece?t=${tokB}&id=${id}&seq=${seq}${more}`, { method: 'POST', body: Buffer.alloc(bytes) })
@@ -440,14 +458,14 @@ try {
   const before = b.channel.length, asked2 = checked.length
   assert.equal((await piece(ok, 3, 1000, '&last=1&end=700')).status, 204, 'the last piece answers as /utt does')
   await until('the streamed text reaches B', () => b.channel.length === before + 1)
-  assert.deepEqual(b.channel.at(-1), { content: 'streamed', meta: { via: 'voice' } }, 'the session gets the final text of /finish, trimmed')
+  assert.deepEqual(b.channel.at(-1), { content: 'streamed', meta: { via: 'voice', lock: 'off' } }, 'the session gets the final text of /finish, trimmed')
   assert.deepEqual(await asrCalls(ok), [['stream', 9600], ['stream', 9600], ['stream', 9600], ['finish', 1000]], 'three pieces stream, the last one goes with /finish; no whole WAV')
   assert.deepEqual(events().filter(e => e.id === ok).map(e => [e.kind, e.text]), [['partial', 'part1'], ['partial', 'part2'], ['partial', 'part3'], ['partial-end', undefined]],
     'each piece gives partial text, and the end removes it')
   const finalAt = events().findIndex(e => e.kind === 'user' && e.text === 'streamed'), clearAt = events().findIndex(e => e.id === ok && e.kind === 'partial-end')
   assert.ok(finalAt >= 0 && finalAt < clearAt, 'the final text comes before the partial line goes: no gap on the page')
   assert.equal(checked[asked2]?.bytes, 44 + 3 * 9600 + 1000, 'the speaker check gets a WAV of all the pieces')
-  await until('the stream timing line is written', () => timingLines().length === 9)
+  await until('the stream timing line is written', () => timingLines().length === 11)
   assert.deepEqual([timingLines().at(-1).stream, timingLines().at(-1).end_ms], [{ tag: 'streamed', pieces: 3 }, 700], 'timing.jsonl has the pieces of the stream')
   assert.deepEqual(timingLines()[0].stream, { tag: 'whole' }, 'an utterance of /utt is a whole WAV in timing.jsonl')
   const replay = sse(`${base}/${idB}/events?t=${tokB}`)
@@ -466,7 +484,7 @@ try {
   assert.deepEqual(b.channel.slice(-2).map(m => m.content), ['hello', 'hello'], 'the fallback text comes from the whole WAV')
   assert.deepEqual(await asrCalls(failing), [['stream', 9600]], 'after a failed step, no more steps and no finish')
   assert.deepEqual(await asrCalls(lost), [['stream', 9600], ['stream', 9600], ['finish', 1000]], 'a short piece count is found at the finish')
-  await until('the fallback timing lines are written', () => timingLines().length === 11)
+  await until('the fallback timing lines are written', () => timingLines().length === 13)
   assert.deepEqual(timingLines().slice(-2).map(t => [t.stream, t.audio_s]),
     [[{ tag: 'fallback', pieces: 0, why: 'stream: HTTP 500' }, 0.63], [{ tag: 'fallback', pieces: 2, why: 'the backend had 1 of 2 pieces' }, 0.63]],
     'timing.jsonl names the reason of each fallback')
@@ -484,6 +502,12 @@ try {
   assert.equal(b.channel.length, before + 3, 'a cancelled stream sends nothing to the session')
   console.log('ok: a failed stream falls back to the whole WAV; a gap is 409; a cancel reaches the backend')
 
+  // LOCK (#170) on the streamed path: the state comes from the query of the last piece, as for /utt.
+  const locked = 'aaaa0000aaaa7777', beforeLocked = b.channel.length
+  for (const seq of [0, 1]) assert.equal((await piece(locked, seq, 9600)).status, 204)
+  assert.equal((await piece(locked, 2, 1000, '&last=1&lock=1')).status, 204)
+  await until('the streamed utterance of a locked page reaches B', () => b.channel.length === beforeLocked + 1)
+  assert.deepEqual(b.channel.at(-1).meta, { via: 'voice', lock: 'on' }, 'a streamed utterance gives the state of its page too')
   // The contract says 200 for /stream: another status, also a 2xx, is a failed step.
   const noText = 'aaaa0000aaaaffff'
   for (const seq of [0, 1]) assert.equal((await piece(noText, seq, 9600)).status, 204)
