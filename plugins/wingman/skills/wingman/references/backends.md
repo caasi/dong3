@@ -115,6 +115,24 @@ curl --data 'Hello.' 'http://127.0.0.1:52145/say?s=test'
 
 Set `tts.api` to `"openai"` in `config.json` to use a server with an OpenAI-compatible speech API (`POST /v1/audio/speech`) directly. Then wingman does not use the TTS contract above, and you need no example TTS server.
 
+wingman sends a reply in as few requests as its length permits, in order:
+
+- A request is a part of the reply as it is, from the start of a sentence to the end of a sentence. A reply of one request goes to the server with no change, except the white space at its start and its end.
+- A sentence ends at `。！？；!?;`, at a newline, or at `.` before white space. The closing quotes and brackets directly after such a mark belong to the sentence, as in `「好嗎？」` and `"Stop."`. A piece with no letter and no digit, for example the `!` of `?!`, is not a sentence of its own. It joins the sentence before it, or the sentence after it when it is the first piece: IndexTTS-2.5 makes about 1.3 s of sound for a request of `!`.
+- Sentences fill a request up to 80 units. A Chinese, Japanese or Korean character is 1 unit, and another run of letters and digits is 2 units. This is about 40 English words or 80 Chinese characters.
+- A request of less than 16 units then joins the request before it, or the request after it, when the two have at most 100 units. A request of a few words is said slowly.
+- One sentence that is longer than these limits is a request of its own.
+- Between two requests of one reply, wingman adds 0.5 s of silence. It sends the silence when a request ends, before the next request starts, so that the page has it before the next audio. When the next request then fails, the audio of the reply ends with this silence.
+- A stop drops the requests that are not sent yet.
+
+Known limit: a server can lose or change the end of a text that is too long for its model. With IndexTTS-2.5 behind index-tts-platform and one voice, one request with 81 English words (23.4 s of audio) came back with a word error rate of 0%, from a speech recognition of the audio. One request with 111 words lost words at its end (9%). One request with 199 words gave 34.6 s of audio, and the same text as 15 requests gave 69.7 s. With Chinese text, one request with 125 characters (21.7 s) had a character error rate of 3%, one with 155 characters (25.1 s) had 4%, and one with 192 characters (33.7 s) had 33%. So the limit of that model is about 25 s of audio. A request of 100 units is 100 Chinese characters or 50 English words, below that limit. One sentence that is too long for the model can still come out wrong, so the skill tells the agent to keep each sentence under about 40 words.
+
+Known limit: the rule also finds the end of a sentence at a mark that does not end one: a `.` as in `Dr. Smith` or in the number of a list item (`1. First`), and a `!` or `?` of a quote in the middle of a sentence, as in `「好嗎？」她說`. When such a place is the end of a request, the pause of 0.5 s is there.
+
+Known limit: the page sends a stop only while it has audio to play, which includes audio that it got and did not start yet. When the audio of the next request comes after the page has played all the audio that it has, speech of the user in that gap does not drop the other requests of the reply. The gap occurs when the first audio of a request comes later than the end of the audio of the request before it and the pause. Examples are a server that makes audio slower than the page plays it, and a server that sends no audio before the whole request is made, after a short request.
+
+wingman does not send one request for each sentence. Measured with the same server: the pause between two sentences of one request was 0.5 to 1.1 s, and between two requests it was 0.14 s or less. A request of 1 to 8 words was said at 2.4 words for each second, and a request of 59 or 81 words at 3.5.
+
 | Key | Meaning |
 |---|---|
 | `tts.api` | `"openai"`. Without this key, wingman uses the TTS contract above. |
@@ -124,7 +142,7 @@ Set `tts.api` to `"openai"` in `config.json` to use a server with an OpenAI-comp
 | `tts.ref_wav` | The full path of a recording of the voice. wingman does not expand `~` or a placeholder in it. wingman sends the recording as `ref_audio` with each request. `ref_audio` is a field of vLLM-Omni, not of the OpenAI API. `start` and a reload refuse a path that cannot be read or that is not a file. |
 | `tts.gain_db` | Optional, only with `tts.api` `"openai"`: the TTS contract above ignores it. `start` and a reload refuse a value that is not a number from -60 to +40, also for the TTS contract. A gain in dB that wingman applies to the PCM of the server before the page plays it, for example `-6`. wingman clips each sample to 16 bits. Default `0`; `null` is the same as no key. The gain belongs to one recording: when `tts.ref_wav` changes, set the gain of the new recording, or remove the key. `bin/wingman-calibrate` finds it (README, "Calibrate a voice"). |
 | `tts.wait` | Seconds to try again while the server refuses the connection. Default `900`. The server can load its model at the same time. |
-| `tts.timeout` | Seconds to wait for the answer to a text, and for each chunk of it. Default `300`. |
+| `tts.timeout` | Seconds to wait for the answer to a request, and for each chunk of it. Default `300`. |
 | `tts.warm_up` | Texts that the session sends first, when it starts. Their audio is not played. Give one text for each language of the replies. |
 | `tts.command` | Optional, as for each backend: the command that starts the server. |
 
@@ -132,11 +150,11 @@ Set `tts.api` to `"openai"` in `config.json` to use a server with an OpenAI-comp
 
 Each request asks for a raw PCM stream: `"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`, and the text in `input`. These fields replace the same fields of `tts.request`, except `"stream": null`.
 
-- Each session sends its texts one at a time, in order.
+- Each session sends the requests of its replies one at a time, in order.
 - The page plays the PCM at `tts.rate`. The browser converts the rate.
 - A barge-in drops the texts of the replies in the queue of the session and closes the open request of a reply. The server sees the closed connection. The `tts.warm_up` texts stay in the queue.
 - When nothing is sent for 15 seconds, the session sends 10 ms of silence to the page. This keeps the stream of the page open.
-- These errors stop only the current text: an HTTP error, a refused connection after `tts.wait`, no data for `tts.timeout` seconds, and a stream that the server closes before its end. The page shows the error, and the session sends the next text.
+- These errors stop only the current reply: an HTTP error, a refused connection after `tts.wait`, no data for `tts.timeout` seconds, and a stream that the server closes before its end. The page shows the error one time, the session drops the other requests of that reply, and it sends the next reply.
 - The session reads `tts.ref_wav` when it starts. A change of the file applies at the next start, or after `/wingman:reload` with a new path.
 - When the wingman daemon starts again, the session uses the `tts` keys that the new daemon read from `config.json`. If they changed, the session reads `tts.ref_wav` again.
 
@@ -362,7 +380,7 @@ Credits: the streaming code is by the authors of Qwen3-TTS-streaming, a fork of 
 
 ### `openai-speech`
 
-This engine loads no model. It sends each text to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. wingman can also use such a server directly, with no `tts.py` (see "TTS with an OpenAI-compatible server"). This engine is an example of the TTS contract in front of such a server. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). With `--extra '{"stream": null}'`, it sends no `stream` field. Any Python environment with numpy can run it.
+This engine loads no model. It sends each text, in as few requests as its length permits (the rule of "TTS with an OpenAI-compatible server"), to a TTS server with an OpenAI-compatible speech API, `POST /v1/audio/speech`, and streams back the PCM. wingman can also use such a server directly, with no `tts.py` (see "TTS with an OpenAI-compatible server"). This engine is an example of the TTS contract in front of such a server. It asks for a raw PCM stream (`"stream": true`, `"stream_format": "audio"`, `"response_format": "pcm"`). With `--extra '{"stream": null}'`, it sends no `stream` field. Any Python environment with numpy can run it.
 
 | Argument | Meaning |
 |---|---|
@@ -372,7 +390,7 @@ This engine loads no model. It sends each text to a TTS server with an OpenAI-co
 | `--ref-wav` | A recording of the voice. The engine sends it as `ref_audio` with each request. `ref_audio` is a field of vLLM-Omni, not of the OpenAI API. |
 | `--extra` | More fields of the request, as a JSON object. `{"stream": null}` leaves the `stream` field out. |
 | `--no-speed` | Do not send `speed`, for a server that accepts only 1.0 |
-| `--timeout` | Seconds to wait for the answer to a text, and for each chunk of it. Default `300`. |
+| `--timeout` | Seconds to wait for the answer to a request, and for each chunk of it. Default `300`. |
 | `--wait` | Seconds to wait for the server to answer. Default `900`. The server can load its model at the same time. |
 | `--warm-up` | A text to say before `ready`. Give one text for each language of the replies. |
 

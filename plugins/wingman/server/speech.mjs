@@ -1,7 +1,7 @@
 // The speech of one session from an OpenAI-compatible server (POST /v1/audio/speech, streamed PCM), for
 // tts.api "openai" in config.json. It does what the example TTS server with --engine openai-speech does for
-// the /say contract: one text at a time, in order, and a stop that drops the texts of the replies and closes
-// the open request of a reply.
+// the /say contract: one request at a time, in order, and a stop that drops the requests of the replies that
+// are not sent yet and closes the open request of a reply. A long reply is more than one request (requests()).
 // The PCM goes to the page at the rate of the server: the page reads the rate from the X-Wingman-Rate header.
 // tts.gain_db sets the loudness here, after the model: a gain on the reference recording also changes how the model
 // speaks and clips, so it cannot set the loudness by itself (README, "Calibrate a voice").
@@ -13,6 +13,76 @@ import https from 'node:https'
 const KEEPALIVE_MS = 15000
 // When the page runs out of audio, it plays the next chunk LEAD s after it arrives (page.html).
 const PAGE_LEAD_S = 1.0
+
+// A sentence ends at 。！？；!?; or a newline, or at . followed by white space (so "v1.2" stays whole). The closing quotes
+// and brackets directly after such a mark belong to the sentence: or a request starts with the 」 of the request
+// before it, after the pause. A piece with no
+// letter and no digit ("!" of "?!", a closing quote at the end of a line, "...") joins the piece before it, or the
+// piece after it when it is the first: a server makes a sound for such a piece (IndexTTS: 1.3 s for "!"). A text with
+// no letter and no digit gives no sentence. The same rules are in examples/tts/ttslib.py.
+// spans() gives [start, end] of each sentence in text, so that a request is a part of the text as it is.
+const SAYS = /[\p{L}\p{N}]/u
+const SPACE = /\s/
+const ENDS = '。！？；!?;', CLOSERS = '"\'”’」』）)]】》〉»'
+function spans(text) {
+  const raw = []
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === '\n') { raw.push([start, i]); start = i + 1 }
+    else if (ENDS.includes(c) || c === '.') {
+      let j = i + 1
+      while (j < text.length && CLOSERS.includes(text[j])) j++
+      if (c !== '.' || (j < text.length && SPACE.test(text[j]))) { raw.push([start, j]); start = j; i = j - 1 }
+    }
+  }
+  raw.push([start, text.length])
+  const out = []
+  let lead = -1
+  for (let [a, b] of raw) {
+    while (a < b && SPACE.test(text[a])) a++
+    while (b > a && SPACE.test(text[b - 1])) b--
+    if (a === b) continue
+    if (SAYS.test(text.slice(a, b))) { out.push([lead < 0 ? a : lead, b]); lead = -1 }
+    else if (out.length) out.at(-1)[1] = b
+    else if (lead < 0) lead = a
+  }
+  return out
+}
+export const sentences = text => spans(text).map(([a, b]) => text.slice(a, b))
+
+// The length of a request. An engine loses or changes the end of a text of more than about 25 s of audio (IndexTTS:
+// 81 English words and 155 Chinese characters were right, 111 words and 192 characters were not), and it says a text
+// of a few words slowly. So a reply goes out in as few requests as its length permits:
+// - Sentences fill a request up to BUDGET units, about half of that length. A Chinese, Japanese or Korean character
+//   is 1 unit, another run of letters and digits is 2 units.
+// - A request of less than SHORT units then joins a neighbour, when the two have at most LIMIT units.
+// - One sentence that is longer than this is a request of its own.
+// A request is a part of the text as it is, from the start of its first sentence to the end of its last one: a reply
+// of one request goes to the server with no change. The same rules are in examples/tts/ttslib.py.
+const BUDGET = 80, SHORT = 16, LIMIT = 100
+const CJK = '\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af'
+const UNIT = new RegExp(`[${CJK}]|(?:(?![${CJK}])[\\p{L}\\p{N}])+`, 'gu')
+const ONE = new RegExp(`^[${CJK}]$`)
+const units = text => (text.match(UNIT) || []).reduce((n, u) => n + (ONE.test(u) ? 1 : 2), 0)
+export function requests(text) {
+  const packed = []  // [start, end, units]
+  for (const [a, b] of spans(text)) {
+    const n = units(text.slice(a, b)), last = packed.at(-1)
+    if (last && last[2] + n <= BUDGET) { last[1] = b; last[2] += n } else packed.push([a, b, n])
+  }
+  const out = []
+  for (let i = 0; i < packed.length; i++) {
+    const r = packed[i], before = out.at(-1), after = packed[i + 1]
+    if (r[2] < SHORT && before && before[2] + r[2] <= LIMIT) { before[1] = r[1]; before[2] += r[2] }
+    else if (r[2] < SHORT && after && after[2] + r[2] <= LIMIT) { after[0] = r[0]; after[2] += r[2] }
+    else out.push(r)
+  }
+  return out.map(([a, b]) => text.slice(a, b))
+}
+// Between two requests of one reply: an engine gives almost no silence at the start and the end of a request, so two
+// requests would play with no pause (0.14 s or less, where one request has 0.5 to 1 s between two sentences).
+const PAUSE_S = 0.5
 
 // The one check of tts.gain_db, for start, a reload and the client. Text such as "loud" would scale each sample by
 // NaN, 1e5 dB by Infinity, -1000 dB by 0: each time the page would play silence with no error.
@@ -56,13 +126,18 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
   // Silence only on an idle stream: a TCP read can join it to speech, and the page plays it as a gap.
   const send = b => { for (const l of listeners) l.write(b); clearTimeout(idle); idle = setTimeout(send, keepaliveMs, silence) }
   const silence = Buffer.alloc(2 * Math.round(rate / 100))  // 10 ms; the page skips a chunk that is all zero
+  // Samples of value 1: the page plays them, and no one hears them. Exact zeros would be skipped as a keep-alive.
+  const pause = Buffer.alloc(2 * Math.round(PAUSE_S * rate))
+  for (let i = 0; i < pause.length; i += 2) pause.writeInt16LE(1, i)
   send(silence)
 
   // Resolves when the text is said, stopped or failed: a failed text must not stop the texts after it.
+  // Also resolves to false when the text failed: work() then drops the other requests of its reply.
   const speak = (text, out, mine, queued) => new Promise(resolve => {
     const until = Date.now() + waitMs
-    let finished = false
-    const done = () => { if (!finished) { finished = true; open = null; resolve() } }
+    let finished = false, failed = false
+    const done = () => { if (!finished) { finished = true; open = null; resolve(!failed) } }
+    const fail = message => { failed = true; onError(message) }
     const attempt = () => {
       if (stale(mine)) return done()
       let timedOut = false
@@ -70,7 +145,7 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
         if (res.statusCode !== 200) {
           let msg = ''
           res.on('data', c => { msg += c })
-          res.on('close', () => { if (!stale(mine) && !timedOut) onError(`TTS: HTTP ${res.statusCode}: ${msg.slice(0, 300)}`); done() })
+          res.on('close', () => { if (!stale(mine) && !timedOut) fail(`TTS: HTTP ${res.statusCode}: ${msg.slice(0, 300)}`); done() })
           return
         }
         let odd = Buffer.alloc(0)  // a chunk can end inside a sample
@@ -96,16 +171,16 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
           send(pcm)
         })
         res.on('close', () => {
-          if (!res.complete && !stale(mine) && !timedOut) onError(`TTS: ${url} closed the stream of a text before its end`)
+          if (!res.complete && !stale(mine) && !timedOut) fail(`TTS: ${url} closed the stream of a text before its end`)
           done()
         })
       })
       // Idle time of the socket: no answer, or no next chunk.
-      req.setTimeout(timeoutMs, () => { timedOut = true; onError(`TTS: no audio for ${timeoutMs / 1000} s from ${url}`); req.destroy() })
+      req.setTimeout(timeoutMs, () => { timedOut = true; fail(`TTS: no audio for ${timeoutMs / 1000} s from ${url}`); req.destroy() })
       req.on('error', e => {
         if (stale(mine) || timedOut) return done()
         if (e.code === 'ECONNREFUSED' && Date.now() < until) return setTimeout(attempt, 1000)
-        onError(`TTS: ${e.message}`)
+        fail(`TTS: ${e.message}`)
         done()
       })
       open = { req, mine }
@@ -126,19 +201,39 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
     if (working) return
     working = true
     while (queue.length && !closed) {
-      const { text, out, mine, queued } = queue.shift()
-      if (!stale(mine)) await speak(text, out, mine, queued)
+      const { text, out, mine, queued, reply } = queue.shift()
+      if (stale(mine)) continue
+      if (await speak(text, out, mine, queued)) {
+        if (!out || stale(mine) || queue[0]?.reply !== reply) continue
+        // Sent now, not with the first audio of the next request: the page then plays it while that request starts.
+        // When that request fails, the reply ends with the pause, which nobody hears.
+        // The page plays the pause as audio, so it is on the clock of pauses(), as a chunk of a request is: when the
+        // request ended after the page had played its audio, the page ran out, and that is a pause.
+        const now = performance.now() / 1000
+        if (listeners.size) {
+          if (now > ends) {
+            if (ends) { paused.count++; paused.seconds += now + leadS - ends }
+            ends = now + leadS
+          }
+          ends += PAUSE_S
+        }
+        send(pause)
+        continue
+      }
+      // One error line and one wait for a reply: with a server that is down, each request would wait tts.wait.
+      for (let i = queue.length - 1; i >= 0; i--) if (queue[i].reply === reply) queue.splice(i, 1)
     }
     working = false
   }
-  const add = (text, out, mine) => { queue.push({ text, out, mine, queued: performance.now() / 1000 }); work() }
+  // reply: the same object for the requests of one reply. A warm-up text is a reply of its own.
+  const add = (text, out, mine, reply = {}) => { queue.push({ text, out, mine, reply, queued: performance.now() / 1000 }); work() }
 
   // The first request in a language can be slow (index-tts-platform took 40 s for the first English text).
   for (const text of tts.warm_up || []) add(text, false, null)
 
   return {
     rate,
-    say: text => add(text, true, gen),
+    say: text => { const reply = {}; for (const r of requests(text)) add(r, true, gen, reply) },
     pauses() {
       if (!paused.count) return null
       const p = paused

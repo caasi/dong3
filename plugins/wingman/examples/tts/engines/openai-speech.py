@@ -1,5 +1,5 @@
 """A TTS server with an OpenAI-compatible speech API (POST /v1/audio/speech) as an engine: the engine sends
-each text to the server and streams back the PCM. It loads no model, so it needs only numpy.
+each text to the server in as few requests as its length permits, and streams back the PCM. It loads no model, so it needs only numpy.
 
 It asks for a raw PCM stream: "stream": true, "stream_format": "audio", "response_format": "pcm".
 With --extra '{"stream": null}', it sends no "stream" field. vLLM-Omni
@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 
 import numpy as np
-from ttslib import EngineLost
+from ttslib import PAUSE_S, EngineLost, pack_requests
 
 
 class Engine:
@@ -32,7 +32,7 @@ class Engine:
                         help='more fields of the request, as a JSON object. "stream": null leaves the stream field out')
         ap.add_argument("--no-speed", action="store_true", help='do not send "speed": for a server that accepts only 1.0')
         ap.add_argument("--timeout", type=float, default=300,
-                        help="seconds to wait for the answer to a text, and for each chunk of it. Default 300")
+                        help="seconds to wait for the answer to a request, and for each chunk of it. Default 300")
         ap.add_argument("--wait", type=float, default=900, help="seconds to wait for the server to answer. Default 900")
         ap.add_argument("--warm-up", action="append", default=[], metavar="TEXT",
                         help="a text to say before ready; give one for each language of the replies")
@@ -73,6 +73,14 @@ class Engine:
                 time.sleep(2)
 
     def say(self, text, speed):
+        # A server can lose the end of a long text (backends.md, "TTS with an OpenAI-compatible server").
+        for i, part in enumerate(pack_requests(text)):
+            if i:
+                # Not zeros: tts.py sends them as they are, and the page skips a chunk of exact zeros as a keep-alive.
+                yield np.full(int(PAUSE_S * self.rate), 4 / 32767, np.float32)
+            yield from self._request(part, speed)
+
+    def _request(self, text, speed):
         body = dict(self.body, input=text, stream_format="audio", response_format="pcm")
         if self.send_stream:
             body["stream"] = True
