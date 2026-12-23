@@ -14,7 +14,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp --directory)
 trap 'rm -rf -- "$out"' EXIT
 # Alloy writes one line for each command, and each error, to stderr.
-for model in store versions views; do
+for model in store bc versions views; do
   java --enable-native-access=ALL-UNNAMED -jar "$ALLOY_JAR" exec --force --type text --output "$out/$model" "$here/alloy/$model.als"
 done
 # parent.als needs Glucose: the default solver, SAT4J, is much slower on it. With Glucose it takes about 3 minutes.

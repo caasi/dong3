@@ -7,7 +7,11 @@ module quiverStore
 sig Graph {}
 sig Node { ng: one Graph }
 -- Each edge has its own id, so parallel edges and self-loops are rows like any other.
-sig Edge { eg: one Graph, src: one Node, tgt: one Node }
+-- An edge is one fact, and it has a sort (#167). A directed edge goes from src to tgt. An undirected edge is
+-- between src and tgt: the two columns hold its two ends, and their order has no meaning.
+abstract sig Sort {}
+one sig Directed, Undirected extends Sort {}
+sig Edge { eg: one Graph, src: one Node, tgt: one Node, sort: one Sort }
 -- hom_node(hom, from, to) and hom_edge(hom, from, to) with primary key (hom, from):
 -- the primary key gives "lone", that is, a partial function.
 sig Hom {
@@ -32,8 +36,15 @@ pred total[h: Hom] {
   all n: ng.(h.dom) | one n.(h.nmap)
   all e: eg.(h.dom) | one e.(h.emap)
 }
+-- The image f of the edge e keeps the sort, and its ends are the images of the ends of e. For an undirected edge,
+-- the ends match in either order. An end with no image matches nothing: its image is the empty set, and f has one src.
+pred keeps[h: Hom, e: Edge, f: Edge] {
+  f.sort = e.sort
+  (f.src = e.src.(h.nmap) and f.tgt = e.tgt.(h.nmap))
+    or (e.sort = Undirected and f.src = e.tgt.(h.nmap) and f.tgt = e.src.(h.nmap))
+}
 pred preserves[h: Hom] {
-  all e: eg.(h.dom) | e.(h.emap).src = e.src.(h.nmap) and e.(h.emap).tgt = e.tgt.(h.nmap)
+  all e: eg.(h.dom) | some e.(h.emap) and keeps[h, e, e.(h.emap)]
 }
 pred inside[h: Hom] {
   h.nmap.Node.ng in h.dom and Node.(h.nmap).ng in h.cod
@@ -78,6 +89,13 @@ run parallelSameType for 4 expect 1
 pred endo { schema and some h: Hom | valid[h] and h.dom = h.cod }
 run endo for 3 expect 1
 
+-- keeps, for the composite of two homs. The composite is a relation, so it has no Hom atom.
+pred keepsBoth[h1, h2: Hom, e: Edge, f: Edge] {
+  f.sort = e.sort
+  (f.src = e.src.(h1.nmap).(h2.nmap) and f.tgt = e.tgt.(h1.nmap).(h2.nmap))
+    or (e.sort = Undirected and f.src = e.tgt.(h1.nmap).(h2.nmap) and f.tgt = e.src.(h1.nmap).(h2.nmap))
+}
+
 -- A type graph of a type graph: G -> T and T -> TT give G -> TT.
 -- The composite is a relation, so the check needs no third Hom atom.
 assert composeIsHom {
@@ -85,13 +103,14 @@ assert composeIsHom {
     all n: ng.(h1.dom) | one n.(h1.nmap).(h2.nmap) and n.(h1.nmap).(h2.nmap).ng = h2.cod
     all e: eg.(h1.dom) {
       one e.(h1.emap).(h2.emap)
-      e.(h1.emap).(h2.emap).src = e.src.(h1.nmap).(h2.nmap)
-      e.(h1.emap).(h2.emap).tgt = e.tgt.(h1.nmap).(h2.nmap)
+      keepsBoth[h1, h2, e, e.(h1.emap).(h2.emap)]
     }
   }
 }
--- The scope is small: with 5 of each, the run did not end in 3 minutes.
-check composeIsHom for 4 but exactly 2 Hom, 3 Graph expect 0
+-- The scope is small: with 5 of each, the run did not end in 3 minutes. With the sort (#167), 4 edges did not
+-- end in 10 minutes, so the two checks of a composite have 3 edges: one for each of the three graphs.
+-- The Lean model (tools/quiver/lean/QuiverModels/Store.lean) proves both checks for every size.
+check composeIsHom for 4 but exactly 2 Hom, 3 Graph, 3 Edge expect 0
 
 -- Node rows only: totality and preservation of the edge map follow from the node map
 -- only when the domain has no edge. So the code checks the edge map too.
@@ -103,10 +122,10 @@ check nodeMapIsEnough for 4 expect 1
 -- The user chose partial homomorphisms (2026-12-10): quiver loads a graph in parts, so a map can
 -- miss nodes and edges. Preservation is always checked, for the part that is mapped.
 pred partialPreserves[h: Hom] {
-  all e: h.emap.Edge | e.(h.emap).src = e.src.(h.nmap) and e.(h.emap).tgt = e.tgt.(h.nmap)
+  all e: h.emap.Edge | keeps[h, e, e.(h.emap)]
 }
--- The equation alone makes the ends of a mapped edge mapped: an edge has one source, and an
--- unmapped node maps to none. In SQL, the check must not let a missing row (NULL) pass the equation.
+-- The equations alone make the ends of a mapped edge mapped: an edge has one source, and an
+-- unmapped node maps to none. In SQL, the check must not let a missing row (NULL) pass an equation.
 assert mappedEdgeHasMappedEnds { all h: Hom | partialPreserves[h] implies all e: h.emap.Edge | one e.src.(h.nmap) and one e.tgt.(h.nmap) }
 check mappedEdgeHasMappedEnds for 4 expect 0
 pred partialValid[h: Hom] { inside[h] and partialPreserves[h] }
@@ -124,8 +143,49 @@ assert composePartial {
   schema implies all h1, h2: Hom | partialValid[h1] and partialValid[h2] and h1.cod = h2.dom implies
     all e: (h1.emap).(h2.emap).Edge {
       one e.src.(h1.nmap).(h2.nmap) and one e.tgt.(h1.nmap).(h2.nmap)
-      e.(h1.emap).(h2.emap).src = e.src.(h1.nmap).(h2.nmap)
-      e.(h1.emap).(h2.emap).tgt = e.tgt.(h1.nmap).(h2.nmap)
+      keepsBoth[h1, h2, e, e.(h1.emap).(h2.emap)]
     }
 }
-check composePartial for 4 but exactly 2 Hom, 3 Graph expect 0
+check composePartial for 4 but exactly 2 Hom, 3 Graph, 3 Edge expect 0
+
+-- The sort of an edge (#167). The user decided: two sorts, the sort is on the edge, and a hom keeps the sort.
+
+-- An undirected relation and two opposite directed facts between the same two nodes are different rows, and
+-- one graph can hold both.
+pred undirectedAndTwoFacts {
+  schema
+  some disj a, b: Node, disj u, x, y: Edge {
+    u.sort = Undirected and u.src = a and u.tgt = b
+    x.sort = Directed and x.src = a and x.tgt = b
+    y.sort = Directed and y.src = b and y.tgt = a
+  }
+}
+run undirectedAndTwoFacts for 4 expect 1
+
+-- A hom can map an undirected edge onto an undirected edge with its ends in the other order.
+pred undirectedSwaps {
+  schema
+  some h: Hom, e: h.emap.Edge | partialValid[h] and e.sort = Undirected and e.src != e.tgt
+    and e.(h.emap).src = e.tgt.(h.nmap) and e.(h.emap).src != e.src.(h.nmap)
+}
+run undirectedSwaps for 4 expect 1
+
+-- A directed edge keeps its order: the swap is for an undirected edge only.
+assert directedKeepsOrder {
+  all h: Hom | partialPreserves[h] implies all e: h.emap.Edge | e.sort = Directed implies
+    (e.(h.emap).src = e.src.(h.nmap) and e.(h.emap).tgt = e.tgt.(h.nmap))
+}
+check directedKeepsOrder for 4 expect 0
+
+-- A directed data edge cannot have an undirected kind, and an undirected data edge cannot have a directed kind.
+assert homKeepsSort { all h: Hom | partialPreserves[h] implies all e: h.emap.Edge | e.(h.emap).sort = e.sort }
+check homKeepsSort for 4 expect 0
+
+-- The order of the two ends of an undirected edge has no meaning for a hom: the same map is valid when the
+-- store holds the ends of an undirected edge in the other order. swapped[e, f]: f is e with its ends exchanged.
+pred swapped[e, f: Edge] { f.eg = e.eg and f.sort = e.sort and f.src = e.tgt and f.tgt = e.src }
+assert endOrderHasNoMeaning {
+  all h: Hom, e, e2, f: Edge |
+    (e.sort = Undirected and swapped[e, e2] and keeps[h, e, f]) implies keeps[h, e2, f]
+}
+check endOrderHasNoMeaning for 4 expect 0

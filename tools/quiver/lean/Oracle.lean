@@ -9,7 +9,7 @@ open Lean
 
 structure G where
   nodes : List String
-  edges : List (String × String × String)   -- id, src, tgt
+  edges : List (String × String × String × Bool)   -- id, src, tgt, undirected
 
 structure Case where
   dom : G
@@ -18,13 +18,16 @@ structure Case where
   emap : List (String × String)
 
 def lookup (m : List (String × String)) (k : String) : Option String := (m.find? (·.1 == k)).map (·.2)
-def ends (g : G) (e : String) : Option (String × String) := (g.edges.find? (·.1 == e)).map (·.2)
+def ends (g : G) (e : String) : Option (String × String × Bool) := (g.edges.find? (·.1 == e)).map (·.2)
 
-/-- Store.Hom.Preserves on finite graphs: each mapped edge goes to an edge between the images of its ends. -/
+/-- Store.Hom.Preserves on finite graphs: each mapped edge goes to an edge of its sort between the images of
+its ends. For an undirected edge, the ends match in either order (Store.Hom.Keeps). -/
 def preserves (c : Case) : Bool :=
   c.emap.all fun (e, f) =>
     match ends c.dom e, ends c.cod f with
-    | some (s, t), some (s', t') => lookup c.nmap s == some s' && lookup c.nmap t == some t'
+    | some (s, t, u), some (s', t', u') =>
+      u' == u && ((lookup c.nmap s == some s' && lookup c.nmap t == some t') ||
+        (u && lookup c.nmap s == some t' && lookup c.nmap t == some s'))
     | _, _ => false
 
 def unmappedNodes (c : Case) : Nat := (c.dom.nodes.filter fun n => (lookup c.nmap n).isNone).length
@@ -38,7 +41,8 @@ def graph (j : Json) : Except String G := do
   let nodes ← ns.toList.mapM (·.getStr?)
   let edges ← es.toList.mapM fun e => do
     let i ← e.getArrVal? 0 >>= (·.getStr?); let s ← e.getArrVal? 1 >>= (·.getStr?); let t ← e.getArrVal? 2 >>= (·.getStr?)
-    pure (i, s, t)
+    let u ← e.getArrVal? 3 >>= (·.getBool?)
+    pure (i, s, t, u)
   pure ⟨nodes, edges⟩
 def parseCase (j : Json) : Except String Case := do
   pure ⟨← graph (← j.getObjVal? "dom"), ← graph (← j.getObjVal? "cod"),

@@ -39,7 +39,7 @@ test('a view is a list of nodes with positions, and it shows the edges between i
   assert.deepEqual(s.viewNodes(v), [['a', 1, 2], ['b', null, null]])
   const d = s.drawView(v)
   assert.deepEqual(d.nodes, [['a', 'P', 1, 2, []], ['b', null, null, null, []]])
-  assert.deepEqual(d.edges, [[0, 1, null, 'ab', []]], 'only the edge whose two ends are in the view')
+  assert.deepEqual(d.edges, [[0, 1, null, 'ab', [], 'directed']], 'only the edge whose two ends are in the view')
   assert.equal(s.view(v).graph, 'G')
   assert.equal(s.view(v).nodes, 2)
   done()
@@ -59,7 +59,7 @@ test('a view stays the same after later writes to its graph', () => {
   const v = s.task('view', () => s.makeView('G', { ids: ['a', 'b'] }))
   s.task('change', () => { s.removeNodes('G', ['b']); s.addNodes('G', [{ id: 'd' }]) })
   assert.deepEqual(s.viewNodes(v).map(r => r[0]), ['a', 'b'])
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'ab', []]], 'the edge a -> b of its version')
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'ab', [], 'directed']], 'the edge a -> b of its version')
   done()
 })
 
@@ -78,7 +78,7 @@ test('the ids of a view are nodes of its version', () => {
   assert.throws(() => s.task('later', () => { s.addNodes('G', [{ id: 'd' }]); s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']) }), /view .* has nodes that its version does not have: "b"/)
   // A view made before the first write is pinned to the version before the task, which has b.
   const w = s.task('before', () => { const id = s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']); return id })
-  assert.deepEqual(s.drawView(w).edges, [[0, 1, null, 'ab', []]])
+  assert.deepEqual(s.drawView(w).edges, [[0, 1, null, 'ab', [], 'directed']])
   s.undo()
   assert.deepEqual(s.nodes('G').map(n => n.id), ['a', 'b', 'c'], 'the task rolled back')
   done()
@@ -182,7 +182,7 @@ test('a view can be pinned to an older version', () => {
   assert.throws(() => s.task('bad', () => s.makeView('G', { ids: ['c'] })), /no node "c"/)
   const v = s.task('old', () => s.makeView('G', { ids: ['b', 'c'], version: before }))
   assert.equal(s.view(v).version, before)
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'bc', []]])
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'bc', [], 'directed']])
   done()
 })
 
@@ -428,23 +428,27 @@ test('the page puts the edges that share two nodes side by side, in both directi
 })
 
 test('the screen terms of the page are px at any zoom, and give way to a short free span', () => {
-  const { GAP, BEND, LOOP, GAP_CAP, BEND_CAP, LOOP_SIZE } = pageConsts()
-  const { gapPx, bendStepPx, loopReachPx } = pageFns(['gapPx', 'bendStepPx', 'loopReachPx'])
+  const { GAP, BEND, LOOP, GAP_CAP, BEND_CAP, LOOP_SIZE, LOOP_WIDE, ARROW, ARROW_CAP } = pageConsts()
+  const { gapPx, bendStepPx, loopReachPx, arrowPx } = pageFns(['gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx'])
+  assert.equal(arrowPx(500), ARROW, 'a long edge has the whole head')
+  assert.equal(arrowPx(10), ARROW_CAP * 10, 'a short edge: the head is a part of the free span')
+  assert.equal(arrowPx(0), 0, 'no free span: no head')
   assert.equal(gapPx(500), GAP, 'a long edge keeps the whole gap')
   assert.equal(gapPx(5), GAP_CAP * 5, 'a short edge: the gap is a part of the free span, so the edge stays')
   assert.equal(gapPx(0), 0)
   assert.equal(bendStepPx(500, 3), BEND)
   assert.equal(bendStepPx(20, 3), BEND_CAP * 20 / 2, 'the whole spread of a group is a part of the free span')
   assert.equal(bendStepPx(500, 1), 0, 'an edge alone does not bend')
-  assert.equal(loopReachPx(10), LOOP, 'a small node gets the smallest loop')
-  assert.equal(loopReachPx(1000), LOOP_SIZE * 1000, 'a large node gets a loop of a part of its radius')
+  assert.equal(loopReachPx(10, 1), LOOP, 'a small node gets the smallest loop')
+  assert.equal(loopReachPx(1000, 1), LOOP_SIZE * 1000, 'a large node gets a loop of a part of its radius')
+  assert.equal(loopReachPx(10, 40), LOOP_WIDE * 40, 'a wide stroke gets a loop of some times its width')
 })
 
 // The shaders of page.html as the page builds them, from the constants of the page.
 function pageShaders(vals) {
   const { html, consts } = pageSource(vals)
-  const src = name => new RegExp(`^const ${name} = (\`#version[\\s\\S]*?\`)$`, 'm').exec(html)[1]
-  return new Function(`${consts}\nreturn { CURVE_VS: ${src('CURVE_VS')}, TICK_VS: ${src('TICK_VS')} }`)()
+  const src = name => new RegExp(`^const ${name} = (\`(?:#version)?[\\s\\S]*?\`)$`, 'm').exec(html)[1]
+  return new Function(`${consts}\nconst CURVE_GLSL = ${src('CURVE_GLSL')}\nreturn { CURVE_VS: ${src('CURVE_VS')}, ARROW_VS: ${src('ARROW_VS')}, TICK_VS: ${src('TICK_VS')} }`)()
 }
 // A GLSL function of one line, as JavaScript: its params, then dpr.
 function glslFn(glsl, name) {
@@ -462,19 +466,41 @@ test('the GLSL copies of the screen terms are built from the constants of the pa
   assert.ok(!/edgeHidden|MIN_EDGE|t1 <= t0/.test(pageShaders({}).CURVE_VS), 'CURVE_VS does not decide whether an edge hides')
   // With the constants of the page, and with other values: a copy that has a number in place of a constant fails
   // with the other values.
-  const other = { GAP: 3.5, GAP_CAP: 0.15, BEND: 11, BEND_CAP: 0.35, LOOP: 13, LOOP_SIZE: 0.75, MARK: 5.5, MARK_W: 1.25 }
-  const fns = ['gapPx', 'bendStepPx', 'loopReachPx']
+  const other = { GAP: 3.5, GAP_CAP: 0.15, BEND: 11, BEND_CAP: 0.35, LOOP: 13, LOOP_SIZE: 0.75, LOOP_WIDE: 2.5, LOOP_SPREAD: 0.45, LOOP_HEAD: 0.8, MARK: 5.5, MARK_W: 1.25, ARROW: 7.5, ARROW_CAP: 0.45, ARROW_WIDE: 0.65 }
+  const fns = ['gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx']
   for (const vals of [{}, other]) {
-    const { CURVE_VS, TICK_VS } = pageShaders(vals), page = pageFns(fns, vals), c = { ...pageConsts(), ...vals }
+    const { CURVE_VS, ARROW_VS, TICK_VS } = pageShaders(vals), page = pageFns(fns, vals), c = { ...pageConsts(), ...vals }
     const gl = Object.fromEntries(fns.map(f => [f, glslFn(CURVE_VS, f)]))
     for (const dpr of [1, 2, 3]) for (const v of [0, 1, 4, 9.5, 20, 31, 80, 500]) {
       const close = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-9, `${what}(${v}) at dpr ${dpr} with ${JSON.stringify(vals)}: GLSL ${a}, page ${b}`)
       close(gl.gapPx(v * dpr, dpr), dpr * page.gapPx(v), 'gapPx')
-      close(gl.loopReachPx(v * dpr, dpr), dpr * page.loopReachPx(v), 'loopReachPx')
+      for (const w of [1, 6, 40]) close(gl.loopReachPx(v * dpr, w * dpr, dpr), dpr * page.loopReachPx(v, w), `loopReachPx w ${w}`)
+      close(gl.arrowPx(v * dpr, dpr), dpr * page.arrowPx(v), 'arrowPx')
       for (const n of [1, 2, 5]) close(gl.bendStepPx(v * dpr, n, dpr), dpr * page.bendStepPx(v, n), `bendStepPx n ${n}`)
     }
     // A loop cuts at the rim and a gap of GAP, with no cap. A mark is MARK long and MARK_W wide.
-    assert.ok(CURVE_VS.includes(`cut = ra + ${c.GAP.toFixed(2)} * dpr`), `the loop of CURVE_VS uses GAP, with ${JSON.stringify(vals)}`)
+    const shared = CURVE_VS.slice(CURVE_VS.indexOf('uniform vec2 scale'), CURVE_VS.indexOf('void main'))
+    assert.ok(CURVE_VS.includes(`float cut = ra + ${c.GAP.toFixed(2)} * dpr, reach = loopReachPx(ra, wpx);`), `the loop of CURVE_VS uses GAP and the width of the stroke, with ${JSON.stringify(vals)}`)
+    assert.ok(CURVE_VS.includes('Curve c = curveOf(ab, shape, rr, w, arrow.x, arrow.y);') && ARROW_VS.includes('Curve c = curveOf(ab, shape, rr, w, arrow.x, arrow.y);'), 'the spread of a loop comes from the instance data')
+    assert.ok(CURVE_VS.includes(`float arm = ((ra + reach + ${c.LOOP_HEAD.toFixed(2)} * c.head.x) / cos(spread) - .25 * cut - .125 * c.head.x) / .75;`), `a directed loop reaches LOOP_HEAD times its head more, with ${JSON.stringify(vals)}`)
+    // Each end of a loop is on a line through the center of its node, and the head is on that line past the curve.
+    assert.ok(shared.includes('c.a = center + cut * out0; c.p1 = center + arm * out0; c.tip = center + cut * out1; c.b = c.tip + c.head.x * out1; c.p2 = center + arm * out1;'), 'the ends of a loop point at the center of its node')
+    // The length of the head in the page (headPx, for the title of a loop) and in the shader (headOf).
+    for (const [free, w] of [[0, 3], [10, 1], [500, 1], [500, 40]]) {
+      const s = page.arrowPx(free), len = s > 0 ? Math.max(s, w) + w : 0
+      assert.equal(pageFns(['arrowPx', 'headPx'], vals).headPx(free, w), len, `headPx(${free}, ${w})`)
+    }
+    assert.ok(shared.includes('float s = arrow > .5 ? arrowPx(free) : 0.; if (s > 0.) s = max(s, wpx);\n  return s > 0. ? vec2(s + wpx,'), 'headOf has the length that headPx has')
+    // The stroke and the head use one copy of the curve. The head is arrowPx and the width of the stroke long, and
+    // ARROW_WIDE times arrowPx and that width wide; with no arrowPx (an undirected edge, or no free span) there is no head.
+    // On a stroke wider than arrowPx, the width takes the place of arrowPx. The base of the head is across the curve at tb.
+    assert.ok(shared.includes('Curve curveOf(') && ARROW_VS.includes(shared), 'ARROW_VS has the curve of CURVE_VS')
+    assert.ok(shared.includes('float s = arrow > .5 ? arrowPx(free) : 0.; if (s > 0.) s = max(s, wpx);'), 'only a directed edge has a head, and the head grows with a wide stroke')
+    assert.ok(shared.includes(`return s > 0. ? vec2(s + wpx, (${c.ARROW_WIDE.toFixed(2)} * s + wpx) * .5) : vec2(0.);`), `the head uses ARROW_WIDE, with ${JSON.stringify(vals)}`)
+    assert.ok(ARROW_VS.includes('d = tan3(c.a, c.p1, c.p2, c.b, c.tb);'), 'the base of the head is across the curve where the stroke ends')
+    assert.ok(CURVE_VS.includes('float t = mix(c.t0, c.tb, ts.x);'), 'the stroke ends where the head starts')
+    assert.ok(shared.includes('c.t0 = 0.; c.t1 = 1.; c.tb = 1.;'), 'the curve of a loop ends at the base of its head')
+    assert.ok(/if \(hide > \.5 \|\| c\.head\.x <= 0\.\) \{ gl_Position = vec4\(2\., 2\., 2\., 1\.\); return; \}/.test(ARROW_VS), 'a hidden edge and an edge with no head draw no head')
     assert.ok(TICK_VS.includes(`(${c.MARK.toFixed(2)} * dpr + grow)`) && TICK_VS.includes(`(${c.MARK_W.toFixed(2)} * dpr + grow)`), `TICK_VS uses MARK and MARK_W, with ${JSON.stringify(vals)}`)
   }
 })
@@ -507,6 +533,54 @@ test('the page puts each loop of a node in the widest free angle around the node
   assert.ok(Math.abs(out[2] - 5 * PI / 4) < 1e-9, `the first loop of node 0 is in the middle of the angle from up to right: ${out[2]}`)
   assert.ok(Math.abs(out[3] - 7 * PI / 8) < 1e-9, `the second takes the widest angle that is left: ${out[3]}`)
   assert.ok(Math.abs(out[4] - PI / 4) < 1e-9 && Math.abs(out[5] - 5 * PI / 4) < 1e-9, `a node with only loops: ${out[4]}, ${out[5]}`)
+})
+
+test('a loop is narrower when another loop or an edge of its node is near', () => {
+  const { LOOP_SPREAD, LOOP_FILL } = pageConsts()
+  const { loopAngles, loopSpreads } = pageFns(['loopAngles', 'loopSpreads'])
+  // Node 0 has one loop and nothing else. Node 1 has 8 loops. Node 2 has one loop and an edge to node 3.
+  const x = [0, 10, 20, 30], y = [0, 0, 0, 0]
+  const ends = [[0, 0], ...Array.from({ length: 8 }, () => [1, 1]), [2, 2], [2, 3]]
+  const angles = loopAngles(ends, x, y), out = loopSpreads(ends, x, y, angles)
+  assert.equal(out[0], LOOP_SPREAD, 'a loop alone has the whole spread')
+  assert.equal(out[9], LOOP_SPREAD, 'a loop far from the only edge of its node has the whole spread')
+  assert.equal(out[10], 0, 'an edge between two nodes has no spread')
+  // Node 0 has one loop and 6 edges at equal angles: the loop goes between two of them, PI / 6 from each.
+  const hx = [0, ...Array.from({ length: 6 }, (_, i) => Math.cos(i * Math.PI / 3))], hy = [0, ...Array.from({ length: 6 }, (_, i) => Math.sin(i * Math.PI / 3))]
+  const hub = [[0, 0], ...Array.from({ length: 6 }, (_, i) => [0, i + 1])]
+  const narrow = loopSpreads(hub, hx, hy, loopAngles(hub, hx, hy))[0]
+  assert.ok(Math.abs(narrow - LOOP_FILL * Math.PI / 6) < 1e-9, `an edge near a loop makes the loop narrower: ${narrow}`)
+  const TAU = 2 * Math.PI, apart = (p, q) => { const t = Math.abs(p - q) % TAU; return Math.min(t, TAU - t) }
+  for (let i = 1; i <= 8; i++) {
+    assert.ok(out[i] > 0 && out[i] < LOOP_SPREAD, `loop ${i} of 8 is narrower: ${out[i]}`)
+    for (let j = i + 1; j <= 8; j++) assert.ok(out[i] + out[j] <= 2 * LOOP_FILL * apart(angles[i], angles[j]) + 1e-9, `loops ${i} and ${j} do not cover each other`)
+  }
+})
+
+test('the title of a loop is as far from its node as the middle of the loop that the shader draws, and the page gives each loop its spread', () => {
+  const c = pageConsts(), html = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8')
+  const { loopFar, loopReachPx, headPx } = pageFns(['loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
+  // The curve of CURVE_GLSL at dpr 1: two ends on lines through the center, at -spread and +spread, and its arm.
+  // middle: the distance of its middle from the center along the direction of the loop. The part to the side of
+  // that direction is not compared: the title is on the line of the direction.
+  const middle = (ra, w, directed, spread) => {
+    const cut = ra + c.GAP, reach = loopReachPx(ra, w), head = directed ? headPx(2 * reach, w) : 0
+    const arm = ((ra + reach + c.LOOP_HEAD * head) / Math.cos(spread) - 0.25 * cut - 0.125 * head) / 0.75
+    // The part of each point along the direction of the loop is its distance from the center times cos(spread).
+    const along = [cut, arm, arm, cut + head].map(d => d * Math.cos(spread))
+    return 0.125 * along[0] + 0.375 * along[1] + 0.375 * along[2] + 0.125 * along[3]
+  }
+  for (const ra of [3, 20, 90]) for (const w of [1, 6, 40]) for (const directed of [false, true]) for (const spread of [c.LOOP_SPREAD, 0.2]) {
+    const far = loopFar(ra, w, directed), mid = middle(ra, w, directed, spread)
+    assert.ok(Math.abs(far - mid) < 1e-6, `r ${ra}, w ${w}, directed ${directed}, spread ${spread}: loopFar ${far}, the curve ${mid}`)
+  }
+  assert.ok(loopFar(20, 6, true) > loopFar(20, 6, false), 'a directed loop reaches more, for its head')
+  // The data of each curve has the spread of its loop. The anchor of the title of an edge is at the middle of the
+  // height of the text (the baseline 'middle'), not at its baseline. Where the anchor is: curveAt, and for a loop
+  // the page then moves the title outside the loop.
+  assert.ok(html.includes('curveA.push(directed ? 1 : 0, spreads ? spreads[i] : 0)'), 'the spread of loopSpreads goes to the shader')
+  assert.ok(html.includes('const far = loopFar(rim(a), Math.max(width * cam.k, 1), directed)'), 'the title of a loop uses the radius, the width and the sort of its loop')
+  assert.ok(html.includes("ctx.textAlign = 'center'; ctx.textBaseline = 'middle'") && !html.includes("'alphabetic' : "), 'the anchor of the title of an edge is at the middle of the height of its text')
 })
 
 test('the minimap holds the graph and the whole viewport, and draws the dots again when a copy would be too faint or too blurred', () => {

@@ -738,6 +738,123 @@ test('an open that fails closes its connection', { skip: !fs.existsSync('/proc/s
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+// U: p - q (undirected, u), p -> q and q -> p (directed, d1 and d2), q - q (an undirected loop, l).
+function sorts(s) {
+  s.task('sorts', () => {
+    s.addGraph('U')
+    s.addNodes('U', [{ id: 'p' }, { id: 'q' }])
+    s.addEdges('U', [{ id: 'u', ends: ['p', 'q'], label: 'cooperates' }, { id: 'd1', src: 'p', tgt: 'q' }, { id: 'd2', src: 'q', tgt: 'p' }, { id: 'l', ends: ['q', 'q'] }])
+  })
+}
+
+test('an undirected edge is one row: a read gives its two ends, and a count counts it once', () => {
+  const { s, done } = fresh()
+  sorts(s)
+  assert.equal(s.count('U').edges, 4, 'an undirected relation and two opposite directed facts are three rows, and the loop is one')
+  assert.deepEqual(s.edges('U'), [
+    { id: 'd1', src: 'p', tgt: 'q', label: null, props: {} },
+    { id: 'd2', src: 'q', tgt: 'p', label: null, props: {} },
+    { id: 'l', ends: ['q', 'q'], label: null, props: {} },
+    { id: 'u', ends: ['p', 'q'], label: 'cooperates', props: {} },
+  ])
+  assert.deepEqual(s.edges('U', { label: 'cooperates' }).map(e => e.ends), [['p', 'q']])
+  assert.deepEqual(ids(s.neighbors('U', 'p')), ['d1', 'd2', 'u'], 'an undirected edge is a neighbor from its first end')
+  assert.deepEqual(ids(s.neighbors('U', 'q')), ['d1', 'd2', 'l', 'u'], 'and from its second end; an undirected loop comes once')
+  const v = s.task('view', () => s.makeView('U'))
+  assert.deepEqual(s.drawView(v).edges.map(e => [e[3], e[5]]), [['d1', 'directed'], ['d2', 'directed'], ['l', 'undirected'], ['u', 'undirected']])
+  assert.deepEqual(s.edgesAmong('U', ['p', 'q']).length, 4)
+  done()
+})
+
+test('an undirected edge needs its two ends in its graph, and the ends are node ids', () => {
+  const { s, done } = fresh()
+  sorts(s)
+  assert.throws(() => s.task('bad', () => s.addEdges('U', [{ id: 'x', ends: ['p', 'zz'] }])), /no node "zz" in graph U/)
+  assert.throws(() => s.task('bad', () => s.addEdges('U', [{ id: 'x', ends: ['p'] }])), /an end must be a string/)
+  assert.throws(() => s.task('bad', () => s.addEdges('U', [{ id: 'x', ends: [3, 'p'] }])), /an end must be a string/)
+  assert.equal(s.count('U').edges, 4)
+  done()
+})
+
+test('the sort stays with the edge: a patch, a removal of a node and an undo keep it', () => {
+  const { s, done } = fresh()
+  sorts(s)
+  s.task('patch', () => s.setEdgeProps('U', [['u', { w: 1 }], ['d1', { w: 2 }]]))
+  assert.deepEqual(s.edges('U').filter(e => e.props.w).map(e => [e.id, e.ends ?? [e.src, e.tgt], 'ends' in e]), [['d1', ['p', 'q'], false], ['u', ['p', 'q'], true]])
+  s.task('remove', () => s.removeNodes('U', ['p']))
+  assert.deepEqual(ids(s.edges('U')), ['l'], 'a node goes with its undirected edges, from either end')
+  s.undo('U')
+  assert.deepEqual(s.edges('U').map(e => [e.id, 'ends' in e]), [['d1', false], ['d2', false], ['l', true], ['u', true]], 'the undo gives each edge back with its sort')
+  s.undo('U')
+  assert.deepEqual(s.edges('U').find(e => e.id === 'u'), { id: 'u', ends: ['p', 'q'], label: 'cooperates', props: {} })
+  done()
+})
+
+test('a hom keeps the sort: an undirected edge matches its image in either order, and a directed edge in one', () => {
+  const { s, done } = fresh()
+  sorts(s)
+  // K: the kinds. x - y (undirected, U), x -> y (directed, D), y - y (an undirected loop, L).
+  s.task('kinds', () => {
+    s.addGraph('K'); s.addNodes('K', [{ id: 'x' }, { id: 'y' }])
+    s.addEdges('K', [{ id: 'U', ends: ['x', 'y'] }, { id: 'D', src: 'x', tgt: 'y' }, { id: 'L', ends: ['y', 'y'] }])
+  })
+  const hom = (id, nodes, edges) => s.task(id, () => { s.addHom(id, 'U', 'K'); s.mapNodes(id, nodes); s.mapEdges(id, edges) })
+  const refused = /do not go to an edge of their sort between the images of their ends/
+  hom('same', [['p', 'x'], ['q', 'y']], [['u', 'U'], ['d1', 'D'], ['l', 'L']])
+  assert.deepEqual(counts(s.checkHom('same')), { unmappedNodes: 0, unmappedEdges: 1, broken: [] })
+  // The other order: u is p - q, and its image is x - y with q on x and p on y.
+  hom('swap', [['p', 'y'], ['q', 'x']], [['u', 'U'], ['d2', 'D']])
+  assert.deepEqual(s.checkHom('swap').broken, [])
+  assert.throws(() => hom('directedSwap', [['p', 'y'], ['q', 'x']], [['d1', 'D']]), refused, 'a directed edge does not match its image in the other order')
+  assert.throws(() => hom('toDirected', [['p', 'x'], ['q', 'y']], [['u', 'D']]), refused, 'an undirected edge has no directed kind')
+  assert.throws(() => hom('toUndirected', [['p', 'x'], ['q', 'y']], [['d1', 'U']]), refused, 'a directed edge has no undirected kind')
+  assert.throws(() => hom('half', [['p', 'x']], [['u', 'U']]), refused, 'an end of an undirected edge with no image')
+  assert.throws(() => hom('halfSwap', [['q', 'x']], [['u', 'U']]), refused, 'the same in the other order: a missing row passes no order')
+  assert.throws(() => hom('oneEnd', [['p', 'x'], ['q', 'x']], [['u', 'U']]), refused, 'two ends on one node do not give x - y')
+  assert.deepEqual(ids(s.homs()), ['same', 'swap'])
+  // A quotient: the two nodes go to y, so the undirected edge goes to the undirected loop.
+  hom('quotient', [['p', 'y'], ['q', 'y']], [['u', 'L'], ['l', 'L']])
+  assert.deepEqual(s.checkHom('quotient').broken, [])
+  done()
+})
+
+test('checkHom lists a mapped edge whose image has another sort (a store that another program wrote)', () => {
+  const { s, file, done } = fresh()
+  sorts(s)
+  s.task('hom', () => { s.addHom('id', 'U', 'U'); s.mapNodes('id', [['p', 'p'], ['q', 'q']]); s.mapEdges('id', [['u', 'u'], ['d1', 'd1']]) })
+  assert.deepEqual(s.checkHom('id').broken, [])
+  const raw = new DatabaseSync(file)
+  raw.exec("UPDATE edge SET sort = 'directed' WHERE id = 'u'; UPDATE hom_edge SET to_id = 'd1' WHERE from_id = 'u'")
+  raw.exec("UPDATE edge SET sort = 'undirected' WHERE id = 'u'")
+  raw.close()
+  assert.deepEqual(s.checkHom('id').broken, ['u'], 'u is undirected and d1 is directed, between the same two nodes')
+  done()
+})
+
+test('a store of 0.11 gets the sort column at its open: each edge that it has is directed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-011-'))
+  const file = path.join(dir, 'quiver.db')
+  const s0 = openStore(file)
+  s0.task('g', () => { s0.addGraph('G'); s0.addNodes('G', [{ id: 'a' }, { id: 'b' }]); s0.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b' }]) })
+  s0.close()
+  const raw = new DatabaseSync(file)
+  raw.exec('ALTER TABLE edge DROP COLUMN sort')
+  assert.deepEqual(raw.prepare("SELECT name FROM pragma_table_info('edge') WHERE name = 'sort'").all(), [])
+  raw.close()
+  const s = openStore(file)
+  assert.deepEqual(s.edges('G'), [{ id: 'e', src: 'a', tgt: 'b', label: null, props: {} }])
+  s.task('more', () => s.addEdges('G', [{ id: 'f', ends: ['a', 'b'] }]))
+  assert.deepEqual(s.edges('G').map(e => [e.id, 'ends' in e]), [['e', false], ['f', true]])
+  s.close()
+  const again = openStore(file)
+  assert.equal(again.count('G').edges, 2, 'a second open adds no column')
+  again.close()
+  const check = new DatabaseSync(file)
+  assert.throws(() => check.exec("UPDATE edge SET sort = 'both' WHERE id = 'e'"), /CHECK constraint failed/, 'the column of an older store has the check too')
+  check.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 // The store runs no ANALYZE, so SQLite gives each statement the same plan on this small graph as on a large one
 // (#196). The plans of these calls keep three rules:
 // - A read of a whole graph or hom is an outer loop only. In a correlated subquery, or as an inner loop of a join,

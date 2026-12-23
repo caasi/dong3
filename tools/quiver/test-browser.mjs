@@ -482,6 +482,78 @@ await test('a coordinate fly that comes before the first draw plays after it: th
   await closed(ctx)
 })
 
+await test('a directed edge has the head of an arrow at its tgt end, as a line and as a curve; an undirected edge has none', async () => {
+  // Four edges from left (x 0) to right (x 20): rows 0 and 1 are plain GL lines, rows 2 and 3 are curves (a width look).
+  await run(`yield* task('arrows', function* () {
+    yield* g.addGraph('arrows')
+    yield* g.addNodes('arrows', [0, 1, 2, 3].flatMap(i => [{ id: 'l' + i }, { id: 'r' + i }]))
+    yield* g.addEdges('arrows', [{ id: 'e0', src: 'l0', tgt: 'r0' }, { id: 'e1', ends: ['l1', 'r1'] }, { id: 'e2', src: 'r2', tgt: 'l2' }, { id: 'e3', ends: ['r3', 'l3'] }])
+    yield* view.show('arrows', 'main', [0, 1, 2, 3].flatMap(i => ['l' + i, 'r' + i]), { edges: [{ id: 'e2', width: 0.1 }, { id: 'e3', width: 0.1 }] })
+    yield* view.place('arrows', 'main', [0, 1, 2, 3].flatMap(i => [['l' + i, 0, 6 * i], ['r' + i, 20, 6 * i]]))
+  })`)
+  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/arrows/main?'))
+  assert.deepEqual(await page.evaluate(() => { const { lines, heads, curves } = window.__quiver.G; return { lines, heads, curves } }), { lines: 2, heads: 1, curves: 2 })
+  // Only the WebGL canvas: the names of the nodes are on another canvas, beside the left ends.
+  await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
+  await sleep(500)
+  const shot = (await page.screenshot()).toString('base64')
+  // How wide the drawing is near each end of each edge: the most pixels that are not the background in one column
+  // of a box. The box starts 12 px off the center of the node, so the point of the node is not in it. A stroke is a
+  // few px wide, and the head of an arrow is wider. The page has y up (toScreen).
+  const counts = await page.evaluate(async b64 => {
+    const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode()
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height
+    const g2 = c.getContext('2d'); g2.drawImage(img, 0, 0)
+    const { cam } = window.__quiver, W = innerWidth, H = innerHeight
+    const bg = g2.getImageData(W - 3, 3, 1, 1).data
+    const drawn = (x, y, w, h) => { const d = g2.getImageData(Math.round(x), Math.round(y), w, h).data; const col = new Array(w).fill(0); for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) > 24) col[(i / 4) % w]++; return Math.max(...col) }
+    const sx = x => W / 2 + (x - cam.x) * cam.k, sy = y => H / 2 - (y - cam.y) * cam.k
+    return [0, 1, 2, 3].map(i => [drawn(sx(0) + 12, sy(6 * i) - 9, 14, 18), drawn(sx(20) - 26, sy(6 * i) - 9, 14, 18)])
+  }, shot)
+  const [[l0, r0], [l1, r1], [l2, r2], [l3, r3]] = counts
+  const all = JSON.stringify(counts)
+  assert.ok(l0 > 0 && l1 > 0 && l2 > 0 && l3 > 0 && r0 > 0 && r1 > 0 && r2 > 0 && r3 > 0, `each edge is drawn near each end: ${all}`)
+  assert.ok(r0 >= l0 + 3, `e0 (l0 -> r0, a line) has its head at the right: ${all}`)
+  assert.equal(l1, r1, `e1 (undirected, a line) is the same at both ends: ${all}`)
+  assert.ok(l2 >= r2 + 3, `e2 (r2 -> l2, a curve) has its head at the left: ${all}`)
+  assert.equal(l3, r3, `e3 (undirected, a curve) is the same at both ends: ${all}`)
+  await closed(ctx)
+})
+
+await test('a directed loop has a head and keeps its stroke, also with a wide stroke on a node with no radius', async () => {
+  // Four nodes with no radius, each with one loop: directed and undirected with no width, then directed and undirected
+  // with a width. Each node is alone, so each loop has the same direction, and the drawings differ only by the head.
+  await run(`yield* task('loops', function* () {
+    yield* g.addGraph('loops')
+    yield* g.addNodes('loops', [0, 1, 2, 3].map(i => ({ id: 'n' + i })))
+    yield* g.addEdges('loops', [{ id: 'l0', src: 'n0', tgt: 'n0' }, { id: 'l1', ends: ['n1', 'n1'] }, { id: 'l2', src: 'n2', tgt: 'n2' }, { id: 'l3', ends: ['n3', 'n3'] }])
+    yield* view.show('loops', 'main', [0, 1, 2, 3].map(i => 'n' + i), { edges: [{ id: 'l2', width: 1 }, { id: 'l3', width: 1 }] })
+    yield* view.place('loops', 'main', [0, 1, 2, 3].map(i => ['n' + i, 10 * i, 0]))
+  })`)
+  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/loops/main?'))
+  await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
+  await sleep(500)
+  const shot = (await page.screenshot()).toString('base64')
+  // The number of pixels that are not the background in a box around each node. The box is the same for each node,
+  // and it is inside the screenshot.
+  const { counts, k } = await page.evaluate(async b64 => {
+    const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode()
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height
+    const g2 = c.getContext('2d'); g2.drawImage(img, 0, 0)
+    const { cam } = window.__quiver, W = innerWidth, H = innerHeight
+    const bg = g2.getImageData(W - 3, 3, 1, 1).data, half = 80
+    const drawn = x => { const d = g2.getImageData(Math.round(W / 2 + (x - cam.x) * cam.k) - half, Math.round(H / 2 + cam.y * cam.k) - half, 2 * half, 2 * half).data; let n = 0; for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) > 24) n++; return n }
+    return { counts: [0, 1, 2, 3].map(i => drawn(10 * i)), k: cam.k }
+  }, shot)
+  const [thinDirected, thin, wideDirected, wide] = counts, all = `${JSON.stringify(counts)} at zoom ${k}`
+  assert.ok(thin > 0 && wide > 2 * thin, `each loop is drawn, and the wide one is wider: ${all}`)
+  assert.ok(thinDirected >= thin + 15, `the head adds to a loop with no width: ${all}`)
+  // The head of a loop is past the end of its curve, so the head takes no part of the stroke. When the head took
+  // the place of a part of the curve, a wide directed loop lost about half of its pixels.
+  assert.ok(wideDirected >= 0.6 * wide, `a wide directed loop keeps the stroke of its way out: ${all}`)
+  await closed(ctx)
+})
+
 const last = await open()
 console.log(results.join('\n'))
 console.log('network errors (expected):', network.length)

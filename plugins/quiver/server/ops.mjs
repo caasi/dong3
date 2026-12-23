@@ -230,6 +230,12 @@ export function parsePlace(path) {
 }
 export const pathOf = p => `/g/${p.graph}/${p.name == null ? '' : p.name}${p.name != null && p.view != null ? '/' : ''}${p.view == null ? '' : `:${p.view}`}`
 const edgeOut = e => ({ ...e, label: option(e.label) })
+// The darts of an edge of the store ({src, tgt} or {ends}): its directions (the Alloy model bc.als). A directed edge is
+// one dart with no rev. An undirected edge between two nodes is two darts, each the rev of the other. An undirected
+// self-loop is one dart that is its own rev: so it counts 1 in a degree, as the user decided (#167).
+const dartsOf = e => e.ends == null ? [{ edge: e.id, half: 0, src: e.src, tgt: e.tgt, rev: none }]
+  : e.ends[0] === e.ends[1] ? [{ edge: e.id, half: 0, src: e.ends[0], tgt: e.ends[1], rev: some(0) }]
+  : [{ edge: e.id, half: 0, src: e.ends[0], tgt: e.ends[1], rev: some(1) }, { edge: e.id, half: 1, src: e.ends[1], tgt: e.ends[0], rev: some(0) }]
 const isPlain = v => typeof v === 'object' && v !== null && !Array.isArray(v)
 
 // A patch is {set?: {key: value}, remove?: [key]}, with the shape checked (SHAPES). The store takes
@@ -309,6 +315,12 @@ const nodeLook = obj({ id: str, 'radius?': orNone(size), 'color?': orNone(color)
 const edgeLook = obj({ id: str, 'width?': orNone(size), 'color?': orNone(color), 'title?': orNone(title) })
 const item = Object.assign(want('must be a node id (a string) or an object {id, radius?, color?, title?}', (v, p) => typeof v === 'string' || (isPlain(v) && nodeLook(v, p) === undefined)), { ts: unionTs([str, nodeLook]) })
 const pairs = listOf(tuple(str, str))
+// An edge of g.addEdges: directed {src, tgt}, or undirected {ends: [a, b]}. The key ends selects the shape, so an
+// object with ends and src gets the error of an undirected edge: src is not a key of it.
+const directed = obj({ id: str, src: str, tgt: str, 'label?': str, 'props?': props })
+const undirected = obj({ id: str, ends: tuple(str, str), 'label?': str, 'props?': props })
+const newEdge = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'ends') ? undirected : directed)(v, p) === undefined),
+  { ts: unionTs([directed, undirected]) })
 const ends = { path: str, 'id?': str, 'label?': str, 'ragged?': bool }
 const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: num, y: num, zoom: num, 'ms?': size })
 const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
@@ -318,7 +330,7 @@ export const SHAPES = {
   'g.graphs': [],
   'g.count': [['graph', str], ['o?', obj({ 'version?': num })]],
   'g.addNodes': [['graph', str], ['nodes', listOf(obj({ id: str, 'labels?': listOf(str), 'props?': props }))]],
-  'g.addEdges': [['graph', str], ['edges', listOf(obj({ id: str, src: str, tgt: str, 'label?': str, 'props?': props }))]],
+  'g.addEdges': [['graph', str], ['edges', listOf(newEdge)]],
   'g.removeNodes': [['graph', str], ['ids', listOf(str)]],
   'g.removeEdges': [['graph', str], ['ids', listOf(str)]],
   'g.setNodeProps': [['graph', str], ['patches', listOf(patch)]],
@@ -326,6 +338,7 @@ export const SHAPES = {
   'g.nodes': [['graph', str], ['o?', read]],
   'g.edges': [['graph', str], ['o?', read]],
   'g.neighbors': [['graph', str], ['id', str], ['o?', obj(page)]],
+  'g.darts': [['graph', str], ['o?', read]],
   'g.addHom': [['id', str], ['dom', str], ['cod', str], ['o?', obj({ 'from?': str })]],
   'g.mapNodes': [['hom', str], ['pairs', pairs]],
   'g.mapEdges': [['hom', str], ['pairs', pairs]],
@@ -352,7 +365,7 @@ export const SHAPES = {
   'view.edgeLooks': [['graph', str], ['ref', ref], ['o?', obj(page)]],
   'view.pages': [['graph', str]],
   'io.readCsv': [['path', str], ['o?', obj({ ...page, 'ragged?': bool })]],
-  'io.importCsv': [['graph', str], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'ragged?': bool }) })]],
+  'io.importCsv': [['graph', str], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'undirected?': bool, 'ragged?': bool }) })]],
   'cam.go': [['from', place], ['to', place]],
   'cam.fly': [['at', place], ['target', flyTo]],
   'cam.viewport': [['at', place]],
@@ -471,6 +484,8 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
     'g.nodes': (graph, opts) => paged('g.nodes', opts, o => s.nodes(graph, o), 'g.count gives the number of nodes of the graph'),
     'g.edges': (graph, opts) => paged('g.edges', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').map(edgeOut),
     'g.neighbors': (graph, id, opts) => paged('g.neighbors', opts, o => s.neighbors(graph, id, o)).map(edgeOut),
+    // A page is a page of edges: each edge gives 1 or 2 darts, so the darts of an edge stay in one page.
+    'g.darts': (graph, opts) => paged('g.darts', opts, o => s.edges(graph, o), 'g.count gives the number of edges of the graph').flatMap(dartsOf),
     'g.history': graph => s.history(graph).map(c => ({ ...c, undo: option(c.undo) })),
     'g.undo': graph => { const r = option(s.undo(graph)); committed(); return r },
     // The view ops. A view never changes: each write makes a new view (rewrite).
@@ -579,7 +594,8 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
           s.addEdges(graph, batch.map((r, k) => {
             const props = { ...r }
             for (const c of [srcCol, tgtCol, idCol, labelCol]) if (c !== undefined) delete props[c]
-            return { id: idCol !== undefined ? r[idCol] : `e${m + k}`, src: r[srcCol], tgt: r[tgtCol], ...(labelCol !== undefined && r[labelCol] ? { label: r[labelCol] } : {}), props }
+            const ends = edges.undirected ? { ends: [r[srcCol], r[tgtCol]] } : { src: r[srcCol], tgt: r[tgtCol] }
+            return { id: idCol !== undefined ? r[idCol] : `e${m + k}`, ...ends, ...(labelCol !== undefined && r[labelCol] ? { label: r[labelCol] } : {}), props }
           }))
           m += batch.length
         }
