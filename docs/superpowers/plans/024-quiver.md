@@ -209,6 +209,15 @@ The core idea: the graph and the view are immutable. The user made these decisio
 - Left out on purpose: a raw `begin`, `commit` or `rollback` has no shape check; `-0`, symbol keys and extra properties of an array are not refused. A change of a built-in prototype (`Object.prototype.toJSON`) by the code is a change of the prelude and is not refused: normal code does not do it. Such a change can still make the `rolledBack` and `logs` of a failed run wrong (review, round 3).
 - Checked: a test calls each op once and fails when a result has a null at any depth. A property-based test (fast-check, 400 runs: 174 values sent, 226 refused) compared the boundary with a model of these rules. A model broken once made it fail after 13 runs. The property-based test is not in the repo.
 
+## Decided on 2026-12-23, for 0.15.0: a selection and details on the page (issue #158)
+
+- A selection is a set of node ids and a set of edge ids. It belongs to a web session (one browser tab) and a graph. This is the third design: the first put it on an event stream, and the second on a view, as rows of a second SQLite file.
+- The server holds it in memory, and it is the one place of truth (`tools/quiver/tla/Select.tla`). The server cuts it to the view when the page comes to another view, and keeps the cut value.
+- The agent reads and sets the selection of each open page with `cam.selection` and `cam.select`.
+- A selection that stays after a restart, a history or undo of selections, owners, agent selections and a map of a selection along a hom are not in 0.15.0.
+- An item takes a click in max(its size as shown, a minimum): 22 px from a node, 12 px from the center line of an edge. An item whose drawn shape holds the point wins over one that holds it only in its minimum area. A node wins over an edge at each of the two levels. The mark of hidden edges counts as an edge and gives all of them.
+- The look is quiet: a selection is 浅縹 `#84b9cb`. Reserved for agents later: 芥子色 `#d0af4c` and 青磁色 `#7ebeab`.
+
 ### Known limits of the drawing of looks in 0.7.0 (issue #164)
 
 - Known limit, kept by the user's decision: the trim of a curved edge finds the cut at each end from the tangent at that end. A curve that bends much ends a little short of the rim plus the gap, and it can end inside the disc. Two parallel edges of width 20 between nodes of radius 10 whose centers are 25 px apart end 9.26 px from a center, where 11 px is wanted. The outer edge of three parallel edges with no width, between nodes of radius 10 whose centers are 100 px apart, ends 14.56 px from a center, where 15 px is wanted (both at 1 CSS px per world unit, from `trimmed` in `page.html`). The user decided to keep it, and to look at it again if it affects use. The way out: find the cut at each end by bisection, as a loop does.
