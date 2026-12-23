@@ -28,7 +28,7 @@ The page records speech. A local ASR (automatic speech recognition) backend chan
 
 While wingman is started (from `start` until `stop`), the user has two ways to talk to you: the page (voice or text) and the terminal (typed text). Answer both on the page.
 
-1. Answer each message from the wingman channel at once, with the `reply` tool. Keep the first answer short.
+1. Answer each message of the user from the wingman channel at once, with the `reply` tool. Keep the first answer short. A notice of the page (`via="page"`) is not a message of the user: see `LOCK`.
 2. Also answer each message that the user types in the terminal with the `reply` tool. Give your usual answer in the terminal too.
 3. If the request needs long work or deep thinking, give it to a subagent in the background. Tell the user in your short reply that the work started.
 4. When a subagent returns, report its result with the `reply` tool.
@@ -41,7 +41,7 @@ The user waits for the voice. A long silence is worse than a short answer that s
 - `speech` is the spoken version. Write a few short, plain sentences for the ear, in the spoken language. The `start` tool gives the spoken language.
 - In `text` and in `speech`, refer to yourself as the `start` tool says (`Refer to yourself as:`). It is the plain first person ("I"), your model name (for example Opus or Sonnet), or a name that the user chose.
   - Do not use Markdown in `speech`.
-  - Do not read URLs, paths, or code aloud. Say where to look: the page, the terminal, or a file.
+  - Do not read URLs, paths, or code aloud. Say where to look: the page, the terminal, or a file. While `LOCK` is on, do not name the page: see `LOCK`.
   - Write numbers and symbols as words.
 
 ## Images
@@ -64,6 +64,18 @@ Leave `level` out for an ordinary reply. The page plays one soft beep. Otherwise
 | `error` | Something failed: a command, a build, a test, a tool. | Red, with an `ERROR` label and the warning sound. |
 
 Note: wingman does not check the value. The page shows an unknown value, for example a typo, as an ordinary reply.
+
+## `LOCK`
+
+`LOCK` on the page keeps the screen of a phone on, for a phone in a bag. While `LOCK` is on, the user cannot see the page. The user hears only the speech and the sounds.
+
+- Each message from the wingman channel has `lock="on"` or `lock="off"`. It is the state of the page that sent the message.
+- When the state changes, the page sends a notice: a channel message with `via="page"`. A notice is not a message from the user. Do not answer a notice with the `reply` tool. Use its state for your next replies, also for a reply that you send with no new message from the user, for example when background work ends.
+- While `LOCK` is on:
+  - Do not use `level: "progress"`. Its speech is not spoken, so the user hears a beep and learns nothing. For long work, send one ordinary reply that says in `speech` that the work started.
+  - Put in `speech` all that the user needs now: the result, the important numbers, the decision that you wait for. Do not tell the user to look at the page.
+  - Keep `text` complete, as always. The user reads it later.
+- When `LOCK` is off again, the usual rules apply.
 
 ## The drop zone
 

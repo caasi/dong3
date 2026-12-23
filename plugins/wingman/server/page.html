@@ -587,7 +587,10 @@ let lock=null, awakeOn=false, asking=false;
 // A browser that does not support the AGC constraint ignores it, so its AGC key stays disabled.
 const agcOk=navigator.mediaDevices?.getSupportedConstraints?.().autoGainControl===true;
 // Push-to-talk in the mode sends nothing (the mode stops Space and the PTT key), so the mode turns it off.
-const setAwake=on=>{ awakeOn=on; for(const b of [talk,pastekey,menukey,half,agc,check,thr,left,right]) b.disabled=on; agc.disabled||=!agcOk; paste.readOnly=on;
+// The session must learn each change (#170): in the mode the user cannot see the page. A POST that fails is not tried
+// again: each utterance of the mode also gives the state (&lock=1 in send()).
+const setAwake=on=>{ if(on!==awakeOn) fetch(q('lock')+'&on='+(on?1:0),{method:'POST'}).catch(()=>{});
+  awakeOn=on; for(const b of [talk,pastekey,menukey,half,agc,check,thr,left,right]) b.disabled=on; agc.disabled||=!agcOk; paste.readOnly=on;
   if(on){ closeMenu(); if(pttOn) setPtt(false) }
   setOn(awake,on) };
 const dropLock=()=>{ const l=lock; lock=null; l?.release().catch(()=>{}) };
@@ -760,7 +763,7 @@ async function send(samples,endMs,byKey){  // byKey: push-to-talk
   status('Recognizing…');
   // The microphone, for timing.jsonl only: is the device id of a browser stable enough to tell microphones apart (#120)?
   const tr=mic?.getAudioTracks?.()[0], dev=(tr?.getSettings?.().deviceId||'').slice(0,12), name=tr?.label||'';
-  const more=`${isOn(check)?'':'&check=0'}${byKey?'&ptt=1':''}${dev?'&dev='+encodeURIComponent(dev):''}${name?'&mic='+encodeURIComponent(name):''}`;
+  const more=`${isOn(check)?'':'&check=0'}${byKey?'&ptt=1':''}${awakeOn?'&lock=1':''}${dev?'&dev='+encodeURIComponent(dev):''}${name?'&mic='+encodeURIComponent(name):''}`;
   const query=`&end=${endMs||0}${more}`;  // end: for timing.jsonl
   let r; try{
     // A stream with pieces on the server: send the rest. If the stream failed before (stopped), or the server does not know

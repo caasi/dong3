@@ -24,4 +24,4 @@ claude --dangerously-load-development-channels plugin:wingman@caasi-dong3
 
 You may not be able to see how this session was started, so do not say whether the flag is on.
 
-Then follow the `wingman` skill. Until `/wingman:stop`, answer each message from the page with the `reply` tool. Also answer each message that the user types in the terminal with the `reply` tool.
+Then follow the `wingman` skill. Until `/wingman:stop`, answer each message of the user from the page with the `reply` tool. Do not answer a notice of the page (`via="page"`). Also answer each message that the user types in the terminal with the `reply` tool.

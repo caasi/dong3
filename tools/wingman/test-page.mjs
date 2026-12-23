@@ -70,6 +70,8 @@ const rates = []  // the sample rate of each buffer that the page makes
 // /utt answers after 60 ms with uttStatus.
 let uttStatus = 204, uttBody = ''
 const uttUrls = []
+// Each POST /lock of the page (#170): the value of on.
+const lockPosts = []
 // The requests of the stream test (#169): each /piece and /utt, with its query and the size of its body.
 // A piece answers after 20 ms with pieceStatus(query); 'stall' gives no answer until the page aborts the request; the last piece answers as /utt does. inflight counts the
 // requests that run at the same time.
@@ -87,6 +89,7 @@ function fetchStub(url, opts = {}) {
   }
   if (String(url).startsWith('piece')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus, text: () => Promise.resolve(uttBody) }))
   if (String(url).startsWith('utt')) uttUrls.push(String(url))
+  if (String(url).startsWith('lock')) lockPosts.push(new URLSearchParams(String(url).split('?')[1]).get('on'))
   if (String(url).startsWith('utt')) return sleep(60).then(() => ({ ok: uttStatus < 300, status: uttStatus, text: () => Promise.resolve(uttBody) }))
   if (!String(url).startsWith('audio')) return Promise.resolve({ ok: true, status: 204 })
   audioCalls++
@@ -620,7 +623,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
       cut('// AGC: the auto gain of the browser', 'check.addEventListener')
     const B = { navigator: { mediaDevices: { getSupportedConstraints: () => ({ echoCancellation: true }) } }, localStorage: {},
       isOn: b => b.getAttribute('aria-pressed') === 'true', setOn: (b, on) => b.setAttribute('aria-pressed', on),
-      closeMenu() {}, setPtt() {}, pttOn: false, awakeOn: false, paste: {}, awake: target(false) }
+      closeMenu() {}, setPtt() {}, pttOn: false, awakeOn: false, paste: {}, awake: target(false), q: p => p, fetch: () => Promise.resolve() }
     for (const k of ['talk', 'pastekey', 'menukey', 'half', 'agc', 'check', 'thr', 'left', 'right']) B[k] = target(true)
     vm.createContext(B)
     vm.runInContext(code + ';globalThis.__setAwake=setAwake', B)
@@ -715,6 +718,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   await tap()
   assert.ok(!mode() && ctx.localStorage.ptt === '0', 'the mode turns push-to-talk off')
   assert.deepEqual(wake.requests.map(r => r.type), ['screen'], 'a tap asks for a screen wake lock')
+  // The session learns the state (#170): one POST at each change, and each utterance of the mode says so.
+  assert.ok(!uttUrls.at(-1).includes('lock='), 'out of the mode, an utterance adds nothing')
+  assert.deepEqual(lockPosts, ['1'], 'the start of the mode tells the server')
+  await ctx.send(new Array(27200).fill(0), 700)
+  assert.ok(uttUrls.at(-1).includes('&lock=1'), 'in the mode, an utterance sends lock=1')
   assert.ok(on(), 'a tap starts the mode (aria-pressed)')
   assert.deepEqual(controls(), [true, true, true, true, true, true, true, true], 'in the mode, the other controls are disabled')
   // A short touch in the bag changes nothing. While the button is held, it shows the press (class holding).
@@ -753,6 +761,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   doc.visibilityState = 'visible'; doc.fire('visibilitychange')
   wake.requests[1].lose(); await sleep(20)  // before the new lock arrives
   assert.ok(on() && wake.requests.length === 3, 'a late release event of the old lock does not end the mode')
+  assert.deepEqual(lockPosts, ['1'], 'a lock taken again is no change of the mode: the server is not told again')
   wake.requests.splice(1, 1)  // the old lock is done; the checks below count from the new one
   // A long press ends the mode at the release, not before.
   down(); await sleep(250)
@@ -760,6 +769,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   up(); await sleep(20)
   assert.ok(!on() && wake.requests[1].released, 'the release after a long press ends the mode and releases the lock')
   assert.ok(!awake.classList.contains('holding'), 'the end of the mode removes the fill')
+  assert.deepEqual(lockPosts, ['1', '0'], 'the end of the mode tells the server')
   assert.deepEqual(controls(), [false, false, false, false, false, false, false, false], 'after the mode, the controls work again')
   await ktap()  // the mode turned push-to-talk off
   win.keydown.forEach(f => f({ code: 'Space', target: {}, preventDefault() { spaced = true } }))
@@ -788,6 +798,7 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   let errs2 = lines('error').length, q0 = quiet()
   await tap(); wake.requests.at(-1).lose(); await sleep(20)
   assert.ok(!on(), 'a lock lost while the page is visible ends the mode')
+  assert.equal(lockPosts.at(-1), '0', 'a lost lock tells the server that the mode ended')
   assert.deepEqual(controls(), [false, false, false, false, false, false, false, false], 'after a lost lock, the controls work')
   assert.equal(quiet(), q0 + 1, 'a lost lock is one quiet line')
   await tap()
