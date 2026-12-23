@@ -1076,7 +1076,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
       }
       broadcast({ kind: 'reply', text: full, speech, ...(level && { level }), ...(uris.length && { images: uris }) })
       const notes = ttsNotes()
-      if (speech && level !== 'progress') say(speech)
+      // Nobody hears speech that goes to no page, and the TTS server makes it in the time of the other sessions (#145).
+      // Only the reply that comes with no page is dropped. Speech that the session accepted is sent in full, also
+      // after the last page closed: a page that connects again plays the rest.
+      if (speech && level !== 'progress') {
+        if (running.listeners.size) say(speech)
+        else notes.push('TTS: no page listens, so the speech was not made. A page that opens later shows the text.')
+      }
       if (refused.length) return { ...text(['The text was sent, without these images:', ...refused, ...notes].join('\n')), isError: true }
       return text(['sent', ...notes].join('\n'))
     }

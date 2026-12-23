@@ -363,12 +363,14 @@ try {
 
   const evA = sse(`${base}/${idA}/events?t=${tokA}`), evB = sse(`${base}/${idB}/events?t=${tokB}`)
   await until('both event streams open', () => evA.text.includes(': open') && evB.text.includes(': open'))
-  assert.ok(!(await a.call('reply', { text: 'only-for-A', speech: 'spoken-for-A' })).isError)
+  // A page is one that has its event stream open, not its audio stream: the audio stream of the /say contract breaks
+  // while the TTS backend loads or starts again, and a reply of that time must still be spoken (#145).
+  assert.equal((await a.call('reply', { text: 'only-for-A', speech: 'spoken-for-A' })).content[0].text, 'sent')
   await until('reply reaches A', () => evA.text.includes('only-for-A'))
   await sleep(500)
   assert.ok(!evB.text.includes('only-for-A'), 'a reply must not reach the other session')
   const ttsLog = () => fetch(`http://127.0.0.1:${ttsPort}/log`).then(r => r.json())
-  assert.deepEqual((await ttsLog()).said, [{ s: idA, text: 'spoken-for-A' }], 'the speech goes to TTS with the session id')
+  assert.deepEqual((await ttsLog()).said, [{ s: idA, text: 'spoken-for-A' }], 'the speech goes to TTS with the session id, with no audio stream open')
 
   await until('the ASR backend listens', () => listening(asrPort))
   // One second of audio: a 44-byte WAV header, then 16 kHz of 16-bit samples.
@@ -1165,6 +1167,13 @@ try {
   assert.match(capsO, /^TTS voices on the server: up1\. Built-in names: default\.$/m, capsO)
   assert.match(capsO, /^TTS languages: not given/m, capsO)
   fs.writeFileSync(cfgPath, cfgText)
+  // No page is open yet: no request goes to the speech server (#145).
+  const unheardO = await d.call('reply', { text: 'x', speech: 'nobody' })
+  assert.match(unheardO.content[0].text, /^sent\nTTS: no page listens/, 'the reply result says that the speech was not made')
+  await sleep(500)
+  assert.equal(speechReqs.length, 0, 'with no page, the speech does not go to the speech server')
+  const evO = sse(`${base}/${idO}/events?t=${tokO}`)
+  await until('the event stream of the page opens', () => evO.text.includes(': open'))
   const auO = { headers: null, bytes: [] }
   auO.req = https.get(`${base}/${idO}/audio?t=${tokO}`, { ca: CA }, res => { auO.headers = res.headers; res.on('data', c => auO.bytes.push(...c)) })
   auO.req.on('error', () => {})
@@ -1192,10 +1201,24 @@ try {
   await until('the session registers again', async () => listening(port) && (await hello())?.sessions === 1)
   const auS = https.get(`${base}/${idO}/audio?t=${tokO}`, { ca: CA }).on('error', () => {})
   await until('after the daemon restart, the audio stream of the page comes from the /say server', async () => (await ttsLog()).audio.includes(idO))
-  auS.destroy()
-  assert.ok(!(await d.call('reply', { text: 'x', speech: 'after' })).isError)
-  await sleep(1000)
+  // The event stream of the page broke with the daemon: a page connects again.
+  const evS = sse(`${base}/${idO}/events?t=${tokO}`)
+  await until('the event stream of the page opens again', () => evS.text.includes(': open'))
+  assert.equal((await d.call('reply', { text: 'x', speech: 'after' })).content[0].text, 'sent')
+  const saidO = async () => (await ttsLog()).said.filter(x => x.s === idO).map(x => x.text)
+  await until('with a page, the speech goes to the /say server', async () => (await saidO()).length)
+  assert.deepEqual(await saidO(), ['after'])
   assert.equal(speechReqs.length, 2, 'after the daemon restart, a reply does not go to the speech server')
+  // The last page closed: the session counts it no more, and the speech does not go to TTS (#145).
+  auS.destroy()
+  evO.req.destroy(); evS.req.destroy()
+  await until('the session sees the closed page', async () => /^sent\nTTS: no page listens/.test((await d.call('reply', { text: 'x', speech: 'gone' })).content[0].text))
+  // A reply of that wait can come before the session sees the close: it goes to the /say server.
+  await sleep(500)
+  const saidBefore = await saidO()
+  assert.match((await d.call('reply', { text: 'x', speech: 'unheard' })).content[0].text, /^sent\nTTS: no page listens/)
+  await sleep(500)
+  assert.deepEqual(await saidO(), saidBefore, 'with no page, the speech does not go to the /say server')
   assert.ok(!(await d.call('stop')).isError)
   speechServer.close()
   await daemonGone('after tts.api openai')
