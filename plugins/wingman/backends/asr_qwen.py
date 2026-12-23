@@ -81,6 +81,22 @@ def sweeper():
                 del streams[k]
 
 
+def whole_characters(state):
+    """Make the rollback of finish_streaming_transcribe() end between two characters. qwen-asr 0.0.6 puts the text
+    without its last `unfixed_token_num` tokens in the prompt. One Chinese character after a space is three tokens, so
+    the cut can be in a character, and its bytes then come back as U+FFFD in the text (dong3 #179).
+    streaming_transcribe() has this search, and finish_streaming_transcribe() does not. The state is not used again
+    after finish, so the larger number stays.
+    Known limit (backends.md): finish keeps one token or more. With --language the text has no "language X<asr_text>"
+    header, so in a short text that one token can be a part of the first character, and no number here removes it."""
+    tokenizer = asr.processor.tokenizer
+    ids = tokenizer.encode(state._raw_decoded)
+    k = int(state.unfixed_token_num)
+    while len(ids) - k > 1 and "\ufffd" in tokenizer.decode(ids[: len(ids) - k]):
+        k += 1
+    state.unfixed_token_num = k
+
+
 def step(what, sid, raw, terms=()):
     """One request of a stream. The caller holds the lock. The terms go into the state when the stream starts."""
     if what == "cancel":
@@ -102,6 +118,7 @@ def step(what, sid, raw, terms=()):
         return {"text": "", "pieces": 0}
     if raw:
         asr.streaming_transcribe(pcm(raw), s["state"])
+    whole_characters(s["state"])
     asr.finish_streaming_transcribe(s["state"])
     return {"text": convert(s["state"].text.strip()), "pieces": s["pieces"]}
 
