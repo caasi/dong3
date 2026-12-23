@@ -369,6 +369,7 @@ export const SHAPES = {
   'cam.go': [['from', place], ['to', place]],
   'cam.fly': [['at', place], ['target', flyTo]],
   'cam.viewport': [['at', place]],
+  'cam.snapshot': [['at', place], ['o?', obj({ 'box?': obj({ x: num, y: num, width: num, height: num }), 'px?': num })]],
 }
 const placeOf = path => path.map(k => typeof k === 'number' ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join('')
 function checkArgs(op, params, args) {
@@ -412,7 +413,7 @@ const split = items => ({ ids: items.map(i => typeof i === 'string' ? i : i.id),
 // write takes (nodeLook, edgeLook), not an Option, so the code can write back a look that it read.
 const lookOut = (fields, pairs) => { const m = new Map(pairs); return Object.fromEntries(fields.map(f => [f, m.has(f) ? m.get(f) : none])) }
 
-// store: from openStore. cam: { pages, go, fly, viewport } from the page server (quiver.mjs); each row of pages has
+// store: from openStore. cam: { pages, go, fly, viewport, snapshot } from the page server (quiver.mjs); each row of pages has
 // its graph, for the path of the row.
 // until: the deadline of the run, for the ops that loop on the host. warn: gets each warning of the run (a view
 // that does not match its graph), once for each view: makeOps is called once for each run. used: gets each graph
@@ -605,6 +606,7 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
     'cam.go': (from, to) => (outside('cam.go'), cam.go(parsePlace(from), parsePlace(to))),
     'cam.fly': (at, target) => (outside('cam.fly'), cam.fly(parsePlace(at), target)),
     'cam.viewport': at => (outside('cam.viewport'), cam.viewport(parsePlace(at))),
+    'cam.snapshot': (at, o) => (outside('cam.snapshot'), cam.snapshot(parsePlace(at), o, until)),
   }
   for (const [op, params] of Object.entries(SHAPES)) {
     const fn = ops[op]

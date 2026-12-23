@@ -17,7 +17,8 @@ const { DatabaseSync } = await import('node:sqlite')
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
-  const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none }
+  const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none,
+    snapshot: async (p, o = {}) => cam.open ? { kind: 'ok', path: '/tmp/x.png', width: o.px ?? 600, height: 300, box: o.box ?? { x: 0, y: 0, width: 2, height: 1 }, zoom: 300, view: 1, names: { kind: 'drawn' }, marks: 0 } : { kind: 'noPage' } }
   const ops = makeOps(s, cam)
   return { dir, s, ops, cam, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
@@ -383,10 +384,11 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'], ['g.darts', 'G'],
-    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.viewport', '/g/G/main'], ['cam.viewport', '/g/none/main'],
+    ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.viewport', '/g/G/main'], ['cam.viewport', '/g/none/main'], ['cam.snapshot', '/g/G/main'], ['cam.snapshot', '/g/G/main', { box: { x: 0, y: 0, width: 4, height: 2 }, px: 800 }],
     ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', '/g/G/main')
+  assert.deepEqual(await call('cam.snapshot', '/g/G/main'), { kind: 'noPage' })
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
   done()
 })

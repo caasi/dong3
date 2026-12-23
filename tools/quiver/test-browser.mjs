@@ -554,6 +554,74 @@ await test('a directed loop has a head and keeps its stroke, also with a wide st
   await closed(ctx)
 })
 
+await test('cam.snapshot: the page draws a picture of a box for its own camera, and the window of the human does not change', async () => {
+  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/loops/main?'))
+  await sleep(500)
+  const before = await page.screenshot()
+  // The four nodes of loops are at x = 0, 10, 20, 30 and y = 0: a box of 60 by 30 around them, 400 px wide.
+  const shot = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 15, y: 0, width: 60, height: 30 }, px: 400 })`)
+  const { path: file, view, ...rest } = shot
+  assert.deepEqual(rest, { kind: 'ok', width: 400, height: 200, box: { x: 15, y: 0, width: 60, height: 30 }, zoom: 400 / 60, names: { kind: 'drawn' }, marks: 0 })
+  assert.ok(Number.isInteger(view) && view > 0, `the view of the page: ${view}`)
+  // The picture: its size, no pixel with alpha, the background at a corner, and a drawing at each node and not between
+  // the rows of the picture above and below the loops.
+  const seen = await page.evaluate(async b64 => {
+    const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode()
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height
+    const g2 = c.getContext('2d'); g2.drawImage(img, 0, 0)
+    const d = g2.getImageData(0, 0, img.width, img.height).data, bg = [d[0], d[1], d[2]]
+    let clear = 0
+    for (let i = 3; i < d.length; i += 4) if (d[i] !== 255) clear++
+    const drawn = (x0, y0, x1, y1) => { let n = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = 4 * (y * img.width + x); if (Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) > 40) n++ } return n }
+    // Node i is at x = 100 + 400 / 60 * 10 * i, y = 100 in the picture.
+    return { size: [img.width, img.height], bg, clear, nodes: [0, 1, 2, 3].map(i => drawn(Math.round(100 + 400 / 6 * i) - 30, 60, Math.round(100 + 400 / 6 * i) + 30, 140)), edge: drawn(0, 0, 400, 12) }
+  }, fs.readFileSync(file).toString('base64'))
+  assert.deepEqual(seen.size, [400, 200], `the size of the picture: ${seen.size}`)
+  assert.deepEqual([seen.bg, seen.clear, seen.edge], [[14, 15, 18], 0, 0], `the background of the page under each pixel, and nothing at the upper edge: ${JSON.stringify(seen)}`)
+  assert.ok(seen.nodes.every(n => n > 20), `each node and its loop is in the picture: ${seen.nodes}`)
+  await sleep(300)
+  assert.ok(before.equals(await page.screenshot()), 'the window of the human shows the same pixels after the snapshot')
+  // With no box, the picture is the viewport of the page: the same shape as the window, with px on its longer side.
+  const whole = await run(`return yield cam.snapshot('/g/loops/main')`)
+  const win = await page.evaluate(() => [innerWidth, innerHeight, window.__quiver.cam.x, window.__quiver.cam.y, window.__quiver.cam.k])
+  assert.ok(whole.kind === 'ok' && whole.width === 600 && Math.abs(whole.height - 600 * win[1] / win[0]) <= 0.5, `the picture of the viewport: ${JSON.stringify(whole)} in the window ${win}`)
+  assert.deepEqual(whole.box, { x: win[2], y: win[3], width: win[0] / win[4], height: win[1] / win[4] }, `the box of the viewport: ${JSON.stringify(whole.box)} in the window ${win}`)
+  // A write and a picture in one run: the page gets the at of the commit before the request, and answers after it has drawn the new view.
+  // So the picture is the one that a later run gets, and not the picture of the view before the write.
+  const far = `cam.snapshot('/g/loops/main', { box: { x: 0, y: 30, width: 40, height: 100 }, px: 400 })`
+  const old = await run(`return yield ${far}`)
+  const wrote = await run(`const id = yield* task('move', function* () { return yield view.place('loops', 'main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
+  assert.equal(wrote.shot.view, wrote.id, `the picture is of the view that the run made: ${JSON.stringify(wrote)}`)
+  await sleep(1000)
+  const later = await run(`return yield ${far}`)
+  const [oldPng, wrotePng, laterPng] = [old, wrote.shot, later].map(r => fs.readFileSync(r.path))
+  assert.ok(wrotePng.equals(laterPng) && !wrotePng.equals(oldPng), 'the picture of the run that wrote shows the write')
+  // A second page of the name that is behind (Back) is not asked: the picture is still of the newest view.
+  const two = await open(url.replace('/g/g/a?', '/g/loops/main?'))
+  await sleep(500)
+  await run(`yield* task('move', function* () { yield view.place('loops', 'main', [['n0', 0, 50]]) })`)
+  await sleep(500)
+  await two.page.goBack()
+  await sleep(500)
+  const again = await run(`const id = yield* task('move', function* () { return yield view.place('loops', 'main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
+  assert.equal(again.shot.view, again.id, `a page that is behind does not answer: ${JSON.stringify(again)}`)
+  assert.ok(fs.readFileSync(again.shot.path).equals(laterPng), 'the same positions give the same picture')
+  await closed(two.ctx)
+  // Two curved edges of one pair of nodes, too short to see at the zoom of the picture, show as a mark.
+  await run(`yield* task('edge', function* () { yield g.addEdges('loops', [{ id: 'e12', src: 'n1', tgt: 'n2' }, { id: 'e21', src: 'n2', tgt: 'n1' }]); yield view.refresh('loops', 'main') })`)
+  await sleep(800)
+  const marksBefore = await page.screenshot()
+  const small = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 0, y: 0, width: 8000, height: 8000 }, px: 400 })`)
+  const near = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 15, y: 0, width: 20, height: 20 }, px: 400 })`)
+  assert.deepEqual([small.marks, near.marks], [1, 0], `a mark at zoom 0.05 and none at zoom 20: ${JSON.stringify([small, near])}`)
+  await sleep(300)
+  assert.ok(marksBefore.equals(await page.screenshot()), 'the window shows the same pixels after a picture that has a mark')
+  // A lost GL context draws nothing: the page gives no answer, not an empty picture.
+  await page.evaluate(() => document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext())
+  assert.deepEqual(await run(`return yield ${far}`), { kind: 'timeout' })
+  await closed(ctx)
+})
+
 const last = await open()
 console.log(results.join('\n'))
 console.log('network errors (expected):', network.length)

@@ -191,7 +191,7 @@ async function handle(req, res) {
   // /g/<graph>/<name>/:<id>, /g/<graph>/:<id>, the bare name /g/<graph>/<name> (302 to its newest view), and
   // /g/<graph>/v/<id>, the form before 0.8 (301). A name cannot have a colon, so ":12" is never a name; an encoded
   // colon (%3A) is a 404 (a known limit).
-  const m = /^\/g\/([^/]+)\/(?:v\/([1-9][0-9]{0,15})|(?:([^/:]+)\/)?:([1-9][0-9]{0,15})|([^/:]+))(\/data|\/events|\/viewport)?$/.exec(url.pathname)
+  const m = /^\/g\/([^/]+)\/(?:v\/([1-9][0-9]{0,15})|(?:([^/:]+)\/)?:([1-9][0-9]{0,15})|([^/:]+))(\/data|\/events|\/viewport|\/answer)?$/.exec(url.pathname)
   const badName = n => n != null && (!GRAPH_ID.test(n) || n === 'v')
   if (!m || !GRAPH_ID.test(m[1]) || badName(m[3]) || badName(m[5])) { res.writeHead(404).end(); return }
   const [, graph, oldText, pageName = null, viewText = oldText, bare = null, sub = ''] = m, route = `${req.method} ${sub}`
@@ -220,7 +220,7 @@ async function handle(req, res) {
     streams.add(st)
     watchCommits()
     sendAt(st, newest)
-    req.on('close', () => { clearInterval(st.ping); streams.delete(st) })
+    req.on('close', () => { clearInterval(st.ping); streams.delete(st); if (asked?.sts.delete(st) && !asked.sts.size) asked.end({ kind: 'closed' }) })
   } else if (route === 'POST /viewport') {
     const j = await readJson(req, 1024)
     if (j.kind !== 'ok') { refuseBody(req, res, j); return }
@@ -233,6 +233,18 @@ async function handle(req, res) {
     if (!here.length) { res.writeHead(409, HEADERS).end('no open page at this place'); return }
     const vp = { kind: 'some', value: { x: b.x, y: b.y, zoom: b.zoom, width: b.width, height: b.height } }, n = ++vpSeq
     for (const st of here) { st.vp = vp; st.vpAt = n }
+    res.writeHead(204, HEADERS).end()
+  } else if (route === 'POST /answer') {
+    // Only the request that waits takes an answer (Ask.tla, Match): a late answer, or one with another id, is dropped.
+    // With no request, the body is not read into memory.
+    const late = () => res.writeHead(409, { ...HEADERS, Connection: 'close' }).end('no request waits for this answer')
+    if (!asked) { req.resume(); late(); return }
+    const j = await readJson(req, ANSWER_MAX)
+    if (j.kind !== 'ok') { refuseBody(req, res, j); return }
+    if (!asked || j.value.id !== asked.id) { late(); return }
+    const shot = parseShot(j.value, asked)
+    if (shot.kind !== 'ok') { res.writeHead(400, HEADERS).end(shot.error); return }
+    asked.end(shot)
     res.writeHead(204, HEADERS).end()
   } else res.writeHead(404).end()
 }
@@ -393,8 +405,11 @@ async function stop() {
   watcher = null
   for (const st of streams) { clearInterval(st.ping); st.res.end() }
   streams.clear()
+  asked?.end({ kind: 'closed' })
   if (!running) return
   const r = running
+  // The pictures of cam.snapshot are files of the session. A process that ends with no stop leaves them (a known limit).
+  fs.rmSync(path.join(DATA, 'snapshots', r.id), { recursive: true, force: true })
   running = null
   r.ctl?.destroy()  // the daemon removes the route at once, before the app closes
   r.app.closeAllConnections()
@@ -464,6 +479,69 @@ function viewport(p) {
   return best ? some(best.vp.value) : none
 }
 
+// --- cam.snapshot: one page draws a picture of a box, and posts it (#193). The model is tools/quiver/tla/Ask.tla.
+// asked: the request that waits, { id, px, box, sts, end }, or null. A session runs one op at a time, so one request waits at most.
+// sts: the streams that got the request and are open. Each request ends one time: with the first answer of a page, at
+// its time limit, or when the last of its streams closes.
+let asked = null, shots = 0
+const ASK_MS = 5000
+// The longer side of a picture in px. ANSWER_MAX: the body of an answer, a PNG in base64 in JSON. It holds the largest
+// picture: SHOT_MAX px square with no two equal pixels is about 16 MiB as a PNG, and 4 / 3 of that in base64. A view
+// of 5,000 nodes and 10,000 edges at 2000 by 1500 px was 4,845,627 bytes as a PNG (the field test of #193).
+const SHOT_PX = 600, SHOT_MIN = 16, SHOT_MAX = 2000, ANSWER_MAX = 24 << 20
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const PNG_END = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+const isBox = b => b !== null && typeof b === 'object' && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(b[k])) && b.width > 0 && b.height > 0
+// The answer of the page is input from outside: this gives the record of a picture, or the reason why it is not one.
+// The page gives the PNG, the box that it drew when the request has none (its viewport), and what it drew of the names
+// and the marks. The view, the zoom and a box of the request come from the server. The PNG is not decoded: the page
+// is the browser of the user, behind the token, and the file goes only to the agent of that user.
+function parseShot(b, { px, box: asks }) {
+  const bad = error => ({ kind: 'error', error })
+  const side = n => n >= 1 && n <= SHOT_MAX
+  if (typeof b.png !== 'string') return bad('the field png must be a string')
+  const png = Buffer.from(b.png, 'base64')
+  // A PNG file starts with its signature and the IHDR chunk, and ends with the IEND chunk: the size of the picture
+  // comes from IHDR, not from the page.
+  if (png.length < 24 + PNG_END.length || !png.subarray(0, 8).equals(PNG_MAGIC) || png.toString('latin1', 12, 16) !== 'IHDR' || !png.subarray(-PNG_END.length).equals(PNG_END)) return bad('the field png must be a PNG file in base64')
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20)
+  if (!isBox(b.box)) return bad('the field box must be {x, y, width, height} with a width and a height above 0')
+  const box = asks ?? { x: b.box.x, y: b.box.y, width: b.box.width, height: b.box.height }
+  // The zoom of the result is px for the longer side of the box: the picture must have the size of the box at that
+  // zoom, as the page rounds it (page.html, snapshot).
+  const zoom = px / Math.max(box.width, box.height), w = Math.max(1, Math.round(box.width * zoom)), h = Math.max(1, Math.round(box.height * zoom))
+  if (!side(width) || !side(height) || width !== w || height !== h) return bad(`the picture must be ${w} by ${h} px`)
+  if (!Number.isInteger(b.marks) || b.marks < 0) return bad('the field marks must be an integer from 0')
+  if (!['drawn', 'tooMany', 'tooLarge'].includes(b.names?.kind)) return bad('the field names must be {kind: "drawn"}, {kind: "tooMany"} or {kind: "tooLarge"}')
+  return { kind: 'ok', png, width, height, box, zoom, names: { kind: b.names.kind }, marks: b.marks }
+}
+// until: the deadline of the run. The request names one view: the view of the place, or the newest view of its name.
+// A view does not change, so each page that shows it draws the same picture of a box. Each page of the place that is
+// at that view gets the request, and the first answer is the picture: a page in the background can answer late or
+// not at all, and a page that is behind is not asked. The file stays until the session stops (stop).
+async function snapshot(p, o = {}, until = Infinity) {
+  const { box = null, px = SHOT_PX } = o
+  if (!(Number.isInteger(px) && px >= SHOT_MIN && px <= SHOT_MAX)) throw new Error(`cam.snapshot: px must be an integer from ${SHOT_MIN} to ${SHOT_MAX}`)
+  // A box so small that its zoom is not a finite number has no picture.
+  if (box !== null && !(isBox(box) && Number.isFinite(px / Math.max(box.width, box.height)))) throw new Error('cam.snapshot: box must be {x, y, width, height} with a width and a height above 0')
+  // Each commit of the run sent its at before this request (committed: notify), so a page that follows the name is at
+  // the newest view here, and it answers when it has drawn it (page.html, answer).
+  const view = p.view ?? reader().viewOf(p.graph, p.name)
+  const sts = new Set(selected(p).filter(st => st.view === view))
+  if (!sts.size) return { kind: 'noPage' }
+  const id = crypto.randomBytes(8).toString('hex')
+  const got = await new Promise(resolve => {
+    const timer = setTimeout(() => asked.end({ kind: 'timeout' }), Math.max(0, Math.min(ASK_MS, until - Date.now())))
+    asked = { id, px, box, sts, end: r => { clearTimeout(timer); asked = null; resolve(r) } }
+    for (const st of sts) st.res.write(`data: ${JSON.stringify({ kind: 'snapshot', id, view, box, px })}\n\n`)
+  })
+  if (got.kind !== 'ok') return got
+  const dir = path.join(DATA, 'snapshots', running.id), file = path.join(dir, `${p.graph}-${++shots}.png`)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(file, got.png, { mode: 0o600 })
+  return { kind: 'ok', path: file, width: got.width, height: got.height, box: got.box, zoom: got.zoom, view, names: got.names, marks: got.marks }
+}
+
 // to: a place (/g/H/main is its newest view), in the graph of from or in another graph. The server sets the place of each
 // stream, its graph too, when it sends the event, and does not wait for the page (NavPage.tla, SrvGo). A move of a name then
 // reaches the stream by the graph that it holds, not by the graph of its URL (the spike model of 0.9, NotifyByStream). A stream
@@ -502,7 +580,7 @@ async function run(code, lang) {
   try { s = db() } catch (e) { return { text: JSON.stringify(failed(`the store did not open (the run did not start): ${e.message}`), null, 1), error: true } }
   const warnings = []
   const used = new Set()
-  const ops = makeOps(s, { fly, pages: placesOf, viewport, go }, { until: Date.now() + RUN_MS, warn: w => warnings.push(w), used: g => used.add(g), committed: notify })
+  const ops = makeOps(s, { fly, pages: placesOf, viewport, go, snapshot }, { until: Date.now() + RUN_MS, warn: w => warnings.push(w), used: g => used.add(g), committed: notify })
   const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
   const since = s.lastCommit()
   // runCode can throw after the run: QuickJS aborted at dispose when the code changed a built-in prototype.
