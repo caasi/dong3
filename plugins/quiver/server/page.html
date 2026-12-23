@@ -334,7 +334,8 @@ function setupGL() {
 setupGL()
 // Without preventDefault the browser never gives the context back.
 cv.addEventListener('webglcontextlost', e => e.preventDefault())
-cv.addEventListener('webglcontextrestored', () => { setupGL(); show() })
+// The new buffers are empty until show() draws again: nothing is drawn now (a request for a picture waits for drawnAt).
+cv.addEventListener('webglcontextrestored', () => { setupGL(); drawnAt = null; show() })
 
 // --- the graph
 let G = { ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, heads: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
@@ -470,6 +471,7 @@ async function show() {
   if (d) { warn(d.warnings); draw(d, fitNext()) } else { warn(); draw({ nodes: [], edges: [] }, false) }
   drawnAt = p
   nextFly()
+  if (held) answer(held)
 }
 // The warnings of the drawn view: the view does not match its graph (store.mjs, mismatch), and the page draws what
 // it can. The screen shows only a "!": the agent has the details in the result of its run, and DevTools has them here.
@@ -577,10 +579,16 @@ function stopFlies() { flying = null; queue = [] }
 function human() { stopFlies(); moved() }
 
 // --- drawing
+// A draw is for a camera and a screen, the record v: { x, y, k, w, h, dpr }. x, y: the world point at the center.
+// k: CSS px per world unit. w, h: the size of the screen in CSS px. dpr: device px per CSS px. The page draws for the
+// camera of the human on the window (live), and a snapshot draws for its own record (snapshot), so the functions of
+// a draw read v and not cam or the window.
+const live = () => ({ x: cam.x, y: cam.y, k: cam.k, w: innerWidth, h: innerHeight, dpr: devicePixelRatio })
+const screenOf = (v, wx, wy) => [v.w / 2 + (wx - v.x) * v.k, v.h / 2 - (wy - v.y) * v.k]
 // The size of a point in CSS px: it grows with the zoom, from 2 to 14.
-const pointSize = () => Math.max(2, Math.min(14, 0.6 * cam.k))
-// The radius of node v on the screen, in CSS px: a point has half its size.
-const rim = v => G.radius[v] < 0 ? pointSize() / 2 : G.radius[v] * cam.k
+const pointSize = k => Math.max(2, Math.min(14, 0.6 * k))
+// The radius of node i on the screen, in CSS px: a point has half its size.
+const rim = (v, i) => G.radius[i] < 0 ? pointSize(v.k) / 2 : G.radius[i] * v.k
 let pending = false, frames = 0, fpsT = performance.now(), fps = 0
 function dirty() { if (!pending) { pending = true; requestAnimationFrame(frame) } }
 function frame(t) {
@@ -592,26 +600,35 @@ function frame(t) {
     cam.k = Math.exp(Math.log(flying.from.k) + (Math.log(flying.to.k) - Math.log(flying.from.k)) * e)
     if (u < 1) dirty(); else { flying = null; moved(); nextFly() }
   }
-  const dpr = devicePixelRatio, W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr)
+  paint(live(), false)
+  drawViewRect()
+  frames++
+  if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
+  hudEl.textContent = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+}
+// One draw of the view for v, on the GL canvas and the text canvas: both get the size of v. fresh: marks() does not
+// keep the result of an older zoom. The result is that of drawLabels.
+function paint(v, fresh) {
+  const { dpr } = v, W = Math.round(v.w * dpr), H = Math.round(v.h * dpr)
   for (const c of [cv, tc]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H }
   gl.viewport(0, 0, W, H); gl.clearColor(...hex(BG).map(c => c / 255)); gl.clear(gl.COLOR_BUFFER_BIT)
-  const sx = 2 * cam.k / innerWidth, sy = 2 * cam.k / innerHeight
+  const sx = 2 * v.k / v.w, sy = 2 * v.k / v.h
   // In order: lines, curves, the heads of the arrows, discs, points, marks. A disc can be large, so a point on top of
   // it stays visible, and a mark goes on top of the discs that overlap.
-  const size = pointSize() * dpr
-  const quads = (p, u, v, vertices, count) => {
+  const size = pointSize(v.k) * dpr
+  const quads = (p, u, va, vertices, count) => {
     if (!count) return
-    gl.useProgram(p); gl.uniform2f(u.scale, sx, sy); gl.uniform2f(u.off, -cam.x * sx, -cam.y * sy)
-    gl.uniform2f(u.px, 2 / W, 2 / H); gl.uniform1f(u.k, cam.k * dpr)
+    gl.useProgram(p); gl.uniform2f(u.scale, sx, sy); gl.uniform2f(u.off, -v.x * sx, -v.y * sy)
+    gl.uniform2f(u.px, 2 / W, 2 / H); gl.uniform1f(u.k, v.k * dpr)
     gl.uniform1f(u.dpr, dpr); if (u.pr) gl.uniform1f(u.pr, size / 2)
-    gl.bindVertexArray(v); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, vertices, count)
+    gl.bindVertexArray(va); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, vertices, count)
   }
-  gl.useProgram(P); gl.uniform2f(U.scale, sx, sy); gl.uniform2f(U.off, -cam.x * sx, -cam.y * sy)
+  gl.useProgram(P); gl.uniform2f(U.scale, sx, sy); gl.uniform2f(U.off, -v.x * sx, -v.y * sy)
   gl.bindVertexArray(vao)
   gl.uniform1i(U.round, 0); gl.uniform1f(U.alpha, lineAlpha(G.edges)); gl.uniform1f(U.size, 1)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.drawElements(gl.LINES, G.lines * 2, gl.UNSIGNED_INT, 0)
   // marks() fills the hide flags that the curve pass reads, so it runs first.
-  const ticks = marks()
+  const ticks = marks(v, fresh)
   quads(CP, CU, curveVao, 2 * (STEPS + 1), G.curves)
   // A strip of 3 vertices is one triangle: the head of each curved edge, then the head of each directed line.
   quads(AP, AU, arrowVao, 3, G.curves)
@@ -625,11 +642,7 @@ function frame(t) {
   gl.useProgram(TP); gl.uniform1f(TU.grow, HALO * dpr); gl.uniform4f(TU.over, ...hex(BG).map(c => c / 255)); quads(TP, TU, tickVao, 4, ticks)
   gl.useProgram(TP); gl.uniform1f(TU.grow, 0); gl.uniform4f(TU.over, 0, 0, 0, 0); quads(TP, TU, tickVao, 4, ticks)
   gl.bindVertexArray(null)
-  drawLabels(dpr)
-  drawViewRect()
-  frames++
-  if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
-  hudEl.textContent = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+  return { names: drawLabels(v), marks: ticks }
 }
 
 // The pairs of nodes that have hidden edges, each with those edges, in marked.list, their marks in the tick buffers,
@@ -641,22 +654,22 @@ function frame(t) {
 // mark can stay (plan 024, known limits).
 const MARKS_FRAME_MS = 4, ZOOM_REST_MS = 150
 let marksMs = 0, restK = null, restTimer = null, rested = false
-function marks() {
-  const dpr = devicePixelRatio
-  // The key is G, cam.k and dpr. The rim of a point uses pointSize(), so the key is right only while pointSize() depends on cam.k alone.
+function marks(v, fresh) {
+  const { dpr } = v
+  // The key is G, v.k and dpr. The rim of a point uses pointSize(), so the key is right only while pointSize() depends on the zoom alone.
   if (marked && marked.G === G && marked.dpr === dpr) {
-    if (marked.k === cam.k) return marked.list.length
-    if (marksMs > MARKS_FRAME_MS && !rested) {
+    if (marked.k === v.k) return marked.list.length
+    if (marksMs > MARKS_FRAME_MS && !rested && !fresh) {
       // A frame of a pan has the same zoom: it does not move the end of the rest.
-      if (cam.k !== restK) { restK = cam.k; clearTimeout(restTimer); restTimer = setTimeout(() => { rested = true; dirty() }, ZOOM_REST_MS) }
+      if (v.k !== restK) { restK = v.k; clearTimeout(restTimer); restTimer = setTimeout(() => { rested = true; dirty() }, ZOOM_REST_MS) }
       return marked.list.length
     }
   }
   clearTimeout(restTimer); restK = null; rested = false
   const t0 = performance.now()
-  const list = [], ab = [], rr = [], col = [], hide = new Float32Array(G.curves), at = v => [G.x[v] * cam.k, G.y[v] * cam.k]
+  const list = [], ab = [], rr = [], col = [], hide = new Float32Array(G.curves), at = i => [G.x[i] * v.k, G.y[i] * v.k]
   for (const p of G.pairs) {
-    const hidden = p.links.filter(e => trimmed(at(e.a), at(e.b), rim(e.a), rim(e.b), e.slot, e.n, e.room * cam.k).hidden)
+    const hidden = p.links.filter(e => trimmed(at(e.a), at(e.b), rim(v, e.a), rim(v, e.b), e.slot, e.n, e.room * v.k).hidden)
     if (!hidden.length) continue
     for (const e of hidden) hide[e.ci] = 1
     list.push({ p, hidden })
@@ -667,7 +680,7 @@ function marks() {
   gl.bindBuffer(gl.ARRAY_BUFFER, tickR); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rr), gl.DYNAMIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, tickCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(col), gl.DYNAMIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, curveHide); gl.bufferData(gl.ARRAY_BUFFER, hide, gl.DYNAMIC_DRAW)
-  marked = { G, k: cam.k, dpr, list, hide }
+  marked = { G, k: v.k, dpr, list, hide }
   marksMs = performance.now() - t0
   return list.length
 }
@@ -675,16 +688,19 @@ function marks() {
 // Names when the view is close: all of them, when the view holds at most LABELS nodes.
 // No cell rule: a rule that picks some names makes them blink while the view moves.
 const LABELS = 300
-function drawLabels(dpr) {
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, innerWidth, innerHeight)
-  if (G.ids.length > 300000) return
+// The result says whether the names show: { kind: 'drawn' }, { kind: 'tooMany' } (more than LABELS nodes on the
+// screen: the count stops there) or { kind: 'tooLarge' } (the view has too many nodes to count).
+function drawLabels(v) {
+  const { dpr, w, h } = v
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h)
+  if (G.ids.length > 300000) return { kind: 'tooLarge' }
   // Names only when the view holds few nodes: a crowded view of names is noise.
   const visible = []
   for (let i = 0; i < G.ids.length && visible.length <= 3 * LABELS; i++) {
-    const [px, py] = toScreen(G.x[i], G.y[i])
-    if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) visible.push(i, px, py)
+    const [px, py] = screenOf(v, G.x[i], G.y[i])
+    if (px >= 0 && py >= 0 && px <= w && py <= h) visible.push(i, px, py)
   }
-  if (visible.length > 3 * LABELS) return
+  if (visible.length > 3 * LABELS) return { kind: 'tooMany' }
   ctx.font = `${LABEL_PX}px system-ui, sans-serif`; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
   // Each label has a halo: a stroke in the background color under the text, so a light node or an edge under it
   // does not hide it.
@@ -693,7 +709,7 @@ function drawLabels(dpr) {
   // A name goes right of its disc. The title of a node replaces its id.
   for (let k = 0; k < visible.length; k += 3) {
     const i = visible[k]
-    say(G.names[i], visible[k + 1] + Math.max(6, G.radius[i] * cam.k + 4), visible[k + 2])
+    say(G.names[i], visible[k + 1] + Math.max(6, G.radius[i] * v.k + 4), visible[k + 2])
   }
   // The title of an edge between two nodes: its center is at the middle of the curve from rim to rim, the head
   // included, so the titles of a directed and an undirected edge of one group are at the same part of the way
@@ -702,44 +718,84 @@ function drawLabels(dpr) {
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
   for (const [a, b, slot, n, room, loop, width, text, ci, directed] of G.titles) {
     if (marked?.hide[ci]) continue
-    let [px, py] = curveAt(a, b, slot, n, room, loop, width, directed)
+    let [px, py] = curveAt(v, a, b, slot, n, room, loop, width, directed)
     if (loop >= 0) {
       // The middle of a loop is on its far side: the box of the title goes out past the stroke, by its own size
       // along the direction of the loop.
-      const [nx, ny] = toScreen(G.x[a], G.y[a]), dx = px - nx, dy = py - ny, len = Math.hypot(dx, dy) || 1
-      const ux = dx / len, uy = dy / len, out = width * cam.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
+      const [nx, ny] = screenOf(v, G.x[a], G.y[a]), dx = px - nx, dy = py - ny, len = Math.hypot(dx, dy) || 1
+      const ux = dx / len, uy = dy / len, out = width * v.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
       px += ux * out; py += uy * out
     }
-    if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) say(text, px, py)
+    if (px >= 0 && py >= 0 && px <= w && py <= h) say(text, px, py)
   }
   // Next to each mark: +N, the number of hidden edges between its two nodes in both directions, or the title of
   // the edge when one edge hides and it has a title. The text goes past the upper end of the mark; for two nodes at
   // one position, where the mark is horizontal, above it.
   for (const { p, hidden } of marked?.list ?? []) {
     const text = hidden.length === 1 && hidden[0].look.has('title') ? hidden[0].look.get('title') : `+${hidden.length}`
-    let [x, y, ux, uy] = markAt(toScreen(G.x[p.a], G.y[p.a]), toScreen(G.x[p.b], G.y[p.b]), rim(p.a), rim(p.b))
+    let [x, y, ux, uy] = markAt(screenOf(v, G.x[p.a], G.y[p.a]), screenOf(v, G.x[p.b], G.y[p.b]), rim(v, p.a), rim(v, p.b))
     if (G.x[p.a] === G.x[p.b] && G.y[p.a] === G.y[p.b]) { ux = 0; uy = -1 } else if (uy > 0 || (uy === 0 && ux < 0)) { ux = -ux; uy = -uy }
     const out = MARK / 2 + HALO + 2 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
     x += ux * out; y += uy * out
-    if (x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight) say(text, x, y)
+    if (x >= 0 && y >= 0 && x <= w && y <= h) say(text, x, y)
   }
   ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic'
+  return { kind: 'drawn' }
 }
 // The anchor of the title of an edge, in CSS px of the screen. For an edge between two nodes: the middle of the curve
 // of CURVE_GLSL from t0 to t1 (trimmed), the head of a directed edge included, not the middle of its stroke (t0 to
 // tb). For a loop: the point on the line of the direction of the loop, as far from the center as the middle of the
 // loop (loopFar).
-function curveAt(a, b, slot, n, room, loop, width, directed) {
-  const [ax, ay] = toScreen(G.x[a], G.y[a]), [bx, by] = toScreen(G.x[b], G.y[b])
+function curveAt(v, a, b, slot, n, room, loop, width, directed) {
+  const [ax, ay] = screenOf(v, G.x[a], G.y[a]), [bx, by] = screenOf(v, G.x[b], G.y[b])
   // CURVE_VS has y up: the same math on -y, then back.
   const A = [ax, -ay], B = [bx, -by]
   if (loop < 0) {
-    const { p, t0, t1 } = trimmed(A, B, rim(a), rim(b), slot, n, room * cam.k)
+    const { p, t0, t1 } = trimmed(A, B, rim(v, a), rim(v, b), slot, n, room * v.k)
     const [x, y] = bez(p, (t0 + t1) / 2)
     return [x, -y]
   }
-  const far = loopFar(rim(a), Math.max(width * cam.k, 1), directed)
+  const far = loopFar(rim(v, a), Math.max(width * v.k, 1), directed)
   return [A[0] + far * Math.cos(loop), -(A[1] + far * Math.sin(loop))]
+}
+
+// --- cam.snapshot: a picture of a box of the view, for the agent (#193). box: { x, y, width, height } in world units,
+// with x, y at its center, as the viewport that the page posts; null is that viewport. px: the longer side of the
+// picture. The picture is a draw for its own camera and screen: the zoom is that of a window of px that shows the
+// box, so the names, the marks and the sizes in px are those of that zoom, not of the window of the human.
+// The draw of the picture, the copy of the two canvases and the draw of the window again are in one task, so the
+// browser shows no frame between them and the human sees no change.
+function snapshot(box, px) {
+  const b = box ?? { x: cam.x, y: cam.y, width: innerWidth / cam.k, height: innerHeight / cam.k }
+  const k = px / Math.max(b.width, b.height), w = Math.max(1, Math.round(b.width * k)), h = Math.max(1, Math.round(b.height * k))
+  const drew = paint({ x: b.x, y: b.y, k, w, h, dpr: 1 }, true)
+  const shot = document.createElement('canvas'), s = shot.getContext('2d')
+  shot.width = w; shot.height = h
+  // A stroke with alpha leaves alpha in the GL canvas: the background goes under it, as the page has it.
+  s.fillStyle = BG; s.fillRect(0, 0, w, h); s.drawImage(cv, 0, 0); s.drawImage(tc, 0, 0)
+  // The marks of the picture are not those of the window: the next draw makes them again.
+  marked = null
+  paint(live(), false)
+  return { shot, width: w, height: h, box: b, zoom: k, ...drew }
+}
+// A request names its view (ev.view). A view does not change, so a picture of that view is the same at any time: the
+// page answers only when that view is the one that it has drawn. held: the request that waits for that draw, or null.
+// After an at, the URL is at the view while its data loads, and show() answers at its end. A page that is at
+// another view (it is behind, or the human pressed Back) drops the request. No answer goes out for a view that did
+// not load, or while the GL context is lost (the canvas is empty then). A failure here also sends no answer. The
+// request of the server then ends at its time limit.
+let held = null
+async function answer(ev) {
+  const drawn = drawnAt !== null && drawnAt.view === ev.view && segOf(drawnAt) === segOf(here())
+  held = !drawn && here().view === ev.view ? ev : null
+  if (!drawn || unread !== null || gl.isContextLost()) return
+  const { id, box, px } = ev
+  const { shot, width, height, zoom, ...rest } = snapshot(box, px)
+  const blob = await new Promise(done => shot.toBlob(done, 'image/png'))
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  let text = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  await fetch(api('answer'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, png: btoa(text), ...rest }) })
 }
 
 // --- minimap: at each draw of the page, the frame of the minimap, the dots of the whole graph and the viewport. In this
@@ -894,6 +950,7 @@ function listen() {
     if (s !== es) return
     const ev = JSON.parse(m.data)
     if (ev.kind === 'fly') return flyTo(ev)
+    if (ev.kind === 'snapshot') return void answer(ev)
     // at: show `to`, a new entry of the history when it is not the URL; then the newest view, and the hint.
     const moves = segOf(ev.to) !== segOf(here())
     if (moves) history.pushState(null, '', `${pathOf(ev.to)}${location.search}`)

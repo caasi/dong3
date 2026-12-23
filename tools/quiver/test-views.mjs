@@ -579,7 +579,7 @@ test('the title of a loop is as far from its node as the middle of the loop that
   // height of the text (the baseline 'middle'), not at its baseline. Where the anchor is: curveAt, and for a loop
   // the page then moves the title outside the loop.
   assert.ok(html.includes('curveA.push(directed ? 1 : 0, spreads ? spreads[i] : 0)'), 'the spread of loopSpreads goes to the shader')
-  assert.ok(html.includes('const far = loopFar(rim(a), Math.max(width * cam.k, 1), directed)'), 'the title of a loop uses the radius, the width and the sort of its loop')
+  assert.ok(html.includes('const far = loopFar(rim(v, a), Math.max(width * v.k, 1), directed)'), 'the title of a loop uses the radius, the width and the sort of its loop')
   assert.ok(html.includes("ctx.textAlign = 'center'; ctx.textBaseline = 'middle'") && !html.includes("'alphabetic' : "), 'the anchor of the title of an edge is at the middle of the height of its text')
 })
 
@@ -670,7 +670,7 @@ ${line(/^let marksMs.*$/m)}
 ${line(/^const pointSize = .*$/m)}
 ${line(/^const rim = .*$/m)}
 ${fns.join('\n')}
-return { marks, cam, set: g => { G = g }, get hide() { return [...marked.hide] } }`)
+return { marks: fresh => marks({ k: cam.k, dpr: devicePixelRatio }, fresh), cam, set: g => { G = g }, get hide() { return [...marked.hide] } }`)
 }
 
 test('only marks() decides whether an edge hides, and a slow pass waits until the zoom has stopped', () => {
@@ -691,4 +691,7 @@ test('only marks() decides whether an edge hides, and a slow pass waits until th
   m.cam.k = 12; m.marks(); assert.equal(env.timers, 2, 'a new zoom does')
   env.timer(); assert.equal(env.dirty, 1, 'the end of the rest asks for a frame')
   assert.equal(m.marks(), 0); assert.deepEqual(m.hide, [0, 0], 'and that frame runs the pass')
+  // A snapshot asks for a fresh pass: it must not draw the marks of another zoom.
+  m.cam.k = 2; assert.equal(m.marks(), 0, 'the last pass was slow: the zoom keeps its result')
+  assert.equal(m.marks(true), 1); assert.deepEqual(m.hide, [1, 0], 'a fresh pass runs at once')
 })

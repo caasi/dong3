@@ -18,6 +18,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import zlib from 'node:zlib'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const PLUGIN = path.join(REPO, 'plugins/quiver')
@@ -285,6 +286,70 @@ await test('POST /viewport: 400 for a body that is not a JSON object, 413 for a 
   }
   const big = await request(sub(mainA, 'viewport'), { method: 'POST', body: JSON.stringify({ pad: 'x'.repeat(1024) }) })
   assert.equal(big.status, 413)
+})
+
+await test('cam.snapshot: each page of the place gets the request, and only the first answer for that request gives the picture', async () => {
+  // A gray PNG of w by h px, in base64: the test page draws nothing.
+  const chunk = (type, data) => { const body = Buffer.concat([Buffer.from(type, 'latin1'), data]), b = Buffer.alloc(8 + body.length); b.writeUInt32BE(data.length, 0); body.copy(b, 4); b.writeUInt32BE(zlib.crc32(body), 4 + body.length); return b }
+  const pngOf = (w, h) => { const head = Buffer.alloc(13); head.writeUInt32BE(w, 0); head.writeUInt32BE(h, 4); head[8] = 8; return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', head), chunk('IDAT', zlib.deflateSync(Buffer.alloc(h * (w + 1)))), chunk('IEND', Buffer.alloc(0))]).toString('base64') }
+  const PNG = pngOf(64, 64)
+  const shotOf = (o = '') => a.call('run', { code: `return yield cam.snapshot('/g/g1/main'${o})` }).then(r => JSON.parse(r.content[0].text))
+  const post = o => request(sub(mainA, 'answer'), { method: 'POST', body: JSON.stringify(o) })
+  const id = Number(mainA.split('/:').at(-1).split('?')[0])
+  const good = (rid, png = PNG) => ({ id: rid, png, width: 99, height: 99, box: { x: 0, y: 0, width: 2, height: 2 }, zoom: 0.5, view: 99999, names: { kind: 'tooMany', count: 901 }, marks: 2, evil: '<x>' })
+  assert.deepEqual((await shotOf()).result, { kind: 'noPage' }, 'no page is open at the place')
+  assert.match(JSON.stringify(await shotOf(', { px: 5000 }')), /px must be an integer from 16 to 2000/)
+  assert.match(JSON.stringify(await shotOf(', { box: { x: 0, y: 0, width: 0, height: 1 } }')), /box must be \{x, y, width, height\} with a width and a height above 0/)
+  assert.match(JSON.stringify(await shotOf(', { box: { x: 0, y: 0, width: 5e-324, height: 5e-324 } }')), /box must be/, 'a box whose zoom is not a finite number')
+  assert.equal((await post(good('nope'))).status, 409, 'no request waits')
+  const ev = events(sub(mainA, 'events'))
+  await until('the first at', () => ev.ats().length)
+  const asks = () => ev.all().filter(e => e.kind === 'snapshot')
+  // The page answers: a wrong id and a body that is not a picture are refused, and the request still waits.
+  const run = shotOf(', { box: { x: 0, y: 0, width: 2, height: 2 }, px: 64 }')
+  await until('the request', () => asks().length === 1)
+  const ask = asks()[0]
+  assert.deepEqual([ask.box, ask.px, ask.view], [{ x: 0, y: 0, width: 2, height: 2 }, 64, id], 'the request names the view of the place')
+  assert.equal((await post(good('0000000000000000'))).status, 409, 'an answer with another id')
+  const notPng = await post({ ...good(ask.id), png: 'aGVsbG8=' })
+  assert.deepEqual([notPng.status, notPng.body], [400, 'the field png must be a PNG file in base64'])
+  const noChunk = await post({ ...good(ask.id), png: Buffer.from(PNG, 'base64').subarray(0, 8).toString('base64') })
+  assert.equal(noChunk.status, 400, 'the signature of a PNG with no IHDR chunk is refused')
+  const noEnd = await post({ ...good(ask.id), png: Buffer.from(PNG, 'base64').subarray(0, 40).toString('base64') })
+  assert.equal(noEnd.status, 400, 'a PNG with no IEND chunk at its end is refused')
+  assert.equal((await post({ ...good(ask.id), names: { kind: 'some' } })).status, 400, 'a names record of no known kind is refused')
+  const small = await post(good(ask.id, pngOf(64, 32)))
+  assert.deepEqual([small.status, small.body], [400, 'the picture must be 64 by 64 px'], 'the zoom of the result is true only for a picture of the px of the request')
+  assert.equal((await post(good(ask.id))).status, 204)
+  const { path: file, ...rest } = (await run).result
+  assert.deepEqual(rest, { kind: 'ok', width: 64, height: 64, box: { x: 0, y: 0, width: 2, height: 2 }, zoom: 32, view: id, names: { kind: 'tooMany' }, marks: 2 }, 'the size of the PNG itself, and the view and the zoom of the request, not of the page')
+  assert.deepEqual(fs.readFileSync(file), Buffer.from(PNG, 'base64'), 'the file is the PNG of the answer')
+  assert.equal((await post(good(ask.id))).status, 409, 'a second answer to the same request')
+  // No answer: the request ends at its time limit, and the late answer is dropped.
+  const slow = shotOf()
+  await until('the second request', () => asks().length === 2)
+  assert.equal(asks()[1].box, null, 'no box: the page uses its viewport')
+  assert.deepEqual((await slow).result, { kind: 'timeout' })
+  assert.equal((await post(good(asks()[1].id))).status, 409, 'an answer after the time limit')
+  // Two pages at the place: each gets the request, the first answer is the picture, and the request waits until the
+  // last stream closes.
+  const ev2 = events(sub(mainA, 'events'))
+  await until('the first at of the second page', () => ev2.ats().length)
+  const asks2 = () => ev2.all().filter(e => e.kind === 'snapshot')
+  const both = shotOf()
+  await until('the third request, on the two streams', () => asks().length === 3 && asks2().length === 1)
+  assert.equal(asks2()[0].id, asks()[2].id)
+  assert.equal((await post(good(asks2()[0].id, pngOf(600, 600)))).status, 204, 'the second page answers first')
+  assert.equal((await both).result.kind, 'ok')
+  assert.equal((await post(good(asks()[2].id))).status, 409, 'the answer of the other page is late')
+  const gone = shotOf()
+  await until('the fourth request', () => asks().length === 4)
+  ev.req.destroy()
+  await new Promise(r => setTimeout(r, 300))
+  assert.equal((await post({ ...good(asks()[3].id), png: 'aGVsbG8=' })).status, 400, 'the request still waits: one stream is open')
+  ev2.req.destroy()
+  assert.deepEqual((await gone).result, { kind: 'closed' })
+  assert.equal((await request(`${sub(mainA, 'answer').split('?')[0]}`, { method: 'POST', body: '{}' })).status, 403, 'no token')
 })
 
 await test('a run with lang ts checks the types first: a type error writes nothing', async () => {
