@@ -10,7 +10,9 @@ interface Op<T> { op: string; args: Json[]; [Symbol.iterator](): Generator<Op<T>
 type ViewId = number & { readonly __view: unique symbol }  // only an op gives one
 type Version = number
 type Node = { id: string; labels: string[]; props: Props }
-type Edge = { id: string; src: string; tgt: string; label: Option<string>; props: Props }
+// An edge is one fact: a directed edge from src to tgt, or an undirected edge between its two ends, whose order has no meaning. 'ends' in e tells the two apart.
+type Edge = { id: string; src: string; tgt: string; label: Option<string>; props: Props; ends?: never } | { id: string; ends: [string, string]; label: Option<string>; props: Props; src?: never; tgt?: never }
+type Dart = { edge: string; half: 0 | 1; src: string; tgt: string; rev: Option<0 | 1> }  // one direction of an edge, from src to tgt. rev: the half of the dart of the same edge that goes the other way
 type Page = { limit?: number; offset?: number }  // no limit: up to 1000 rows, and more rows throw
 type Read = Page & { label?: string; where?: { [k: string]: Scalar }; version?: Version }
 type Patch = { set?: Props; remove?: string[] }

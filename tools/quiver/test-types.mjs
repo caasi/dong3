@@ -80,6 +80,22 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   const [id, x, y] = rows[0]; void id; void x; void y
   // @ts-expect-error a label is an Option
   ;(yield* g.edges('G'))[0].label.toUpperCase()
+  const e0 = (yield* g.edges('G'))[0]
+  if (e0 !== undefined) {
+    // @ts-expect-error an undirected edge has no src: test 'ends' in e first
+    const from: string = e0.src; void from
+    const pair: [string, string] = 'ends' in e0 ? e0.ends : [e0.src, e0.tgt]; void pair
+    const [a, b] = e0.ends ?? [e0.src, e0.tgt]; void a; void b
+  }
+  // @ts-expect-error an edge has one shape: src and tgt, or ends
+  yield* g.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b', ends: ['a', 'b'] }])
+  // @ts-expect-error a directed edge needs its tgt
+  yield* g.addEdges('G', [{ id: 'e', src: 'a' }])
+  // @ts-expect-error an undirected edge has two ends
+  yield* g.addEdges('G', [{ id: 'e', ends: ['a'] }])
+  const d0 = (yield* g.darts('G'))[0]
+  // @ts-expect-error the rev of a dart is an Option: a directed edge has none
+  if (d0 !== undefined) { const h: number = d0.rev.value; void h }
   // @ts-expect-error a Set is not JSON
   yield* g.removeNodes('G', new Set(['a']))
   // @ts-expect-error undefined in a list
@@ -139,6 +155,22 @@ test('a run with lang ts: a type error stops the run before any op, with the lin
   const info = yield* view.get('G', w.value)
   return info.nodes`)
   assert.deepEqual(r, { result: 1, logs: [] })
+  done()
+})
+
+test('a run with lang ts reads both sorts of edge, and counts the degrees on the darts', async () => {
+  const { run, done } = fresh()
+  const r = await run(`yield* task('g', function* () {
+    yield* g.addGraph('G')
+    yield* g.addNodes('G', [{ id: 'a' }, { id: 'b' }])
+    yield* g.addEdges('G', [{ id: 'ab', src: 'a', tgt: 'b' }, { id: 'u', ends: ['b', 'a'] }, { id: 'l', ends: ['a', 'a'] }])
+  })
+  const ends = (e: Edge): [string, string] => 'ends' in e ? e.ends : [e.src, e.tgt]
+  const edges = yield* g.edges('G')
+  const darts = yield* g.darts('G')
+  const degree = (v: string) => darts.filter(d => d.src === v).length + darts.filter(d => d.rev.tag === 'none' && d.tgt === v).length
+  return { ends: edges.map(e => [e.id, ...ends(e)]), undirected: edges.filter(e => 'ends' in e).length, a: degree('a'), b: degree('b') }`)
+  assert.deepEqual(r, { result: { ends: [['ab', 'a', 'b'], ['l', 'a', 'a'], ['u', 'b', 'a']], undirected: 2, a: 3, b: 2 }, logs: [] })
   done()
 })
 

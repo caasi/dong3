@@ -371,7 +371,7 @@ test('no op gives a null, at any depth of its result', async () => {
     await call('g.addGraph', 'G'); await call('g.addGraph', 'T')
     await call('io.importCsv', 'G', { nodes: { path: path.join(dir, 'n.csv'), label: 'kind' }, edges: { path: path.join(dir, 'e.csv'), label: 'rel' } })
     await call('g.addNodes', 'T', [{ id: 't' }]); await call('g.addEdges', 'T', [{ id: 'tt', src: 't', tgt: 't' }])
-    await call('g.addEdges', 'G', [{ id: 'x', src: 'a', tgt: 'a' }])
+    await call('g.addEdges', 'G', [{ id: 'x', src: 'a', tgt: 'a' }, { id: 'u', ends: ['a', 'b'] }])
     await call('g.setNodeProps', 'G', [['a', { set: { k: 1 } }]]); await call('g.setEdgeProps', 'G', [['x', { set: { k: 1 } }]])
     await call('g.addHom', 'h', 'G', 'T'); await call('g.mapNodes', 'h', [['a', 't']]); await call('g.mapEdges', 'h', [['x', 'tt']])
   })
@@ -382,12 +382,133 @@ test('no op gives a null, at any depth of its result', async () => {
     await call('view.look', 'G', 'main', { nodes: [{ id: 'a', radius: 2, color: '#f80' }], edges: [{ id: 'x', title: 'self' }] })
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', 'G', ['x']); await call('g.addNodes', 'G', [{ id: 'z' }]); await call('g.removeNodes', 'G', ['z']) })
-  for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'],
+  for (const [op, ...a] of [['g.checkHom', 'h'], ['g.graphs'], ['g.homs'], ['g.mapOf', 'h'], ['g.count', 'G'], ['g.nodes', 'G'], ['g.edges', 'G'], ['g.neighbors', 'G', 'a'], ['g.darts', 'G'],
     ['view.get', 'G', 1], ['view.nodes', 'G', 1], ['view.nodeLooks', 'G', 'main'], ['view.edgeLooks', 'G', 'main'], ['view.pages', 'G'], ['view.names', 'G'], ['view.names'], ['view.of', 'G', 'nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.viewport', '/g/G/main'], ['cam.viewport', '/g/none/main'],
     ['g.undo', 'G'], ['g.history', 'G'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', '/g/G/main')
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
+  done()
+})
+
+// U: a - b (undirected, u), a -> b and b -> a (directed, d1 and d2), b - b (an undirected loop, l), a -> a (a directed loop, m).
+function sorts(ops, s) {
+  s.task('sorts', () => {
+    ops['g.addGraph']('U'); ops['g.addNodes']('U', [{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+    ops['g.addEdges']('U', [{ id: 'u', ends: ['a', 'b'], label: 'cooperates' }, { id: 'd1', src: 'a', tgt: 'b' }, { id: 'd2', src: 'b', tgt: 'a' }, { id: 'l', ends: ['b', 'b'] }, { id: 'm', src: 'a', tgt: 'a' }])
+  })
+}
+
+test('an edge is directed {src, tgt} or undirected {ends}: a read gives the ends in the shape that g.addEdges takes', () => {
+  const { s, ops, done } = fresh()
+  sorts(ops, s)
+  const edges = ops['g.edges']('U')
+  assert.deepEqual(edges.find(e => e.id === 'u'), { id: 'u', ends: ['a', 'b'], label: some('cooperates'), props: {} })
+  assert.deepEqual(edges.find(e => e.id === 'd1'), { id: 'd1', src: 'a', tgt: 'b', label: none, props: {} })
+  assert.deepEqual(edges.map(e => 'ends' in e), [false, false, true, false, true], 'd1, d2, l, m, u')
+  assert.deepEqual(ops['g.count']('U'), { nodes: 3, edges: 5 })
+  assert.deepEqual(ops['g.neighbors']('U', 'b').map(e => e.id), ['d1', 'd2', 'l', 'u'], 'each edge once, also the loop')
+  // The ends of a read go back into a write with no change, in a second graph. The label is an Option in a read and a string in a write.
+  s.task('copy', () => {
+    ops['g.addGraph']('V'); ops['g.addNodes']('V', [{ id: 'a' }, { id: 'b' }])
+    ops['g.addEdges']('V', edges.map(({ label, ...e }) => label.tag === 'some' ? { ...e, label: label.value } : e))
+  })
+  assert.deepEqual(ops['g.edges']('V'), edges)
+  done()
+})
+
+test('g.addEdges refuses an edge with both shapes, with half a shape, or with ends that are not two node ids', () => {
+  const { s, ops, done } = fresh()
+  sorts(ops, s)
+  const add = e => () => s.task('bad', () => ops['g.addEdges']('U', [e]))
+  const cases = [
+    [{ id: 'x', ends: ['a', 'b'], src: 'a' }, /^Error: argument 2 of g\.addEdges at \[0\]\.src is not a key of it: use id, ends, label or props$/],
+    [{ id: 'x', src: 'a' }, /^Error: argument 2 of g\.addEdges at \[0\]\.tgt is missing: it must be a string$/],
+    [{ id: 'x', src: 'a', tgt: 'b', sort: 'undirected' }, /^Error: argument 2 of g\.addEdges at \[0\]\.sort is not a key of it: use id, src, tgt, label or props$/],
+    [{ id: 'x', ends: ['a'] }, /^Error: argument 2 of g\.addEdges at \[0\]\.ends must be a list of 2$/],
+    [{ id: 'x', ends: ['a', 'b', 'c'] }, /^Error: argument 2 of g\.addEdges at \[0\]\.ends must be a list of 2$/],
+    [{ id: 'x', ends: ['a', 3] }, /^Error: argument 2 of g\.addEdges at \[0\]\.ends\[1\] must be a string$/],
+    [{ id: 'x', ends: 'ab' }, /^Error: argument 2 of g\.addEdges at \[0\]\.ends must be a list of 2$/],
+    [{ id: 'x', ends: ['a', 'zz'] }, /no node "zz" in graph U/],
+    ['x', /^Error: argument 2 of g\.addEdges at \[0\] must be an object$/],
+  ]
+  for (const [e, re] of cases) assert.throws(add(e), re, JSON.stringify(e))
+  assert.equal(ops['g.count']('U').edges, 5, 'no refused edge is in the graph')
+  done()
+})
+
+test('g.darts: a directed edge is one dart, an undirected edge is two, and an undirected self-loop is its own rev', () => {
+  const { s, ops, done } = fresh()
+  sorts(ops, s)
+  const darts = ops['g.darts']('U')
+  assert.deepEqual(darts, [
+    { edge: 'd1', half: 0, src: 'a', tgt: 'b', rev: none },
+    { edge: 'd2', half: 0, src: 'b', tgt: 'a', rev: none },
+    { edge: 'l', half: 0, src: 'b', tgt: 'b', rev: some(0) },
+    { edge: 'm', half: 0, src: 'a', tgt: 'a', rev: none },
+    { edge: 'u', half: 0, src: 'a', tgt: 'b', rev: some(1) },
+    { edge: 'u', half: 1, src: 'b', tgt: 'a', rev: some(0) },
+  ])
+  // The rules of a symmetric graph (bc.als): rev is an involution on the darts that have one, and it exchanges the ends.
+  const at = (edge, half) => darts.find(d => d.edge === edge && d.half === half)
+  for (const d of darts.filter(d => d.rev.tag === 'some')) {
+    const r = at(d.edge, d.rev.value)
+    assert.deepEqual([r.src, r.tgt], [d.tgt, d.src], `rev of ${d.edge}/${d.half} exchanges the ends`)
+    assert.deepEqual(at(r.edge, r.rev.value), d, `rev of rev of ${d.edge}/${d.half}`)
+    assert.equal(r === d, d.src === d.tgt, 'a dart is its own rev exactly when it is a loop')
+  }
+  // The degrees, as the reference tells the agent to count them.
+  const degree = v => ({
+    out: darts.filter(d => d.rev.tag === 'none' && d.src === v).length, in: darts.filter(d => d.rev.tag === 'none' && d.tgt === v).length,
+    undirected: darts.filter(d => d.rev.tag === 'some' && d.src === v).length,
+  })
+  assert.deepEqual(degree('a'), { out: 2, in: 2, undirected: 1 }, 'the directed loop m counts 1 out and 1 in')
+  assert.deepEqual(degree('b'), { out: 1, in: 1, undirected: 2 }, 'the undirected loop l counts 1')
+  assert.deepEqual(degree('c'), { out: 0, in: 0, undirected: 0 })
+  const sum = ['a', 'b', 'c'].map(degree).reduce((n, d) => n + d.out + d.in + d.undirected, 0)
+  assert.equal(sum, 2 * ops['g.count']('U').edges - 1, 'the sum of the degrees is 2|E| minus the undirected self-loops')
+  // A page is a page of edges, and a filter selects edges.
+  assert.deepEqual(ops['g.darts']('U', { label: 'cooperates' }).map(d => [d.edge, d.half]), [['u', 0], ['u', 1]])
+  assert.deepEqual(ops['g.darts']('U', { limit: 1, offset: 4 }).map(d => [d.edge, d.half]), [['u', 0], ['u', 1]], 'the two darts of an edge stay in one page')
+  assert.deepEqual(ops['g.darts']('U', { limit: 2 }).map(d => d.edge), ['d1', 'd2'])
+  s.task('more', () => ops['g.removeEdges']('U', ['u']))
+  const older = ops['g.history']('U')[0].version
+  assert.equal(ops['g.darts']('U', { version: older }).length, 6, 'the darts of an older version')
+  assert.equal(ops['g.darts']('U').length, 4)
+  done()
+})
+
+test('a hom through the ops: the ends of an undirected edge match in either order, and the sort is kept', () => {
+  const { s, ops, done } = fresh()
+  sorts(ops, s)
+  s.task('kinds', () => {
+    ops['g.addGraph']('K'); ops['g.addNodes']('K', [{ id: 'x' }, { id: 'y' }])
+    ops['g.addEdges']('K', [{ id: 'U', ends: ['y', 'x'] }, { id: 'D', src: 'x', tgt: 'y' }])
+  })
+  s.task('typing', () => { ops['g.addHom']('t', 'U', 'K'); ops['g.mapNodes']('t', [['a', 'x'], ['b', 'y']]); ops['g.mapEdges']('t', [['u', 'U'], ['d1', 'D']]) })
+  assert.deepEqual(ops['g.checkHom']('t').broken, [])
+  assert.throws(() => s.task('bad', () => ops['g.mapEdges']('t', [['d2', 'U']])), /hom t: these mapped edges do not go to an edge of their sort between the images of their ends: d2/)
+  assert.throws(() => s.task('bad', () => ops['g.mapEdges']('t', [['d2', 'D']])), /images of their ends: d2/, 'a directed edge keeps its order')
+  done()
+})
+
+test('import CSV: undirected makes each row an undirected edge between its two columns', async () => {
+  const { dir, s, ops, done } = fresh()
+  fs.writeFileSync(path.join(dir, 'n.csv'), 'id\na\nb\n')
+  fs.writeFileSync(path.join(dir, 'e.csv'), 'id,from,to,rel,since\ne1,a,b,KNOWS,2020\ne2,b,b,KNOWS,2021\n')
+  await atask(s, 'import', async () => {
+    ops['g.addGraph']('G')
+    assert.deepEqual(await ops['io.importCsv']('G', { nodes: { path: path.join(dir, 'n.csv') }, edges: { path: path.join(dir, 'e.csv'), id: 'id', src: 'from', tgt: 'to', label: 'rel', undirected: true } }), { nodes: 2, edges: 2 })
+  })
+  assert.deepEqual(ops['g.edges']('G'), [
+    { id: 'e1', ends: ['a', 'b'], label: some('KNOWS'), props: { since: '2020' } },
+    { id: 'e2', ends: ['b', 'b'], label: some('KNOWS'), props: { since: '2021' } },
+  ])
+  await atask(s, 'directed', async () => {
+    ops['g.addGraph']('H'); ops['g.addNodes']('H', [{ id: 'a' }, { id: 'b' }])
+    await ops['io.importCsv']('H', { edges: { path: path.join(dir, 'e.csv'), id: 'id', src: 'from', tgt: 'to', undirected: false } })
+  })
+  assert.deepEqual(ops['g.edges']('H').map(e => [e.src, e.tgt]), [['a', 'b'], ['b', 'b']], 'undirected: false, or no undirected: directed edges')
   done()
 })
 
