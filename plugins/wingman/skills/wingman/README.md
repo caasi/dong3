@@ -336,9 +336,19 @@ The `wingman` skill gives the session these rules:
 
 A voice message carries `meta.via` (`voice`, or `text` for typed text). It also carries `meta.ptt` `"true"` when you held push-to-talk for it, so the session knows that the words came on purpose and not from an automatic cut. It carries `meta.speaker` `"off"` when `CHECK` was off: the words can then be a guest's, not yours. Each message carries `meta.lock`, `"on"` or `"off"`: whether the page that sent it is in `LOCK`. When `LOCK` starts or ends, the page also sends a notice, a message with `meta.via` `page` and the new `meta.lock`, which Claude does not answer.
 
+The session makes the speech of a reply only while a page of the session is open. A page is open from its load, also while it shows `TAP TO START`, and a page of one session does not count for another session. For a reply that comes while no page is open, the session sends no text to the TTS server, so the server has its time for the other sessions. The page still gets the text of the reply. The result of the `reply` tool then has this line, which the page does not show:
+
+- `TTS: no page listens, so the speech was not made. A page that opens later shows the text.`
+
+Note: the speech of such a reply is not kept. A page that opens later shows the text, and does not play the speech.
+
+Note: a page counts while the session holds its message stream. When that stream breaks, the page does not count until it connects again, also when the page is still on the screen: for example after the wingman daemon starts again, or after a break of the network. A reply of that time is not spoken, and the page shows its text when it connects again. A device that leaves the network with no close of its connection still counts until the session sees the break.
+
+Note: the session decides when the reply comes. When the last page closes after that, the session still sends the full speech of each reply that it accepted to the TTS server: the text that the server makes at that moment, the later requests of a long reply, and the replies that wait behind it. A page that connects again plays the speech from that moment on.
+
 With `tts.api` `"openai"`, the result of the `reply` tool can tell the session that the speech paused. The page does not show this line:
 
-- `TTS: since the last reply, the speech paused 3 times on the page (4.1 s in all) …`: the audio of the earlier speech came slower than the page plays it. The session estimates this from the audio that it gets: it plays the stream out as the page does, without the network to the page. The time before a reply that came after all speech had played is not a pause, and nothing counts while no page listens.
+- `TTS: since the last reply, the speech paused 3 times on the page (4.1 s in all) …`: the audio of the earlier speech came slower than the page plays it. The session estimates this from the audio that it gets: it plays the stream out as the page does, without the network to the page. The time before a reply that came after all speech had played is not a pause, and nothing counts while no page has its audio stream open.
 
 The line asks the session to keep its speech short.
 
