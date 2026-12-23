@@ -9,7 +9,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Sessions, Graphs, Vals, MaxLog, Guard
 
 None == "none"
-Scopes == SUBSET Graphs \ {{}}
+Scopes == (SUBSET Graphs) \ {{}}
 
 VARIABLES
   log,      \* the commits, oldest first: [kind, ses, scope, before, after, target]; the index is the version

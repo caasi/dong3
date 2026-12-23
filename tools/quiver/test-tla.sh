@@ -6,26 +6,30 @@
 # and a request of the server to one page with its answer (#193, tools/quiver/tla/Ask.tla).
 # Each model checks one concern and takes the others as assumptions: the header of each model says which.
 # The passing configurations must find no error. Each other configuration drops one rule and must break a property:
-# these runs show why each rule is necessary. Each run takes under one minute with tla-ts.
+# these runs show why each rule is necessary. Each run takes under one minute with tla-ts 0.0.24.
 #
 # Usage: bash tools/quiver/test-tla.sh
-# It needs tla-ts (npm install --global tla-ts) on PATH.
+# It needs tla-ts 0.0.24 or later (npm install --global tla-ts) on PATH. Its command is tla: older versions had the
+# command tla-ts, and a Map of states that could not hold the larger configurations.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/tla" && pwd)
 cd "$here"
-tla-ts -config Versions.cfg Versions.tla
-tla-ts -config NavPage.cfg NavPage.tla
-tla-ts -config NavPageWide.cfg NavPage.tla
-tla-ts -config NavPageBig.cfg NavPage.tla
-tla-ts -config NavGraphs.cfg NavGraphs.tla
-tla-ts -config NavParent.cfg NavParent.tla
-tla-ts -config NavBatch.cfg NavBatch.tla
-tla-ts -config Ask.cfg Ask.tla
-# NavPage.tla has three configurations here: NavPage.cfg (3 ids, 3 commits), NavPageWide.cfg (4 ids, 4 commits, no go and
-# no write on a view with no name) and NavPageBig.cfg (2 commits, 3 acts of the human, 2 go, 2 drops). Each has 1 to 2
-# million states. NavPageWideGo.cfg (NavPageWide.cfg with a go) passes too, with 10,239,785 states in about 215 s and 4 GB:
-# run it by hand after a change of the model. A larger configuration has more states than a Map of tla-ts can hold.
+tla -config Versions.cfg Versions.tla
+tla -config NavPage.cfg NavPage.tla
+tla -config NavPageWide.cfg NavPage.tla
+tla -config NavPageBig.cfg NavPage.tla
+tla -config NavPageWideGo.cfg NavPage.tla
+tla -config NavGraphs.cfg NavGraphs.tla
+tla -config NavParent.cfg NavParent.tla
+tla -config NavBatch.cfg NavBatch.tla
+tla -config Ask.cfg Ask.tla
+# NavPage.tla has four configurations here: NavPage.cfg (3 ids, 3 commits), NavPageWide.cfg (4 ids, 4 commits, no go and
+# no write on a view with no name), NavPageBig.cfg (2 commits, 3 acts of the human, 2 go, 2 drops) and NavPageWideGo.cfg
+# (NavPageWide.cfg with a go, 10,239,785 states, about 30 s). NavPageFull.cfg has each bound of NavPage.cfg and of
+# NavPageBig.cfg at one time (3 ids, 3 commits, 3 acts of the human, 2 go, 2 drops). It passes with 33,204,505 states in
+# about 100 s and 1.7 GB, and TLC gives the same number of states in about 155 s. Run it by hand after a change of the model:
+# tla -config NavPageFull.cfg NavPage.tla
 # NavGraphsBig.cfg (2 acts of the human, 2 go) passes with TLC in about 4 minutes:
 # java -Xmx8g -jar "$TLA2TOOLS_JAR" -workers 8 -metadir <scratch dir> -config NavGraphsBig.cfg NavGraphs.tla
 # A configuration, a model, and the property that it must break. TLC gives exit status 12 for an
@@ -33,7 +37,8 @@ tla-ts -config Ask.cfg Ask.tla
 # name of the property in the output.
 must_break() {
   local out status=0
-  out=$(tla-ts -config "$1" "$2" 2>&1) || status=$?
+  # Without -noGenerateSpecTE, each run that breaks a property writes two trace files beside the model.
+  out=$(tla -noGenerateSpecTE -config "$1" "$2" 2>&1) || status=$?
   if [ "$status" -eq 0 ] || ! grep --quiet --extended-regexp "$3 (is|was) violated" <<< "$out"; then
     echo "$1 did not break $3 (exit status $status): the model no longer shows why the guard is necessary." >&2
     exit 1
