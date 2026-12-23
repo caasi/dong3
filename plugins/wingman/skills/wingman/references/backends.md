@@ -181,6 +181,8 @@ python -I backends/asr_qwen.py --model Qwen/Qwen3-ASR-1.7B --port 52148 --opencc
 
 The glossary goes to the model as its `context`, a text of the words with `, ` between them. A stream takes the glossary of its first piece.
 
+Known limit: with `--language`, the text of a short utterance can have U+FFFD. qwen-asr 0.0.6 puts the text of the stream, without its last tokens, in the prompt of the last decode, and it keeps one token or more. The backend makes that text end between two characters (#179). With `--language`, the text can start with a character that is more than one token, and the one token that qwen-asr keeps is then a part of that character. With the tokenizer of Qwen3-ASR-1.7B, the texts `囉好的` (3 tokens) and `硷我们走吧` (5 tokens) gave this, and `囉嗦的人來了沒有` (7 tokens) did not. Without `--language`, the text starts with the word `language`, so this case does not occur.
+
 Each decode step of a stream decodes all the audio of the utterance so far again. So a step takes more time as the utterance gets longer. Measured on an RTX 4060 Ti (16 GB), with 1-second pieces of 5, 10 and 20 seconds of audio: a step took 215 ms on average and 395 ms at most. The process used 6.6 GB of GPU memory, next to 7.4 GB that another process held. vLLM refused to start next to that 7.4 GB with `--gpu-memory-utilization` 0.3 to 0.45 and its default batch settings. The backend therefore sets `max_num_batched_tokens` to 2048 and turns off CUDA graphs (`enforce_eager`). Which of these two settings is necessary was not measured.
 
 ## Reference speaker check: `backends/speaker.py`

@@ -1,4 +1,4 @@
-"""Checks the parts of backends/asr_qwen.py that need no model: the join of the chunk texts.
+"""Checks the parts of backends/asr_qwen.py that need no model: the join of the chunk texts, the glossary, and the rollback of a finish.
 qwen-asr, vLLM, numpy and soundfile are replaced with empty modules, so the test runs with any python3.
 Usage: python3 -I tools/wingman/test-asr-qwen.py
 """
@@ -87,3 +87,34 @@ inits = [kw for what, kw in m.asr.calls if what == "init"]
 assert len(inits) == 1, inits
 assert inits[0]["context"] == "wingman, 台北鼓動" and inits[0]["language"] == "Chinese", inits[0]
 print("ok: whole() gives the context to transcribe(); step() gives it to init_streaming_state() where it makes the state")
+
+
+class ByteTokenizer:
+    """One token for each UTF-8 byte: the case of qwen-asr where one Chinese character is three tokens (#179)."""
+    def encode(self, text):
+        return list(text.encode())
+
+    def decode(self, ids):
+        return bytes(ids).decode(errors="replace")
+
+
+class Finisher(Recorder):
+    """Makes the prefix as finish_streaming_transcribe() of qwen-asr 0.0.6 does, and generates no text."""
+    processor = types.SimpleNamespace(tokenizer=ByteTokenizer())
+
+    def finish_streaming_transcribe(self, state):
+        ids = self.processor.tokenizer.encode(state._raw_decoded)
+        state.text = self.processor.tokenizer.decode(ids[: max(1, len(ids) - int(state.unfixed_token_num))])
+
+
+m.asr = Finisher()
+m.convert = str
+# 5 tokens back from the end: the cut is after 0, 1 and 2 bytes of a character. In the last case the text is shorter
+# than the rollback: qwen-asr keeps the first token, and the search must stop there. Without --language that token is
+# "language". With --language it can be a part of a character: the known limit of backends.md.
+finish_cases = [("PR 跟他", "PR"), ("PR 跟他a", "PR"), ("PR 跟他ab", "PR 跟"), ("PR a b c", "PR"), ("跟", "\ufffd")]
+for raw, want in finish_cases:
+    m.streams["f"] = {"state": types.SimpleNamespace(_raw_decoded=raw, unfixed_token_num=5, text=""), "pieces": 3}
+    got = m.step("finish", "f", b"")
+    assert got == {"text": want, "pieces": 3}, f"{raw!r}: {got!r}, not {want!r}"
+print(f"ok: step() makes the rollback of finish end between two characters ({len(finish_cases)} cases)")
