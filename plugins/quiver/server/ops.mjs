@@ -272,7 +272,7 @@ const edgeOut = e => ({ ...e, label: option(e.label) })
 
 // A selection {nodes, edges}: a list of ids of each, sorted, with no id twice. The POST of a page and cam.select
 // both parse with this, so a page can always send back a selection that the server keeps.
-// The limits bound what the server keeps and what the result of a run carries. The byte limit is on the JSON.
+// The limits bound what the server keeps and what cam.selection gives. The byte limit is on the JSON.
 export const SELECTION_MAX = 10000, SELECTION_BYTES = 1 << 20
 export function parseSelection({ nodes, edges }) {
   const bad = error => ({ kind: 'error', error })

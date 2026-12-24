@@ -782,7 +782,8 @@ async function pageAt(url, tab) {
   return ev
 }
 // The server sees the end of a stream after the client ends it: this waits until no page is at the place.
-const closed = async (path, ...evs) => { await closeAll(...evs); await until('the end of the streams', async () => !(await selectionOf(path)).length) }
+const openRows = async (path, who) => (await selectionOf(path, who)).filter(r => r.page === 'open')
+const closed = async (path, ...evs) => { await closeAll(...evs); await until('the end of the streams', async () => !(await openRows(path)).length) }
 const last = ev => sels(ev).at(-1)
 async function chain(graph) {
   await runOk(`yield* task('make', function* () {
@@ -812,7 +813,7 @@ await test('POST /selection: 400 for a bad body, 413 over the limit, 409 with no
   assert.equal((await postSel(viewUrl('post', v.less), { ...who, ...picked(['a']) })).status, 409, 'a view that the page is not at')
   assert.equal(await status(`${sub(url, 'events')}&s=no`), 400, 'a stream with an id that is not legal')
   assert.equal(sels(ev).length, 1, 'a refused POST gets no event')
-  assert.deepEqual(await selectionOf(`/g/post/:${v.all}`), [{ ...by('p'), view: v.all }])
+  assert.deepEqual(await selectionOf(`/g/post/:${v.all}`), [{ ...by('p'), view: v.all, page: 'open' }])
   assert.equal((await postSel(url, { ...who, ...picked(['c', 'a', 'a', 'zz'], ['bc', 'nope']) })).status, 204)
   await until('the echo', () => sels(ev).length === 2)
   assert.deepEqual(last(ev), picked(['a', 'c'], ['bc']), 'sorted, no duplicates, only the ids that the view has')
@@ -826,7 +827,7 @@ await test('a reload and a lost connection keep the selection of a web session, 
   await until('the echo', () => sels(one).length === 2)
   await sleep(200)
   assert.equal(sels(two).length, 1, 'the other tab gets no event')
-  assert.deepEqual(await selectionOf(at), [{ session: 'websession-one', view: v.all, ...picked(['a']) }, { session: 'websession-two', view: v.all, ...picked() }])
+  assert.deepEqual(await selectionOf(at), [{ session: 'websession-one', view: v.all, page: 'open', ...picked(['a']) }, { session: 'websession-two', view: v.all, page: 'open', ...picked() }])
   await closed(at, one, two)
   const again = await pageAt(url, 'one')
   assert.deepEqual(sels(again), [picked(['a'])])
@@ -834,7 +835,7 @@ await test('a reload and a lost connection keep the selection of a web session, 
   const copy = await pageAt(url, 'one')
   await postSel(url, { session: 'websession-one', ...picked(['b']) })
   await until('both', () => sels(again).length === 2 && sels(copy).length === 2)
-  assert.deepEqual(await selectionOf(at), Array(2).fill({ session: 'websession-one', view: v.all, ...picked(['b']) }))
+  assert.deepEqual(await selectionOf(at), Array(2).fill({ session: 'websession-one', view: v.all, page: 'open', ...picked(['b']) }))
   await closeAll(again, copy)
 })
 
@@ -880,16 +881,16 @@ await test('cam.select reaches each page at the place, the run result carries th
   const x = await pageAt(placeUrl('op', `main/:${v.again}`), 'x'), y = await pageAt(placeUrl('op', `main/:${v.again}`), 'y')
   const other = await pageAt(viewUrl('op', v.less), 'z')
   assert.equal((await runAll(`return yield g.count('/g/op')`)).selection, undefined, 'nothing is selected: no key')
-  const rows = [by('x', ['a', 'c'], ['bc']), by('y', ['a', 'c'], ['bc'])].map(r => ({ session: r.session, view: v.again, nodes: r.nodes, edges: r.edges }))
+  const rows = [by('x', ['a', 'c'], ['bc']), by('y', ['a', 'c'], ['bc'])].map(r => ({ session: r.session, view: v.again, page: 'open', nodes: r.nodes, edges: r.edges }))
   assert.deepEqual(await selectAt('/g/op/main', { nodes: ['c', 'a', 'gone'], edges: ['bc'] }), rows)
   await until('the events', () => sels(x).length === 2 && sels(y).length === 2)
   assert.deepEqual([last(x), last(y), sels(other).length], [picked(['a', 'c'], ['bc']), picked(['a', 'c'], ['bc']), 1], 'a page with no name is not at /g/op/main')
-  const carried = rows.map(r => ({ path: main, ...r }))
+  const carried = rows.map(r => ({ path: main, ...r, nodes: r.nodes.length, edges: r.edges.length }))
   assert.deepEqual((await runAll(`return yield g.count('/g/op')`)).selection, carried)
   const failed = JSON.parse((await a.call('run', { code: `yield g.count('/g/op'); throw new Error('x')` })).content[0].text)
   assert.deepEqual(failed.selection, carried, 'a failed run has the key too')
   // One place, and the view of each page cuts for that page.
-  assert.deepEqual(await selectAt(`/g/op/:${v.less}`, { nodes: ['b', 'c'] }), [{ session: 'websession-z', view: v.less, ...picked(['b']) }])
+  assert.deepEqual(await selectAt(`/g/op/:${v.less}`, { nodes: ['b', 'c'] }), [{ session: 'websession-z', view: v.less, page: 'open', ...picked(['b']) }])
   assert.equal(await history(), before, 'g.history has no selection')
   for (const code of [
     `yield* task('t', function* () { yield cam.select('/g/op/main', {}) })`,
@@ -898,6 +899,64 @@ await test('cam.select reaches each page at the place, the run result carries th
     `return yield cam.selection('/g/post/:${v.all}')`,
   ]) assert.ok((await a.call('run', { code })).isError, code)
   await closeAll(x, y, other)
+})
+
+await test('a page that is away: its row, cam.select on it, the run result, and the value that a new stream gets', async () => {
+  const v = await chain('away'), main = `/g/away/main/:${v.again}`, url = placeUrl('away', `main/:${v.again}`)
+  const row = (nodes, edges) => ({ session: 'websession-away', view: v.again, page: 'away', ...picked(nodes, edges) })
+  const ev = await pageAt(url, 'away'), empty = await pageAt(url, 'empty')
+  assert.deepEqual(await selectAt(`/g/away/:${v.less}`, { nodes: ['a'] }), [], 'no page and no away row is at that view: no row')
+  await postSel(url, { session: 'websession-away', ...picked(['a', 'c'], ['bc']) })
+  await until('the echo', () => sels(ev).length === 2)
+  await closed('/g/away/main', ev, empty)
+  // A web session with no kept value has no row.
+  assert.deepEqual(await selectionOf('/g/away/main'), [row(['a', 'c'], ['bc'])])
+  assert.deepEqual(await selectionOf(main), [row(['a', 'c'], ['bc'])])
+  assert.deepEqual(await selectionOf(`/g/away/main/:${v.all}`), [], 'not the view of the last stream')
+  assert.deepEqual(await selectionOf(`/g/away/:${v.again}`), [], 'the last stream had a name')
+  assert.deepEqual((await runOk(`return yield view.pages('/g/away')`)), [], 'view.pages has open pages only')
+  assert.deepEqual((await runAll(`return yield g.count('/g/away')`)).selection, [{ path: main, ...row(['a', 'c'], ['bc']), nodes: 2, edges: 1 }], 'counts, not ids')
+  assert.deepEqual(await selectAt('/g/away/main', { nodes: ['b', 'gone'] }), [row(['b'])], 'cut to the last view')
+  assert.deepEqual(await selectionOf(main), [row(['b'])])
+  const back = await pageAt(url, 'away')
+  assert.deepEqual(sels(back), [picked(['b'])])
+  assert.deepEqual(await selectionOf(main), [{ ...row(['b']), page: 'open' }], 'one row, and it is open')
+  await closed('/g/away/main', back)
+  // An empty value ends the away row.
+  assert.deepEqual(await selectAt(main, {}), [row()])
+  assert.deepEqual(await selectionOf(main), [])
+})
+
+await test('a web session is open in one graph and away in another', async () => {
+  const g = await chain('here'), h = await chain('there')
+  const gAt = `/g/here/main/:${g.again}`, hAt = `/g/there/main/:${h.again}`
+  const first = await pageAt(placeUrl('here', `main/:${g.again}`), 'two-graphs')
+  await selectAt(gAt, { nodes: ['a'] })
+  await until('the event', () => sels(first).length === 2)
+  await closed(gAt, first)
+  const second = await pageAt(placeUrl('there', `main/:${h.again}`), 'two-graphs')
+  await selectAt(hAt, { nodes: ['b'] })
+  await until('the event of the other graph', () => sels(second).length === 2)
+  const who = { session: 'websession-two-graphs' }
+  assert.deepEqual(await selectionOf(gAt), [{ ...who, view: g.again, page: 'away', ...picked(['a']) }])
+  assert.deepEqual(await selectionOf(hAt), [{ ...who, view: h.again, page: 'open', ...picked(['b']) }])
+  // cam.go takes the stream to another graph with no close: the web session is then away from the graph that it left.
+  await runOk(`return yield cam.go('/g/there/main', '/g/here/main')`)
+  await until('the go', () => sels(second).length === 3)
+  assert.deepEqual(last(second), picked(['a']))
+  assert.deepEqual(await selectionOf(hAt), [{ ...who, view: h.again, page: 'away', ...picked(['b']) }])
+  await closeAll(second)
+})
+
+await test('two streams of one web session at two views: the away row has the view of the stream that closed last', async () => {
+  const v = await chain('order'), at = view => `/g/order/:${view}`
+  const older = await pageAt(viewUrl('order', v.all), 'order')
+  await selectAt(at(v.all), { nodes: ['a'] })
+  const newer = await pageAt(viewUrl('order', v.less), 'order')
+  await closed(at(v.less), newer)
+  await closed(at(v.all), older)
+  assert.deepEqual(await selectionOf(at(v.all)), [{ session: 'websession-order', view: v.all, page: 'away', ...picked(['a']) }])
+  assert.deepEqual(await selectionOf(at(v.less)), [])
 })
 
 await test('a selection ends with the server process', async () => {
@@ -926,7 +985,7 @@ await test('the values of a web session go some time after its last stream close
   const c = session(DATA, { QUIVER_SELECTION_KEEP_MS: '1500' })
   await c.init()
   const url = placeUrl('ttl', `:${v.all}`, urlOf(await c.call('view', { graph: 'ttl', view: v.all })))
-  const gone = async (...evs) => { await closeAll(...evs); await until('the end of the streams', async () => !(await selectionOf(at, c)).length) }
+  const gone = async (...evs) => { await closeAll(...evs); await until('the end of the streams', async () => !(await openRows(at, c)).length) }
   let ev = await pageAt(url, 'ttl')
   await selectAt(at, { nodes: ['b'] }, c)
   await gone(ev)
@@ -937,6 +996,7 @@ await test('the values of a web session go some time after its last stream close
   assert.deepEqual(sels(second), [picked(['b'])], 'the time does not run while a stream is open')
   await gone(ev, second)
   await sleep(2500)
+  assert.deepEqual(await selectionOf(at, c), [], 'no away row after the keep time')
   ev = await pageAt(url, 'ttl')
   assert.deepEqual(sels(ev), [picked()])
   await closeAll(ev)
