@@ -81,3 +81,4 @@ must_break AskNoLimit.cfg Ask.tla Ends
 must_break SelectNoEcho.cfg Select.tla Agree
 must_break SelectNoCheckView.cfg Select.tla Sound
 must_break SelectNoCut.cfg Select.tla Sound
+must_break SelectNoAwayCut.cfg Select.tla Sound

@@ -8,7 +8,11 @@
 \*   R3 when a stream of a web session opens or moves, the server cuts the value to the view and keeps the cut value.
 \*   R4 the server sends the value to the stream after each change (Echo for a POST) and after each open and move.
 \*   R5 a page shows a click at once, but each selection event replaces what it shows.
-\*   R6 cam.select sets the value of each web session that has a stream at the place, cut to its view.
+\*   R6 cam.select sets the value of each web session that has a stream at the place, cut to its view. It also sets the
+\*      value of each web session that is away from the place: no stream, a kept value that is not empty, and the place
+\*      as the view of its last stream. That value is cut to that view. The page gets it when its stream opens again
+\*      (R3, R4).
+\* The model does not have the time that a kept value stays after the last stream closed.
 \* The model takes as given: the events of one stream arrive in order (SSE), a web session has at most one stream, and
 \* one graph (the values of two graphs do not meet). A POST can pass another: then the earlier click can be the result,
 \* which is a known limit. A copied tab (two pages with one web session) is not in the model: a known limit too.
@@ -22,10 +26,12 @@ CONSTANTS Pages,       \* one page for each web session
           MaxMoves,    \* the moves of a stream by the server, the Backs of a page and the lost connections
           Echo,        \* a POST that the server takes gets an event (R4)
           CheckView,   \* a POST for a view that the stream is not at is refused (R2)
-          Cut          \* an open or a move cuts the value (R3)
+          Cut,         \* an open or a move cuts the value (R3)
+           CutAway      \* cam.select cuts the value of a web session that is away (R6)
 
-VARIABLES val, srvView, pgView, pgSel, msgs, evts, acts, moves
-vars == <<val, srvView, pgView, pgSel, msgs, evts, acts, moves>>
+\* last: the view of the last stream of a web session, which the server keeps with the value.
+VARIABLES val, srvView, last, pgView, pgSel, msgs, evts, acts, moves
+vars == <<val, srvView, last, pgView, pgSel, msgs, evts, acts, moves>>
 
 \* View 2 does not have the id b.
 Views == 1..2
@@ -36,7 +42,7 @@ At(v) == [kind |-> "at", view |-> v, sel |-> {}]
 Sel(v, s) == [kind |-> "sel", view |-> v, sel |-> s]
 
 Init == /\ val = [p \in Pages |-> {}]
-        /\ srvView = [p \in Pages |-> 1] /\ pgView = [p \in Pages |-> 1]
+        /\ srvView = [p \in Pages |-> 1] /\ last = [p \in Pages |-> 1] /\ pgView = [p \in Pages |-> 1]
         /\ pgSel = [p \in Pages |-> {}]
         /\ msgs = {} /\ evts = [p \in Pages |-> <<>>] /\ acts = 0 /\ moves = 0
 
@@ -46,7 +52,7 @@ Click(p, s) ==
   /\ pgSel' = [pgSel EXCEPT ![p] = s]
   /\ msgs' = msgs \cup {[from |-> p, view |-> pgView[p], sel |-> s, at |-> acts]}
   /\ acts' = acts + 1
-  /\ UNCHANGED <<val, srvView, pgView, evts, moves>>
+  /\ UNCHANGED <<val, srvView, last, pgView, evts, moves>>
 
 \* R2. A POST that the server refuses gets no event.
 Deliver(m) ==
@@ -56,16 +62,22 @@ Deliver(m) ==
   IN /\ msgs' = msgs \ {m}
      /\ val' = IF take THEN [val EXCEPT ![p] = kept] ELSE val
      /\ evts' = IF take /\ Echo THEN [evts EXCEPT ![p] = Append(@, Sel(srvView[p], kept))] ELSE evts
-     /\ UNCHANGED <<srvView, pgView, pgSel, acts, moves>>
+     /\ UNCHANGED <<srvView, last, pgView, pgSel, acts, moves>>
+
+Away(p) == srvView[p] = NoStream /\ val[p] # {}
 
 \* cam.select (R6).
 Agent(w, s) ==
-  /\ acts < MaxActs
-  /\ \E p \in Pages : srvView[p] = w
-  /\ val' = [p \in Pages |-> IF srvView[p] = w THEN s ELSE val[p]]
-  /\ evts' = [p \in Pages |-> IF srvView[p] = w THEN Append(evts[p], Sel(w, s)) ELSE evts[p]]
-  /\ acts' = acts + 1
-  /\ UNCHANGED <<srvView, pgView, pgSel, msgs, moves>>
+  LET open == {p \in Pages : srvView[p] = w}
+      away == {p \in Pages : Away(p) /\ last[p] = w}
+  IN /\ acts < MaxActs
+     /\ open \cup away # {}
+     /\ val' = [p \in Pages |-> IF p \in open THEN s \cap Has(w)
+                                 ELSE IF p \in away THEN (IF CutAway THEN s \cap Has(w) ELSE s)
+                                 ELSE val[p]]
+     /\ evts' = [p \in Pages |-> IF p \in open THEN Append(evts[p], Sel(w, s \cap Has(w))) ELSE evts[p]]
+     /\ acts' = acts + 1
+     /\ UNCHANGED <<srvView, last, pgView, pgSel, msgs, moves>>
 
 Kept(p, v) == IF Cut THEN val[p] \cap Has(v) ELSE val[p]
 
@@ -73,6 +85,7 @@ Kept(p, v) == IF Cut THEN val[p] \cap Has(v) ELSE val[p]
 Move(p, v) ==
   /\ moves < MaxMoves /\ srvView[p] \notin {NoStream, v}
   /\ srvView' = [srvView EXCEPT ![p] = v]
+  /\ last' = [last EXCEPT ![p] = v]
   /\ val' = [val EXCEPT ![p] = Kept(p, v)]
   /\ evts' = [evts EXCEPT ![p] = @ \o <<At(v), Sel(v, Kept(p, v))>>]
   /\ moves' = moves + 1
@@ -86,12 +99,13 @@ Leave(p, v) ==
   /\ srvView' = [srvView EXCEPT ![p] = NoStream]
   /\ evts' = [evts EXCEPT ![p] = <<>>]
   /\ moves' = moves + 1
-  /\ UNCHANGED <<val, pgSel, msgs, acts>>
+  /\ UNCHANGED <<val, last, pgSel, msgs, acts>>
 
 \* The new stream of a page opens at the view of its URL (R3, R4).
 Open(p) ==
   /\ srvView[p] = NoStream
   /\ srvView' = [srvView EXCEPT ![p] = pgView[p]]
+  /\ last' = [last EXCEPT ![p] = pgView[p]]
   /\ val' = [val EXCEPT ![p] = Kept(p, pgView[p])]
   /\ evts' = [evts EXCEPT ![p] = <<At(pgView[p]), Sel(pgView[p], Kept(p, pgView[p]))>>]
   /\ UNCHANGED <<pgView, pgSel, msgs, acts, moves>>
@@ -104,19 +118,21 @@ Recv(p) ==
        THEN pgView' = [pgView EXCEPT ![p] = e.view] /\ UNCHANGED pgSel
        ELSE pgSel' = [pgSel EXCEPT ![p] = e.sel] /\ UNCHANGED pgView
   /\ evts' = [evts EXCEPT ![p] = Tail(@)]
-  /\ UNCHANGED <<val, srvView, msgs, acts, moves>>
+  /\ UNCHANGED <<val, srvView, last, msgs, acts, moves>>
 
 Next == \/ \E p \in Pages : \E s \in SUBSET Has(pgView[p]) : Click(p, s)
-        \/ \E w \in Views : \E s \in SUBSET Has(w) : Agent(w, s)
+        \/ \E w \in Views : \E s \in SUBSET Has(1) : Agent(w, s)
         \/ \E m \in msgs : Deliver(m)
         \/ \E p \in Pages : \E v \in Views : Move(p, v) \/ Leave(p, v)
         \/ \E p \in Pages : Open(p) \/ Recv(p)
 
 Spec == Init /\ [][Next]_vars
 
-\* The value of a web session, and each selection on its way to a page, has only items of the view of the stream.
+\* The value of a web session, and each selection on its way to a page, has only items of the view of the stream. The
+\* value of a web session that is away has only items of the view of its last stream.
 Sound == \A p \in Pages :
            /\ srvView[p] # NoStream => val[p] \subseteq Has(srvView[p])
+           /\ srvView[p] = NoStream => val[p] \subseteq Has(last[p])
            /\ \A i \in 1..Len(evts[p]) : evts[p][i].sel \subseteq Has(evts[p][i].view)
 Quiet == msgs = {} /\ \A p \in Pages : srvView[p] # NoStream /\ evts[p] = <<>>
 \* At rest, each page shows the value of its web session.
