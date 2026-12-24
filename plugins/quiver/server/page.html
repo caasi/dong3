@@ -48,10 +48,54 @@
   #panel .rule { height: 1px; background: #cfd3da1a; margin: 14px 0 10px; }
   #panel dl { display: grid; grid-template-columns: minmax(0, 5.5em) minmax(0, 1fr); gap: 5px 12px; margin: 0; }
   #panel dt { color: #8a8d93; } #panel dd { margin: 0; }
-  #panel .edge { display: flex; gap: 8px; padding: 3px 0; } #panel .edge i { font-style: normal; color: #8a8d93; }
   /* The browser skips the layout of a row that is out of sight: a list of 10,000 rows is drawn at each click. */
-  #panel .row { content-visibility: auto; contain-intrinsic-size: auto 26px; display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 0; text-align: left; color: #cfd3da; font-size: 14px; letter-spacing: normal; }
+  /* A row that is not drawn yet has an estimated height, and a list keeps its place only when the estimate is the
+     height that the row gets. So a row has a line-height in px, which no font changes, and the estimate is that line:
+     19px for a node row. A title that takes two lines is higher (a known limit). */
+  #panel .row { content-visibility: auto; contain-intrinsic-size: auto 19px; line-height: 19px; display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 0; text-align: left; color: #cfd3da; font-size: 14px; letter-spacing: normal; }
   #panel .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #84b9cb; }
+  /* An edge is a small drawing from top to bottom: the source with the dot of its node, then the direction and the
+     title of the edge, then the target with its dot. So an edge shows two dots where a node shows one, each part has
+     the full width of the narrow panel, and a long title wraps. A row of the list and the title of an opened item
+     (h1) are the same drawing. */
+  #panel .ends { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  #panel .end, #panel .via { display: flex; align-items: baseline; gap: 8px; }
+  #panel .end span:last-child, #panel .via span { min-width: 0; }
+  #panel .end .dot { position: relative; top: -1px; }
+  /* The title of the edge is the bright part, in the size of the text around it: it is what the edge says. The two
+     ends are smaller and gray: they are nodes, which have rows and titles of their own. */
+  #panel .ends .end { color: #9a9da4; font-size: .86em; line-height: 17px; }
+  #panel .via i { flex: none; width: 8px; text-align: center; font-style: normal; color: #8a8d93; }
+  #panel h1 { display: flex; align-items: baseline; gap: 10px; }
+  #panel h1 > .dot { top: -3px; position: relative; }
+  #panel h1 > span:last-child { min-width: 0; }
+  #panel h1 .ends .end { font-size: 14px; font-weight: 400; letter-spacing: normal; }
+  /* The title of an edge is one group: its source, its title and its target are close together, and the tag above
+     and the id below are farther away, so that the three parts read as one area and the id as a line of the edge,
+     not of its target. */
+  #panel h1 .ends { gap: 0; }
+  #panel h1 .ends .end { line-height: 1.25; }
+  #panel h1 .via { line-height: 1.15; }
+  #panel h1:has(.ends) { margin: 14px 0 14px; }
+  /* The arrow keeps the size that it has in a row: at the size of the heading it is wider than its 8 px column, and
+     touches the title of the edge. */
+  #panel h1 .via i { font-size: 14px; font-weight: 400; }
+  /* A gap and a line between two edge rows: without them, the target of one edge and the source of the next look
+     like one group. */
+  /* 55px: the lines of an edge row, 17 + 19 + 17, and the two gaps of 1px between them. */
+  #panel .row:has(.ends) { padding-top: 9px; padding-bottom: 9px; contain-intrinsic-size: auto 55px; }
+  #panel .row:has(.ends) + .row:has(.ends) { border-top: 1px solid #cfd3da1a; }
+  #panel .row + .sec { margin-top: 12px; }
+  /* A row is 8 px wider than its text on each side, so that the background of a hover does not touch the text. The
+     scroll box has the same 8 px at its left, or it would cut the row. At the right, the 8 px come out of the padding
+     of the scroll box, and each part that is not a row gets them back as a margin: a row that goes into the padding
+     makes the box scroll sideways. Only a pointer that can hover gets the style: on a touch screen it would stay on
+     the row after a tap. */
+  #panel .scroll { margin-left: -8px; padding-left: 8px; padding-right: 12px; }
+  #panel .scroll > :not(.row) { margin-right: 8px; }
+  #panel .row { margin-left: -8px; width: calc(100% + 8px); padding-left: 8px; padding-right: 8px; }
+  @media (hover: hover) { #panel .row:hover { background: #cfd3da14; } }
+  #panel .row:focus-visible { background: #cfd3da14; outline: 1px solid #cfd3da55; outline-offset: -1px; }
   /* A narrow or a short screen: the panel is at the bottom, so that the graph above it stays visible, and so that a
      short window (a phone in landscape) does not get the few px that are left above the minimap. */
   /* The minimap is under the panel there, and it would show through it. */
@@ -973,15 +1017,23 @@ function hitAt(x, y) { const { hide, list } = marksNow(); return hitTest(G.hit, 
 const USER = '#84b9cb', DIM = 0.4
 let sel = { nodes: [], edges: [] }
 let served = sel  // the last value of the stream
-let focus = { kind: 'list' }
+// trail: the items that the user opened in the panel, one after another, each as { graph, type, id, top }. top is the
+// scroll of the part that the item was opened from, for BACK. With an empty trail the panel shows the selection: its list, or
+// the one item of a selection of one. An item of the trail is in the selection when it was opened from the list, and
+// can be outside it when it was opened from the EDGES of a node or the ENDS of an edge: that does not select it.
+let trail = []
+// The scroll position that BACK asked for. The details of an item can load after BACK, and the panel is short until
+// then, so the position stays until the part that BACK returned to is drawn in full.
+let wanted = { kind: 'none' }
 const sizeOf = s => s.nodes.length + s.edges.length
 function indexOf(type, id) {
   G.at ??= { node: new Map(G.ids.map((n, i) => [n, i])), edge: new Map(G.hit.id.map((n, i) => [n, i])) }
   return G.at[type].get(id) ?? -1
 }
 function setSelection(next) {
+  // The trail starts at the selection, so another selection ends it. An event with the value that the page has keeps it.
+  if (JSON.stringify(next) !== JSON.stringify(sel)) { trail = []; wanted = { kind: 'none' } }
   sel = next
-  if (focus.kind === 'item' && !sel[`${focus.type}s`].includes(focus.id)) focus = { kind: 'list' }
   renderPanel()
   dirty()
 }
@@ -998,7 +1050,7 @@ function click(x, y, toggle) {
   if (hit.kind === 'none') { if (!toggle && sizeOf(sel)) choose({ nodes: [], edges: [] }); return }
   const key = hit.kind === 'node' ? 'nodes' : 'edges'
   const ids = hit.kind === 'node' ? [G.ids[hit.index]] : (hit.kind === 'mark' ? hit.edges : [hit.index]).map(i => G.hit.id[i])
-  focus = { kind: 'list' }
+  trail = []
   if (!toggle) { choose({ nodes: [], edges: [], [key]: ids.sort() }); return }
   // A toggle removes the items when all of them are selected, and else adds them.
   const have = new Set(sel[key]), all = ids.every(id => have.has(id))
@@ -1093,12 +1145,32 @@ function button(text, onclick, cls) {
   b.type = 'button'; b.onclick = onclick
   return b
 }
-const titleOfItem = (type, id) => {
-  const i = indexOf(type, id)
-  return i < 0 ? id : type === 'node' ? G.names[i] : G.hit.title[i]
-}
 const value = v => typeof v === 'string' ? v : JSON.stringify(v)
-const arrow = direction => ({ out: '\u2192', in: '\u2190', undirected: '\u2014' })[direction]
+// The drawing of an item, for its row in the list and for its title when it is open. A node: a dot in its color on
+// the canvas, and its title. An edge, from top to bottom: its source as a node, its direction with its title (the
+// title of its look, or its label), and its target as a node. An item that the page does not have shows its id.
+function dotOf(i) {
+  const dot = el('span', 'dot')
+  dot.style.background = `rgb(${G.colors[i].slice(0, 3).join(' ')})`
+  return dot
+}
+// One line of text for an item: the title of a node, and for an edge its two ends with its direction.
+function lineOfItem(type, id) {
+  const i = indexOf(type, id)
+  if (i < 0) return id
+  if (type === 'node') return G.names[i]
+  const [a, b] = G.hit.ends[i]
+  return `${G.names[a]} ${G.hit.directed[i] ? '\u2192' : '\u2014'} ${G.names[b]}`
+}
+function rowParts(type, id) {
+  const i = indexOf(type, id)
+  if (i < 0) return [el('span', '', id)]
+  if (type === 'node') return [dotOf(i), el('span', '', G.names[i])]
+  const [a, b] = G.hit.ends[i], end = j => el('span', 'end', dotOf(j), el('span', '', G.names[j]))
+  // Down for a directed edge, a line for an undirected edge: the row reads from top to bottom.
+  const via = el('span', 'via', el('i', '', G.hit.directed[i] ? '\u2193' : '\u2502'), el('span', '', G.hit.title[i]))
+  return [el('span', 'ends', end(a), via, end(b))]
+}
 // The details of one item at one view. The key has the view, because a title and the edges of a node come from it. When
 // the page moves to another view of the graph with the same item open, the panel keeps the details that it shows while
 // the new ones load. item has the graph: two graphs can have the same id for items that are not related.
@@ -1121,47 +1193,58 @@ function detailsOf(type, id) {
   return details.state
 }
 function itemParts(type, id) {
-  const state = detailsOf(type, id), head = (tag, title) => [el('div', 'tag', tag), el('h1', '', title), el('div', 'id', id)]
-  if (state.kind !== 'ok') return [...head(type.toUpperCase(), titleOfItem(type, id)), ...state.kind === 'missing' ? [el('div', 'rule'), el('div', 'id', 'The details did not load.')] : []]
+  const state = detailsOf(type, id), head = tag => [el('div', 'tag', tag), el('h1', '', ...rowParts(type, id)), el('div', 'id', id)]
+  if (state.kind !== 'ok') return [...head(type.toUpperCase()), ...state.kind === 'missing' ? [el('div', 'rule'), el('div', 'id', 'The details did not load.')] : []]
   const d = state.item, props = Object.entries(d.props)
   const rule = name => [el('div', 'rule'), el('div', 'sec', name)]
-  const out = head(type === 'node' ? d.labels.join(' ') || 'NODE' : d.label.tag === 'some' ? d.label.value : 'EDGE', d.title)
+  // The drawing of an edge has its title, which is its label when its look has no title: the tag then says EDGE, so
+  // that the label does not show two times.
+  const out = head(type === 'node' ? d.labels.join(' ') || 'NODE' : d.label.tag === 'some' && d.label.value !== d.title ? d.label.value : 'EDGE')
   out.push(...rule('PROPERTIES'), el('dl', '', ...props.flatMap(([k, v]) => [el('dt', '', k), el('dd', '', value(v))])))
+  // The ends of an edge and the edges of a node are rows, as in the list: a click opens the item, and BACK returns.
   if (type === 'edge') {
-    const [a, b] = d.ends, way = d.direction.kind === 'directed' ? arrow('out') : arrow('undirected')
-    out.push(...rule('ENDS'), el('div', 'edge', el('span', '', a.title), el('i', '', way), el('span', '', b.title)))
+    out.push(...rule('ENDS'), ...d.ends.map(end => rowOf('node', end.id)))
     return out
   }
-  out.push(...rule('EDGES'), ...d.edges.map(e => el('div', 'edge', el('i', '', arrow(e.direction.kind)), el('span', '', e.label.tag === 'some' ? e.label.value : e.id), el('i', '', e.other.title))))
+  out.push(...rule('EDGES'), ...d.edges.map(e => rowOf('edge', e.id)))
   if (d.more) out.push(el('div', 'id', `${d.more} more edges in this view`))
   if (d.outside) out.push(el('div', 'id', `${d.outside} edges to nodes that are not in this view`))
   return out
+}
+// A row of an item: a click opens the item in the panel, on top of the part that shows now.
+function rowOf(type, id) {
+  const row = button('', () => { trail = [...trail, { graph: here().graph, type, id, top: panelEl.lastChild.scrollTop }]; wanted = { kind: 'none' }; renderPanel() }, 'row')
+  row.append(...rowParts(type, id))
+  // Two items can have the same title: the row has its item, so that it is not equal to a row of another item.
+  row.dataset.item = `${type} ${id}`
+  return row
 }
 function renderPanel() {
   const n = sizeOf(sel)
   if (panelEl.hidden !== !n) panelEl.hidden = !n
   if (!n) { if (panelEl.firstChild) panelEl.replaceChildren(); return }
   const all = [...sel.nodes.map(id => ['node', id]), ...sel.edges.map(id => ['edge', id])]
-  const item = n === 1 ? { kind: 'item', type: all[0][0], id: all[0][1] } : focus
-  // item.top: the scroll of the list when the row was opened.
-  const back = n > 1 && item.kind === 'item' ? [button('BACK', () => { focus = { kind: 'list' }; renderPanel(); panelEl.lastChild.scrollTop = item.top })] : []
+  // An item of the trail can be outside the selection, so the cut of the selection does not remove it. The trail ends
+  // before the first item that the page does not have: an item of another graph, or one that this view dropped.
+  const gone = trail.findIndex(t => t.graph !== here().graph || indexOf(t.type, t.id) < 0)
+  if (gone >= 0) { trail = trail.slice(0, gone); wanted = { kind: 'none' } }
+  const last = trail.at(-1)
+  const item = last ? { kind: 'item', type: last.type, id: last.id } : n === 1 ? { kind: 'item', type: all[0][0], id: all[0][1] } : { kind: 'list' }
+  // BACK shows the part that the item was opened from, at the scroll that it had.
+  const back = last ? [button('BACK', () => { trail = trail.slice(0, -1); wanted = { kind: 'top', top: last.top }; renderPanel() })] : []
   // BACK and CLOSE stay in place, and so does the count of a list. The title and the id of an item come from the
   // graph and can each be 1,024 characters long, so they scroll with its details: [parts that stay, parts that scroll].
   const [name, rest] = item.kind === 'item' ? [[], itemParts(item.type, item.id)] : [
     [el('div', 'tag', 'SELECTION'), el('h1', '', `${n} items`)],
-    all.map(([type, id]) => {
-      const row = button('', () => { focus = { kind: 'item', type, id, top: panelEl.lastChild.scrollTop }; renderPanel() }, 'row')
-      row.append(el('span', 'dot'), el('span', '', titleOfItem(type, id)))
-      // Two items can have the same title: the row has its item, so that it is not equal to a row of another item.
-      row.dataset.item = `${type} ${id}`
-      return row
-    }),
+    [['node', 'NODES', sel.nodes], ['edge', 'EDGES', sel.edges]].flatMap(([type, name, ids]) => ids.length ? [el('div', 'sec', `${name} ${ids.length}`), ...ids.map(id => rowOf(type, id))] : []),
   ]
   // A render of the part that the panel shows keeps its scroll position: a selection event, a Shift-click and the load
   // of details render again. part: the graph, and the list or the type and id of an item.
-  const part = `${here().graph} ${item.kind === 'item' ? `${item.type} ${item.id}` : 'list'}`, old = panelEl.lastChild, at = old?.dataset.part === part ? old.scrollTop : 0
+  const part = `${here().graph} ${item.kind === 'item' ? `${item.type} ${item.id}` : 'list'}`, old = panelEl.lastChild
+  const at = wanted.kind === 'top' ? wanted.top : old?.dataset.part === part ? old.scrollTop : 0
+  if (item.kind === 'list' || details.state.kind !== 'loading') wanted = { kind: 'none' }
   // The full title of an item scrolls away with its details: one line of it then shows between BACK and CLOSE (past).
-  const mini = item.kind === 'item' ? [el('div', 'mini', rest.find(e => e.tagName === 'H1').textContent)] : []
+  const mini = item.kind === 'item' ? [el('div', 'mini', lineOfItem(item.type, item.id))] : []
   const top = el('div', 'top', ...back, ...mini, button('CLOSE', () => choose({ nodes: [], edges: [] })))
   const head = el('div', 'head', top, ...name), scroll = el('div', 'scroll', ...rest)
   scroll.dataset.part = part
