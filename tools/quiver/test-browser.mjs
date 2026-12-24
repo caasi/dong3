@@ -755,12 +755,29 @@ await test('the panel shows the details of one item as text, a list for more, an
   for (const text of ['Person', 'age', '3', '<b>x</b>', 'EDGES', 'knows']) assert.ok(one.includes(text), `${text} in ${one}`)
   assert.equal(await page.locator('#panel b').count(), 0, 'a prop is text, not HTML')
   await shiftClick(page, 0, -200)
-  assert.match(await panelText(page), /2 items[\s\S]*a[\s\S]*de/)
+  // A node row is a dot and a title. An edge row, from top to bottom: its source, its direction and title, its target.
+  assert.match(await panelText(page), /2 items\s*NODES 1\s*a\s*EDGES 1\s*Dee\s*\u2193\s*de\s*e/)
+  const rows = await page.locator('#panel .row').evaluateAll(rs => rs.map(r => ({ item: r.dataset.item, dots: [...r.querySelectorAll('.dot')].map(d => d.style.background) })))
+  assert.deepEqual(rows.map(r => [r.item, r.dots.length]), [['node a', 1], ['edge de', 2]])
   await page.locator('#panel .row').nth(1).click()
-  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
-  assert.match(await panelText(page), /ENDS\s*Dee\s*\u2192\s*e/)
+  // The rows of ENDS come with the details, and a row that was not drawn yet has no text.
+  await page.waitForFunction(() => /ENDS\s*Dee\s*e/.test(document.getElementById('panel').innerText))
   assert.deepEqual(await selOf(page), { nodes: ['a'], edges: ['de'] }, 'a row keeps the selection')
+  // A row of ENDS opens that node, and a row of its EDGES opens that edge. Neither selects the item, and BACK returns
+  // one step each time.
+  const opened = (title, section) => page.waitForFunction(([t, s]) => document.querySelector('#panel h1')?.textContent === t && document.getElementById('panel').innerText.includes(s), [title, section])
+  await page.locator('#panel .row[data-item="node e"]').click()
+  await opened('e', 'EDGES')
+  await page.locator('#panel .row[data-item="edge de"]').click()
+  await opened('Dee\u2193dee', 'ENDS')
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: ['de'] }, 'an item that a row of the details opens is not selected')
   await page.getByRole('button', { name: 'BACK' }).click()
+  await opened('e', 'EDGES')
+  await page.getByRole('button', { name: 'BACK' }).click()
+  await opened('Dee\u2193dee', 'ENDS')
+  await page.getByRole('button', { name: 'BACK' }).click()
+  await page.waitForFunction(() => document.querySelector('#panel h1')?.textContent === '2 items')
+  assert.equal(await page.getByRole('button', { name: 'BACK' }).count(), 0, 'the list has no BACK')
   await page.getByRole('button', { name: 'CLOSE' }).click()
   assert.equal(await page.locator('#panel').isVisible(), false)
   await serverIs(none)
@@ -892,7 +909,9 @@ await test('each selected item has a row, and the list scrolls inside the panel;
     const p = document.querySelector('#panel .scroll'), rows = [...p.querySelectorAll('.row')], top = p.getBoundingClientRect().top
     return { top: p.scrollTop, first: rows.findIndex(r => r.getBoundingClientRect().bottom > top) }
   })
-  await page.evaluate(() => { document.querySelector('#panel .scroll').scrollTop = 3000 })
+  // The rows above come into view one time, as when a user scrolls there: a row that was drawn keeps its height, and a
+  // row that was not has an estimate.
+  for (let top = 500; top <= 3000; top += 500) { await page.evaluate(top => { document.querySelector('#panel .scroll').scrollTop = top }, top); await sleep(50) }
   await sleep(200)
   const before = await listAt()
   assert.equal(before.top, 3000)
@@ -916,6 +935,87 @@ await test('each selected item has a row, and the list scrolls inside the panel;
   await page.getByRole('button', { name: 'BACK' }).click()
   const box = await page.locator('#panel').boundingBox()
   assert.ok(box.x === 0 && box.width === 667 && Math.abs(box.y + box.height - 320) < 1 && box.height >= 100 && box.height <= 0.45 * 320 + 1, JSON.stringify(box))
+  await closed(ctx)
+})
+
+await test('BACK returns to the place in a list of edges and in the edges of a node, and the panel leaves an item that the page no longer has', async () => {
+  const ends = Array.from({ length: 100 }, (_, i) => 'n' + String(i).padStart(3, '0')), edges = ends.map(id => 'e' + id.slice(1))
+  await run(`yield* task('hub', function* () {
+    yield g.addGraph('/g/hub')
+    yield g.addNodes('/g/hub', ${JSON.stringify(['h', ...ends].map(id => ({ id })))})
+    yield g.addEdges('/g/hub', ${JSON.stringify(ends.map((id, i) => ({ id: edges[i], src: 'h', tgt: id, label: 'to' })))})
+    yield view.show('/g/hub/main', ${JSON.stringify([{ id: 'h', color: '#ff0000' }, { id: 'n000', color: '#00ff00' }, ...ends.slice(1)])})
+    yield g.addGraph('/g/hub2')
+    yield g.addNodes('/g/hub2', [{ id: 'h' }, { id: 'x' }])
+    yield view.show('/g/hub2/main', ['h', 'x'])
+  })`)
+  const { ctx, page } = await openSel()
+  const title = text => page.waitForFunction(t => document.querySelector('#panel h1')?.textContent === t, text)
+  const scroll = top => page.evaluate(top => { document.querySelector('#panel .scroll').scrollTop = top }, top)
+  // The first row that shows, by its item: a scroll position alone does not say which row is there.
+  const shows = () => page.evaluate(() => {
+    const p = document.querySelector('#panel .scroll'), top = p.getBoundingClientRect().top
+    return { top: p.scrollTop, first: [...p.querySelectorAll('.row')].find(r => r.getBoundingClientRect().bottom > top).dataset.item }
+  })
+  // The second graph has a selection with the same value as the first one will have.
+  await run(`yield cam.go('/g/s/main', '/g/hub2/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await run(`yield cam.select('/g/hub2/main', { nodes: ['h'] })`)
+  await title('h')
+  await run(`yield cam.go('/g/hub2/main', '/g/hub/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 101)
+  await run(`yield cam.select('/g/hub/main', { edges: ${JSON.stringify(edges)} })`)
+  await page.waitForFunction(() => window.__quiver.selection.edges.length === 100)
+  assert.deepEqual(await page.locator('#panel .row[data-item="edge e000"] .dot').evaluateAll(ds => ds.map(d => d.style.background)), ['rgb(255, 0, 0)', 'rgb(0, 255, 0)'], 'the dots of an edge row have the colors of its source and its target')
+  assert.ok(await page.evaluate(() => { const s = document.querySelector('#panel .scroll'); return s.scrollWidth <= s.clientWidth }), 'a row is not wider than the list')
+  // The rows above come into view one time, as when a user scrolls there.
+  for (let top = 500; top <= 3000; top += 500) { await scroll(top); await sleep(50) }
+  const inList = await shows()
+  assert.equal(inList.top, 3000)
+  await page.locator(`#panel .row[data-item="${inList.first}"] + .row`).click()
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
+  await page.getByRole('button', { name: 'BACK' }).click()
+  await sleep(200)
+  assert.deepEqual(await shows(), inList, 'BACK shows the same rows of a list of edges')
+  await run(`yield cam.select('/g/hub/main', { edges: ${JSON.stringify(edges.slice(0, 99))} })`)
+  await page.waitForFunction(() => window.__quiver.selection.edges.length === 99)
+  await sleep(200)
+  assert.deepEqual(await shows(), inList, 'a list of edges keeps its rows when the selection changes below them')
+  // The details of a node load again at BACK: its edges come back at the place that they had.
+  await run(`yield cam.select('/g/hub/main', { nodes: ['h'] })`)
+  await page.waitForFunction(() => document.querySelectorAll('#panel .row').length === 100)
+  for (let top = 500; top <= 1500; top += 500) { await scroll(top); await sleep(50) }
+  const inNode = await shows()
+  assert.equal(inNode.top, 1500)
+  await page.locator(`#panel .row[data-item="${inNode.first}"] + .row`).click()
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
+  await page.getByRole('button', { name: 'BACK' }).click()
+  await page.waitForFunction(() => document.querySelectorAll('#panel .row').length === 100)
+  await sleep(200)
+  assert.deepEqual(await shows(), inNode, 'BACK shows the same edges of a node')
+  // An open item that is not selected: another graph with an equal selection does not show it.
+  await scroll(0)
+  await page.locator('#panel .row[data-item="edge e000"]').click()
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
+  await page.locator('#panel .row[data-item="node n000"]').click()
+  await title('n000')
+  await run(`yield cam.go('/g/hub/main', '/g/hub2/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await title('h')
+  assert.equal(await page.getByRole('button', { name: 'BACK' }).count(), 0, 'the items that were open in another graph are gone')
+  // And a view that drops the open item does not show it: the panel returns to the last item that the view has.
+  await run(`yield cam.go('/g/hub2/main', '/g/hub/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 101)
+  await page.locator('#panel .row[data-item="edge e001"]').click()
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
+  await page.locator('#panel .row[data-item="node n001"]').click()
+  await title('n001')
+  await run(`yield* task('drop', function* () { yield view.remove('/g/hub/main', ['n001']) })`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 100)
+  await title('h')
+  assert.equal(await page.getByRole('button', { name: 'BACK' }).count(), 0)
+  assert.ok(!(await panelText(page)).includes('did not load'))
+  assert.deepEqual(await selOf(page), { nodes: ['h'], edges: [] })
   await closed(ctx)
 })
 
@@ -1089,7 +1189,7 @@ await test('a POST of a selection that fails: the page shows again the last valu
     assert.deepEqual(await selOf(page), { nodes: ['a', 'b'], edges: [] }, `${why}: the page shows the click at once`)
     await fail(held[0])
     await selIs(page, a)
-    assert.equal(await page.locator('#panel .row').count(), 0, `${why}: the panel has no list`)
+    assert.equal(await page.locator('#panel h1').textContent(), 'a', `${why}: the panel has the one item, not a list`)
     await serverIs(a)
     await page.unroute('**/selection?*')
   }
