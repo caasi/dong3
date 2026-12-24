@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
 const ops_module = await import(path.join(REPO, 'plugins/quiver/server/ops.mjs'))
-const { makeOps, parseCsv, forceLayout, some, none } = ops_module
+const { makeOps, parseCsv, forceLayout, some, none, SELECTION_MAX } = ops_module
 const { DatabaseSync } = await import('node:sqlite')
 
 function fresh() {
@@ -19,6 +19,8 @@ function fresh() {
   const s = openStore(path.join(dir, 'quiver.db'))
   const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none,
     snapshot: async (p, o = {}) => cam.open ? { kind: 'ok', path: '/tmp/x.png', width: o.px ?? 600, height: 300, box: o.box ?? { x: 0, y: 0, width: 2, height: 1 }, zoom: 300, view: 1, names: { kind: 'drawn' }, marks: 0 } : { kind: 'noPage' } }
+  cam.selection = () => [{ session: 's', view: 1, nodes: ['a'], edges: [] }]
+  cam.select = (p, sel) => { cam.selected = sel; return [{ session: 's', view: 1, ...sel }] }
   const ops = makeOps(s, cam)
   return { dir, s, ops, cam, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
@@ -470,6 +472,18 @@ test('cam.viewport is some viewport, or none when no page shows the graph', () =
   done()
 })
 
+test('cam.select sorts the ids, drops repeats and gives a missing list as empty, and refuses a selection over the limit', () => {
+  const { ops, cam, done } = fresh()
+  cam.open = 1
+  assert.deepEqual(ops['cam.select']('/g/G/main', { nodes: ['b', 'a', 'b'] }), [{ session: 's', view: 1, nodes: ['a', 'b'], edges: [] }])
+  assert.deepEqual(cam.selected, { nodes: ['a', 'b'], edges: [] })
+  const many = n => Array.from({ length: n }, (_, i) => `n${i}`)
+  ops['cam.select']('/g/G/main', { nodes: many(SELECTION_MAX - 1), edges: ['e'] })
+  assert.throws(() => ops['cam.select']('/g/G/main', { nodes: many(SELECTION_MAX), edges: ['e'] }), /at most 10000 ids/)
+  assert.throws(() => ops['cam.select']('/g/G/main', { nodes: ['x'.repeat(2 << 20)] }), /bytes as JSON/)
+  done()
+})
+
 test('no op gives a null, at any depth of its result', async () => {
   const { dir, s, ops, cam, done } = fresh()
   cam.open = 1
@@ -494,7 +508,7 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', '/g/G', ['x']); await call('g.addNodes', '/g/G', [{ id: 'z' }]); await call('g.removeNodes', '/g/G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', '/h/h'], ['g.graphs'], ['g.homs'], ['g.mapOf', '/h/h'], ['g.count', '/g/G'], ['g.nodes', '/g/G'], ['g.edges', '/g/G'], ['g.neighbors', '/g/G', 'a'], ['g.darts', '/g/G'],
-    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'],
+    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.selection', '/g/G/main'], ['cam.select', '/g/G/main', { nodes: ['a'] }],
     ['g.undo', '/g/G'], ['g.history', '/g/G'], ['g.history', '/h/h'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', '/g/G/main')

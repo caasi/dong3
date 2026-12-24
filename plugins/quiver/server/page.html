@@ -8,6 +8,10 @@
   /* The background of each panel (the HUD, the hint, the minimap): a little lighter than the page, at 85%. */
   :root { --panel: #1d1f26d9; }
   html, body { margin: 0; height: 100%; overflow: hidden; color: #cfd3da; font: 14px system-ui, sans-serif; }
+  /* A long press on a phone adds an item to the selection: it must not select the text of the page or open the
+     callout of the browser. The panel keeps text selection, so that the user can copy an id or a value. */
+  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #panel { -webkit-user-select: text; user-select: text; }
   #gl, #text { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
   #text { pointer-events: none; }
   #hud { position: fixed; left: 8px; top: 8px; padding: 4px 8px; background: var(--panel); border-radius: 2px; white-space: pre; pointer-events: none; }
@@ -24,6 +28,34 @@
   @media (prefers-reduced-motion: reduce) { #load.run, #load.done { width: 100%; transition: none; } }
   /* No border: the background covers the graph behind it, and so it shows the area that takes a click. */
   #mini { position: fixed; right: 8px; bottom: 8px; width: 180px; height: 180px; background: var(--panel); border-radius: 2px; touch-action: none; }
+  /* Its bottom edge stays above the minimap. */
+  #panel { position: fixed; right: 8px; top: 48px; width: 264px; max-height: calc(100% - 244px); box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; padding: 16px 20px; background: var(--panel); border-radius: 2px; overflow-wrap: anywhere; z-index: 1; }
+  #panel[hidden] { display: none; }
+  #panel .head { flex: none; }
+  #panel .scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; margin-right: -20px; padding-right: 20px; }
+  #panel button { font: inherit; color: #8a8d93; background: none; border: 0; padding: 0; cursor: pointer; letter-spacing: .14em; font-size: 11px; }
+  #panel .top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; min-height: 17px; }
+  /* The small title is out of the layout until it shows: Safari does not draw a line that changes from visibility: hidden
+     to visible through a class of the panel. The row has the height of the line, so the parts below do not move. */
+  #panel .mini { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 1.35; display: none; }
+  #panel.past .mini { display: block; }
+  #panel .top button:last-child { margin-left: auto; }
+  #panel .top:last-child { padding-bottom: 8px; }
+  #panel .tag, #panel .sec { font-size: 11px; letter-spacing: .14em; color: #8a8d93; }
+  #panel .sec { margin-bottom: 6px; }
+  #panel h1 { margin: 6px 0 2px; font-size: 22px; line-height: 1.35; /* LINE of past() */ font-weight: 500; letter-spacing: .04em; }
+  #panel .id { font: 11px ui-monospace, monospace; color: #8a8d93; }
+  #panel .rule { height: 1px; background: #cfd3da1a; margin: 14px 0 10px; }
+  #panel dl { display: grid; grid-template-columns: minmax(0, 5.5em) minmax(0, 1fr); gap: 5px 12px; margin: 0; }
+  #panel dt { color: #8a8d93; } #panel dd { margin: 0; }
+  #panel .edge { display: flex; gap: 8px; padding: 3px 0; } #panel .edge i { font-style: normal; color: #8a8d93; }
+  /* The browser skips the layout of a row that is out of sight: a list of 10,000 rows is drawn at each click. */
+  #panel .row { content-visibility: auto; contain-intrinsic-size: auto 26px; display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 0; text-align: left; color: #cfd3da; font-size: 14px; letter-spacing: normal; }
+  #panel .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #84b9cb; }
+  /* A narrow or a short screen: the panel is at the bottom, so that the graph above it stays visible, and so that a
+     short window (a phone in landscape) does not get the few px that are left above the minimap. */
+  /* The minimap is under the panel there, and it would show through it. */
+  @media (max-width: 600px), (max-height: 500px) { #panel { left: 0; right: 0; top: auto; bottom: 0; width: auto; max-height: 45%; } body:has(#panel:not([hidden])) #mini { display: none; } }
 </style>
 </head>
 <body>
@@ -31,6 +63,7 @@
 <canvas id="text"></canvas>
 <canvas id="mini"></canvas>
 <div id="hint" role="status" hidden></div>
+<aside id="panel" aria-label="Selection" hidden></aside>
 <div id="load" role="progressbar" aria-label="Loading the view" hidden></div>
 <div id="hud"><span id="warn" role="img" aria-label="This view does not match its graph. Ask the agent for the details." hidden>!</span><span id="hudText">quiver: {{GRAPH}}</span></div>
 <script>
@@ -54,6 +87,9 @@ const segOf = p => `${p.graph}/${p.name == null ? '' : `${p.name}/`}:${p.view}`
 const pathOf = p => `${ROOT}/g/${segOf(p)}`
 const here = () => placeOf(location.pathname)
 const api = sub => `${pathOf(here())}/${sub}${q}`
+// The id of this web session (quiver.mjs, Selection): sessionStorage keeps it for this tab after a reload and after Back.
+const SESSION = sessionStorage.getItem('quiver-session') ?? crypto.randomUUID()
+sessionStorage.setItem('quiver-session', SESSION)
 let newest, es = null, unread = null  // newest: undefined before the first at. unread: the view whose data did not load
 const title = () => { const p = here(); return p.name == null ? `${p.graph} / view ${p.view}` : `${p.graph} / ${p.name} (view ${p.view})` }
 const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hudText'), warnEl = document.getElementById('warn')
@@ -90,6 +126,9 @@ const ARROW = 10, ARROW_WIDE = 0.8
 // and width MARK_W across the line between them. HALO: the width of the line in the background color around a
 // label, and what it adds to the mark.
 const MIN_EDGE = 6, MARK = 8, MARK_W = 2, HALO = 3
+// The shapes of the nodes, for DISC_VS, the point pass and the hit test. A disc has a radius of DISC_MIN CSS px or more. A
+// point of more than ROUND_PX device px is round, and a smaller one is a square.
+const DISC_MIN = 1, ROUND_PX = 3
 // The labels on the canvas. LABEL_HALF is half the height of a label with its halo: a title goes out past a stroke by it.
 const LABEL_PX = 14, LABEL_HALF = LABEL_PX / 2 + HALO / 2
 // Caps, as parts of the free span on the screen between the two rims of an edge: each gap, and the whole spread
@@ -123,6 +162,8 @@ function loopFar(r, w, directed) { const reach = loopReachPx(r, w); return r + r
 // The length of the head of a directed edge, for a free span and the width of its stroke on the screen.
 function headPx(free, w) { const s = arrowPx(free); return s > 0 ? Math.max(s, w) + w : 0 }
 function edgeHidden(drawn) { return drawn < MIN_EDGE }
+// tan3 of CURVE_GLSL.
+function tan(p, t) { const u = 1 - t; return [0, 1].map(j => 3 * u * u * (p[1][j] - p[0][j]) + 6 * u * t * (p[2][j] - p[1][j]) + 3 * t * t * (p[3][j] - p[2][j])) }
 function bez(p, t) { const u = 1 - t, w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t]; return [0, 1].map(j => p.reduce((s, q, i) => s + w[i] * q[j], 0)) }
 // The curve of an edge between two nodes, as CURVE_VS draws it, in px: its points p, the cut t0 and t1 a gap off
 // each rim, and whether its drawn part is too short to show. A, B: the centers; ra, rb: the radii on the screen;
@@ -155,7 +196,7 @@ function markAt(A, B, ra, rb) {
 const DISC_VS = `#version 300 es
 layout(location=0) in vec2 corner; layout(location=1) in vec3 c; layout(location=2) in vec4 col;
 uniform vec2 scale, off, px; uniform float k, dpr; out vec4 vc; out vec2 uv;
-void main(){ float r = max(c.z * k, dpr); gl_Position = vec4(c.xy * scale + off + corner * r * px, 0., 1.); vc = col; uv = corner; }`
+void main(){ float r = max(c.z * k, ${DISC_MIN.toFixed(2)} * dpr); gl_Position = vec4(c.xy * scale + off + corner * r * px, 0., 1.); vc = col; uv = corner; }`
 const DISC_FS = `#version 300 es
 precision mediump float; in vec4 vc; in vec2 uv; out vec4 o;
 void main(){ if (dot(uv, uv) > 1.) discard; o = vc; }`
@@ -272,6 +313,79 @@ void main(){
 const CURVE_FS = `#version 300 es
 precision mediump float; in vec4 vc; out vec4 o;
 void main(){ o = vc; }`
+// A selected plain line: from rim to rim, and to the base of its head when it is directed, 1 CSS px wide, from the color
+// of its src to the color of its tgt. It is not the GL line of the scene: that line goes from center to center, and the
+// selection is above the nodes, so it would cross the discs of the two ends. When less than 1 CSS px is left from rim to
+// rim, the mask can miss that part, and the edge has no band: the line then goes from center to center.
+// Known limit: two nodes at one position give a line of no length, and it has no drawing and no band.
+const LINE_VS = `#version 300 es
+layout(location=0) in vec2 ts; layout(location=1) in vec4 ab; layout(location=2) in vec4 colA; layout(location=5) in vec4 colB; layout(location=7) in vec2 arrow;
+out vec4 vc;
+${CURVE_GLSL}
+void main(){
+  Curve c = curveOf(ab, vec4(0., 1., 0., -1.), vec2(-1.), 0., arrow.x, 0.);
+  vec2 d = c.b - c.a; float len = length(d);
+  if (len <= 0.) { gl_Position = vec4(2., 2., 2., 1.); return; }
+  bool tiny = len <= 2. * pr + dpr;
+  vec2 u = d / len, from = tiny ? c.a : c.a + u * pr, to = tiny ? c.b : c.head.x > 0. ? bez(c.a, c.p1, c.p2, c.b, c.tb) : c.b - u * pr;
+  gl_Position = vec4((mix(from, to, ts.x) + vec2(-u.y, u.x) * dpr * .5 * ts.y) * px, 0., 1.); vc = mix(colA, colB, ts.x); }`
+// A selected node, a disc or a point (radius -1), as a polygon: NODE_FAN. DISC_FS and FS cut a circle out of a quad at the
+// center of each pixel, so the rim has steps of 1 px, and a band made from it would have the same steps. The edge of a
+// polygon is smooth, because the canvas and the mask have samples.
+const NODE_VS = `#version 300 es
+layout(location=0) in vec2 corner; layout(location=1) in vec3 c; layout(location=2) in vec4 col;
+uniform vec2 scale, off, px; uniform float k, dpr, pr; out vec4 vc;
+void main(){ float r = c.z < 0. ? pr : max(c.z * k, ${DISC_MIN.toFixed(2)} * dpr); gl_Position = vec4(c.xy * scale + off + corner * r * px, 0., 1.); vc = col; }`
+// The corners of a polygon of 64 sides in the unit circle, as a strip: from side to side, bottom to top. With 64 sides, the
+// polygon of a radius of 400 px is less than 0.5 px inside the circle.
+const NODE_FAN = Array.from({ length: 65 }, (_, i) => (i % 2 ? 1 : -1) * i * Math.PI / 64).flatMap(a => [Math.sin(a), -Math.cos(a)])
+const SCREEN_VS = `#version 300 es
+out vec2 uv;
+void main(){ vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1.; gl_Position = vec4(p, 0., 1.); uv = p * .5 + .5; }`
+const FILL_FS = `#version 300 es
+precision mediump float; uniform vec4 color; out vec4 o;
+void main(){ o = color; }`
+// The band around the union of the selected items: BAND_GAP from the item, then BAND wide, in CSS px.
+const BAND_GAP = 3, BAND = 2
+// The distance field has one px for each CSS px. REACH: how far a pixel looks for an item, which is the outer side of the
+// band and 1 px for its soft edge. FAR: the distance of a pixel that finds none.
+const REACH = BAND_GAP + BAND + 1, FAR = REACH + 1
+// MASK_SCALE: px of the mask along a side of a px of the field. SPAN_FS reads their mean, in one read at the corner that
+// the four px share. With 1, the 4 samples of a px give the band steps that show at a dpr of 3.
+const MASK_SCALE = 2
+// The exact distance to the nearest pixel that an item covers, in two passes: SPAN_FS looks along the row, and DIST_FS
+// takes the minimum over the rows. free: the part of a pixel that no item covers. An item that covers a part of a pixel
+// starts that much farther away, so the band of a sloped line has no steps.
+// SPAN_FS gives the distance in the row in r (in 1/255), and free of the pixel that it found in g.
+const SPAN_FS = `#version 300 es
+precision highp float; uniform sampler2D src; out vec4 o;
+void main(){
+  vec2 size = vec2(textureSize(src, 0)) / ${MASK_SCALE.toFixed(2)}; float best = ${FAR.toFixed(2)}, dx = best, free = 1.;
+  for (int i = -${REACH}; i <= ${REACH}; i++) {
+    vec2 at = gl_FragCoord.xy + vec2(i, 0);
+    if (at.x < 0. || at.x > size.x) continue;
+    float f = texture(src, at / size).r, d = abs(float(i)) + f;
+    if (f < 1. && d < best) { best = d; dx = abs(float(i)); free = f; }
+  }
+  o = vec4(dx / 255., free, 0., 1.); }`
+// The distance to the rim of the nearest item, as a part of FAR.
+const DIST_FS = `#version 300 es
+precision highp float; uniform sampler2D src; out vec4 o;
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy); int last = textureSize(src, 0).y - 1; float best = ${FAR.toFixed(2)};
+  for (int i = -${REACH}; i <= ${REACH}; i++) {
+    if (p.y + i < 0 || p.y + i > last) continue;
+    vec2 s = texelFetch(src, ivec2(p.x, p.y + i), 0).rg;
+    if (s.g < 1.) best = min(best, length(vec2(s.r * 255., i)) + s.g - .5);
+  }
+  o = vec4(best / ${FAR.toFixed(2)}, 0., 0., 1.); }`
+// dpr: the soft edge of the band is 1 device px.
+const BAND_FS = `#version 300 es
+precision highp float; in vec2 uv; uniform sampler2D src; uniform vec4 color; uniform float dpr; out vec4 o;
+void main(){
+  float d = texture(src, uv).r * ${FAR.toFixed(2)};
+  vec2 edge = clamp(vec2(d - ${BAND_GAP.toFixed(2)}, ${(BAND_GAP + BAND).toFixed(2)} - d) * dpr + .5, 0., 1.);
+  o = vec4(color.rgb, color.a * edge.x * edge.y); }`
 function shader(type, src) {
   const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s)
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s))
@@ -286,6 +400,8 @@ let AP, AU, arrowVao, headAb, headCol, headVao
 // The marks that the tick buffers hold, the hide flag of each curve, and the zoom, the dpr and the graph that they were
 // made for (see marks).
 let marked = null
+// chosen: the selection, the graph and the marks that the buffers of parts were filled for.
+let parts, FILL, SPAN, DIST, BAND_PASS, emptyVao, field, chosen
 function program(vs, fs, names) {
   const p = gl.createProgram()
   gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p)
@@ -295,6 +411,52 @@ function program(vs, fs, names) {
 function perInstance(loc, buf, size, type = gl.FLOAT) {
   gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc)
   gl.vertexAttribPointer(loc, size, type, type !== gl.FLOAT, 0, 0); gl.vertexAttribDivisor(loc, 1)
+}
+// A draw of instances of one shape: its program, its vertex array, one buffer for each attribute, [location, size, type],
+// and the number of instances. The heads share the buffers of their strokes: buffers.
+function part([p, u], corners, attributes, buffers = attributes.map(() => gl.createBuffer())) {
+  const va = gl.createVertexArray()
+  gl.bindVertexArray(va); quad(corners)
+  attributes.forEach(([loc, size, type], i) => perInstance(loc, buffers[i], size, type))
+  gl.bindVertexArray(null)
+  return { p, u, va, vertices: corners.length / 2, buffers, count: 0 }
+}
+function fillPart(to, count, arrays) {
+  to.count = count
+  arrays.forEach((a, i) => { gl.bindBuffer(gl.ARRAY_BUFFER, to.buffers[i]); gl.bufferData(gl.ARRAY_BUFFER, a, gl.DYNAMIC_DRAW) })
+}
+function quad(corners) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners), gl.STATIC_DRAW)
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+}
+// The targets of the distance field: the mask, with samples for soft edges, its copy as a texture (cover), and the result
+// of each pass (span, dist). sizeField gives them their size.
+function makeField() {
+  const target = format => {
+    const tex = gl.createTexture(), fb = gl.createFramebuffer()
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR)
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+    return { tex, fb, format }
+  }
+  const samples = gl.createRenderbuffer(), mask = gl.createFramebuffer()
+  gl.bindRenderbuffer(gl.RENDERBUFFER, samples)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, mask); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, samples)
+  const made = { w: 0, h: 0, samples, mask, cover: target(gl.R8), span: target(gl.RG8), dist: target(gl.R8) }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  return made
+}
+// WebGL2 promises 4 samples for R8.
+const MASK_SAMPLES = 4
+function sizeField(w, h) {
+  if (field.w === w && field.h === h) return
+  field.w = w; field.h = h
+  gl.bindRenderbuffer(gl.RENDERBUFFER, field.samples); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, MASK_SAMPLES, gl.R8, w * MASK_SCALE, h * MASK_SCALE)
+  for (const [{ tex, format }, scale] of [[field.cover, MASK_SCALE], [field.span, 1], [field.dist, 1]]) {
+    gl.bindTexture(gl.TEXTURE_2D, tex)
+    gl.texImage2D(gl.TEXTURE_2D, 0, format, w * scale, h * scale, 0, format === gl.R8 ? gl.RED : gl.RG, gl.UNSIGNED_BYTE, null)
+  }
 }
 function setupGL() {
   ;[P, U] = program(VS, FS, ['scale', 'off', 'size', 'round', 'alpha'])
@@ -310,9 +472,9 @@ function setupGL() {
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
   gl.bindVertexArray(null)
   // The corners of a quad as a strip, (-1, -1) to (1, 1), for a disc; for a curve, [t, side] at STEPS + 1 points along it.
-  const quad = (corners) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corners), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0) }
+  const corners = [-1, -1, 1, -1, -1, 1, 1, 1]
   discBuf = gl.createBuffer(); discCol = gl.createBuffer(); discVao = gl.createVertexArray()
-  gl.bindVertexArray(discVao); quad([-1, -1, 1, -1, -1, 1, 1, 1]); perInstance(1, discBuf, 3); perInstance(2, discCol, 4, gl.UNSIGNED_BYTE)
+  gl.bindVertexArray(discVao); quad(corners); perInstance(1, discBuf, 3); perInstance(2, discCol, 4, gl.UNSIGNED_BYTE)
   curveBuf = gl.createBuffer(); curveShape = gl.createBuffer(); curveR = gl.createBuffer(); curveW = gl.createBuffer(); curveCol = gl.createBuffer(); curveHide = gl.createBuffer(); curveArrow = gl.createBuffer(); curveVao = gl.createVertexArray()
   const strip = []; for (let i = 0; i <= STEPS; i++) strip.push(i / STEPS, -1, i / STEPS, 1)
   const curves = () => { perInstance(1, curveBuf, 4); perInstance(2, curveShape, 4); perInstance(3, curveR, 2); perInstance(4, curveW, 1); perInstance(5, curveCol, 4, gl.UNSIGNED_BYTE); perInstance(6, curveHide, 1); perInstance(7, curveArrow, 2) }
@@ -323,13 +485,26 @@ function setupGL() {
   headAb = gl.createBuffer(); headCol = gl.createBuffer(); headVao = gl.createVertexArray()
   gl.bindVertexArray(headVao); quad(head); perInstance(1, headAb, 4); perInstance(5, headCol, 4, gl.UNSIGNED_BYTE)
   // The head of a plain GL line: an edge alone (slot 0 of 1, no room, not a loop) between two points (rr -1), with no
-  // width, not hidden, directed. headVao has no array for these attributes, so it reads these constants. The values
-  // belong to the context, not to headVao: each other vertex array has an array for each attribute that its program reads.
+  // width, not hidden, directed. headVao and lineHeads have no array for these attributes (lineHeads has one for arrow),
+  // so they read these constants. The values belong to the context, not to a vertex array: each other vertex array has an
+  // array for each attribute that its program reads.
   gl.vertexAttrib4f(2, 0, 1, 0, -1); gl.vertexAttrib2f(3, -1, -1); gl.vertexAttrib1f(4, 0); gl.vertexAttrib1f(6, 0); gl.vertexAttrib2f(7, 1, 0)
   tickAb = gl.createBuffer(); tickR = gl.createBuffer(); tickCol = gl.createBuffer(); tickVao = gl.createVertexArray()
-  gl.bindVertexArray(tickVao); quad([-1, -1, 1, -1, -1, 1, 1, 1]); perInstance(1, tickAb, 4); perInstance(2, tickR, 2); perInstance(3, tickCol, 4, gl.UNSIGNED_BYTE)
+  gl.bindVertexArray(tickVao); quad(corners); perInstance(1, tickAb, 4); perInstance(2, tickR, 2); perInstance(3, tickCol, 4, gl.UNSIGNED_BYTE)
   gl.bindVertexArray(null)
   marked = null
+  // The selected items. The order of the attributes is the order of the arrays in fillParts.
+  const F = gl.FLOAT, B = gl.UNSIGNED_BYTE, line = [[1, 4, F], [5, 4, B], [7, 2, F]], curve = [[1, 4, F], [2, 4, F], [3, 2, F], [4, 1, F], [5, 4, B], [7, 2, F], [6, 1, F]]
+  const lines = part(program(LINE_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr']), [0, -1, 0, 1, 1, -1, 1, 1], [...line, [2, 4, B]])
+  const strokes = part([CP, CU], strip, curve)
+  parts = {
+    lines, lineHeads: part([AP, AU], head, line, lines.buffers), curves: strokes, curveHeads: part([AP, AU], head, curve, strokes.buffers),
+    nodes: part(program(NODE_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr']), NODE_FAN, [[1, 3, F], [2, 4, B]]), ticks: part([TP, TU], corners, [[1, 4, F], [2, 2, F], [3, 4, B]]),
+  }
+  FILL = program(SCREEN_VS, FILL_FS, ['color']); SPAN = program(SCREEN_VS, SPAN_FS, []); DIST = program(SCREEN_VS, DIST_FS, [])
+  BAND_PASS = program(SCREEN_VS, BAND_FS, ['color', 'dpr'])
+  emptyVao = gl.createVertexArray(); field = makeField()
+  chosen = { sel: null, G: null, marked: null }
 }
 setupGL()
 // Without preventDefault the browser never gives the context back.
@@ -338,7 +513,7 @@ cv.addEventListener('webglcontextlost', e => e.preventDefault())
 cv.addEventListener('webglcontextrestored', () => { setupGL(); drawnAt = null; show() })
 
 // --- the graph
-let G = { ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, heads: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
+let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, heads: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
 // The shape of each edge, from its two ends and its width in world units [[a, b, width]] (node indexes, below
 // nodes): [slot, room of the widths before it in world units, the number of edges that share its two ends]. The
 // edges between two nodes, in both directions, are one group, side by side: each takes its width and one step
@@ -417,6 +592,7 @@ function hex(c) {
   const n = h.length === 8 ? h : h + 'ff'
   return [0, 2, 4, 6].map(i => parseInt(n.slice(i, i + 2), 16))
 }
+const rgba = c => hex(c).map(b => b / 255)
 const palette = new Map()
 function colorOf(label) {
   if (!palette.has(label)) {
@@ -438,6 +614,10 @@ const fitNext = () => !hasFit || !G.ids.length
 let loads = 0
 // drawnAt: the place whose answer is drawn, its view or the empty page of a load that failed. A fly to a node waits for it.
 let drawnAt = null
+// A move changes the URL at once, and the drawing follows with its data. An id of the old drawing is not an id of the view of
+// the URL, so the drawing takes no click and shows no hand cursor until the two agree. The empty page of a load that failed
+// takes none either: a click on nothing there ends a selection whose items are not drawn.
+const takesClick = () => drawnAt !== null && segOf(drawnAt) === segOf(here()) && unread === null
 // The page keeps the drawing before it until the answer comes, so it does not flash empty at each move, and a fly that plays goes
 // on over it. The bar at the top says that the drawing is not the view of the URL yet.
 const loadEl = document.getElementById('load')
@@ -459,7 +639,9 @@ function loadEnds(n) {
 }
 async function show() {
   const n = ++loads, p = here()
-  document.title = `quiver: ${p.graph}`
+  const name = `quiver: ${p.graph}`
+  if (document.title !== name) document.title = name
+  cv.style.cursor = ''
   loadStarts()
   let d = null
   try { const r = await fetch(`${pathOf(p)}/data${q}`); if (r.ok) d = await r.json() } catch {}
@@ -470,13 +652,14 @@ async function show() {
   // A view that does not load leaves an empty page, not the view before it: the page shows only the view of its URL.
   if (d) { warn(d.warnings); draw(d, fitNext()) } else { warn(); draw({ nodes: [], edges: [] }, false) }
   drawnAt = p
+  renderPanel()
   nextFly()
   if (held) answer(held)
 }
 // The warnings of the drawn view: the view does not match its graph (store.mjs, mismatch), and the page draws what
 // it can. The screen shows only a "!": the agent has the details in the result of its run, and DevTools has them here.
 function warn(list = []) {
-  warnEl.hidden = !list.length
+  if (warnEl.hidden !== !list.length) warnEl.hidden = !list.length
   for (const w of list) console.warn(`quiver: ${w}`)
 }
 function draw(d, fit) {
@@ -507,6 +690,12 @@ function draw(d, fit) {
   const shape = bends(ends.map(([a, b], i) => [a, b, Math.max(0, looks[i].get('width') ?? 0)]), n)
   // The free angles of the loops need all edges of each node: skip that work in a view with no loop.
   const loops = ends.some(([a, b]) => a === b) ? loopAngles(ends, x, y) : null, spreads = loops ? loopSpreads(ends, x, y, loops) : null
+  // ci: the index of its curve, or -1 for a plain line.
+  const hit = {
+    ends: ends.map(([a, b]) => [a, b]), shape, x, y, radius, loops: loops ?? new Array(ends.length).fill(-1), spreads: spreads ?? new Array(ends.length).fill(0),
+    ci: new Int32Array(ends.length).fill(-1), width: looks.map(l => Math.max(0, l.get('width') ?? 0)), directed: ends.map(e => e[5] === 'directed'),
+    id: ends.map(e => e[3]), title: ends.map((e, i) => looks[i].get('title') ?? e[2] ?? e[3]),
+  }
   const idx = new Uint32Array(ends.length * 2), curve = [], curveS = [], curveRs = [], curveWs = [], curveC = [], curveA = [], titles = []; let m = 0
   // The heads of the lines, in typed arrays as idx: a large view has one for each directed line.
   const headAbs = new Float32Array(ends.length * 4), headC = new Uint8Array(ends.length * 4); let heads = 0
@@ -526,11 +715,12 @@ function draw(d, fit) {
     const c = l.has('color') ? hex(l.get('color')) : plain(a)
     curveC.push(...c)
     const ci = curveWs.length - 1
-    if (l.has('title')) titles.push([a, b, slot, n, room, loop, curveWs.at(-1), l.get('title'), ci, directed])
+    hit.ci[i] = ci
+    if (l.has('title')) titles.push([a, b, slot, n, room, loop, curveWs.at(-1), l.get('title'), ci, directed, i])
     if (a === b) return
     const lo = Math.min(a, b), hi = Math.max(a, b), key = `${lo} ${hi}`
     let pair = pairs.get(key); if (!pair) pairs.set(key, pair = { a: lo, b: hi, color: plain(lo), links: [] })
-    pair.links.push({ a, b, slot, n, room, color: c, look: l, ci })
+    pair.links.push({ a, b, i, slot, n, room, color: c, look: l, ci })
   })
   gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW)
@@ -553,7 +743,7 @@ function draw(d, fit) {
     b[0] = Math.min(b[0], x[i] - r); b[1] = Math.min(b[1], y[i] - r); b[2] = Math.max(b[2], x[i] + r); b[3] = Math.max(b[3], y[i] + r)
   }
   if (!n) b = [-1, -1, 1, 1]
-  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: m / 2 + curveWs.length, lines: m / 2, heads, points: np, discs: disc.length / 3, curves: curveWs.length, bounds: b, placed }
+  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: m / 2 + curveWs.length, lines: m / 2, heads, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, placed, hit }
   resetMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
@@ -600,49 +790,397 @@ function frame(t) {
     cam.k = Math.exp(Math.log(flying.from.k) + (Math.log(flying.to.k) - Math.log(flying.from.k)) * e)
     if (u < 1) dirty(); else { flying = null; moved(); nextFly() }
   }
-  paint(live(), false)
+  paintWindow()
   drawViewRect()
   frames++
   if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
-  hudEl.textContent = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+  const said = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+  // paint runs for each frame: the bar gets a new text node only when its text changes.
+  if (hudEl.textContent !== said) hudEl.textContent = said
+}
+// The camera of v and the sizes on its screen, for a program of the scene. A uniform that the program does not have is
+// ignored.
+function useCamera(v, p, u) {
+  const sx = 2 * v.k / v.w, sy = 2 * v.k / v.h
+  gl.useProgram(p); gl.uniform2f(u.scale, sx, sy); gl.uniform2f(u.off, -v.x * sx, -v.y * sy)
+  gl.uniform2f(u.px, 2 / Math.round(v.w * v.dpr), 2 / Math.round(v.h * v.dpr)); gl.uniform1f(u.k, v.k * v.dpr)
+  gl.uniform1f(u.dpr, v.dpr); gl.uniform1f(u.pr, pointSize(v.k) * v.dpr / 2)
+}
+function drawInstances(v, p, u, va, vertices, count) {
+  if (!count) return
+  useCamera(v, p, u)
+  gl.bindVertexArray(va); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, vertices, count)
+}
+// halo: 0 for the marks in their own colors, or what a halo in the background color adds to their size, in CSS px.
+function drawTicks(v, va, count, halo) {
+  gl.useProgram(TP); gl.uniform1f(TU.grow, halo * v.dpr); gl.uniform4f(TU.over, ...(halo ? rgba(BG) : [0, 0, 0, 0]))
+  drawInstances(v, TP, TU, va, 4, count)
 }
 // One draw of the view for v, on the GL canvas and the text canvas: both get the size of v. fresh: marks() does not
-// keep the result of an older zoom. The result is that of drawLabels.
-function paint(v, fresh) {
+// keep the result of an older zoom. The result is that of drawLabels. picked: the selection that the names show.
+function paint(v, fresh, picked) {
   const { dpr } = v, W = Math.round(v.w * dpr), H = Math.round(v.h * dpr)
   for (const c of [cv, tc]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H }
-  gl.viewport(0, 0, W, H); gl.clearColor(...hex(BG).map(c => c / 255)); gl.clear(gl.COLOR_BUFFER_BIT)
-  const sx = 2 * v.k / v.w, sy = 2 * v.k / v.h
+  gl.viewport(0, 0, W, H); gl.clearColor(...rgba(BG)); gl.clear(gl.COLOR_BUFFER_BIT)
   // In order: lines, curves, the heads of the arrows, discs, points, marks. A disc can be large, so a point on top of
   // it stays visible, and a mark goes on top of the discs that overlap.
   const size = pointSize(v.k) * dpr
-  const quads = (p, u, va, vertices, count) => {
-    if (!count) return
-    gl.useProgram(p); gl.uniform2f(u.scale, sx, sy); gl.uniform2f(u.off, -v.x * sx, -v.y * sy)
-    gl.uniform2f(u.px, 2 / W, 2 / H); gl.uniform1f(u.k, v.k * dpr)
-    gl.uniform1f(u.dpr, dpr); if (u.pr) gl.uniform1f(u.pr, size / 2)
-    gl.bindVertexArray(va); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, vertices, count)
-  }
-  gl.useProgram(P); gl.uniform2f(U.scale, sx, sy); gl.uniform2f(U.off, -v.x * sx, -v.y * sy)
+  useCamera(v, P, U)
   gl.bindVertexArray(vao)
   gl.uniform1i(U.round, 0); gl.uniform1f(U.alpha, lineAlpha(G.edges)); gl.uniform1f(U.size, 1)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.drawElements(gl.LINES, G.lines * 2, gl.UNSIGNED_INT, 0)
   // marks() fills the hide flags that the curve pass reads, so it runs first.
   const ticks = marks(v, fresh)
-  quads(CP, CU, curveVao, 2 * (STEPS + 1), G.curves)
+  drawInstances(v, CP, CU, curveVao, 2 * (STEPS + 1), G.curves)
   // A strip of 3 vertices is one triangle: the head of each curved edge, then the head of each directed line.
-  quads(AP, AU, arrowVao, 3, G.curves)
-  quads(AP, AU, headVao, 3, G.heads)
-  quads(DP, DU, discVao, 4, G.discs)
-  gl.useProgram(P); gl.bindVertexArray(vao)
-  gl.uniform1i(U.round, size > 3 ? 1 : 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.size, size)
+  drawInstances(v, AP, AU, arrowVao, 3, G.curves)
+  drawInstances(v, AP, AU, headVao, 3, G.heads)
+  drawInstances(v, DP, DU, discVao, 4, G.discs)
+  useCamera(v, P, U); gl.bindVertexArray(vao)
+  gl.uniform1i(U.round, size > ROUND_PX ? 1 : 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.size, size)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ptBuf); gl.drawElements(gl.POINTS, G.points, gl.UNSIGNED_INT, 0)
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
-  // Each mark twice: wider in the background color (its halo), then in its own color.
-  gl.useProgram(TP); gl.uniform1f(TU.grow, HALO * dpr); gl.uniform4f(TU.over, ...hex(BG).map(c => c / 255)); quads(TP, TU, tickVao, 4, ticks)
-  gl.useProgram(TP); gl.uniform1f(TU.grow, 0); gl.uniform4f(TU.over, 0, 0, 0, 0); quads(TP, TU, tickVao, 4, ticks)
+  drawTicks(v, tickVao, ticks, HALO)
+  drawTicks(v, tickVao, ticks, 0)
   gl.bindVertexArray(null)
-  return { names: drawLabels(v), marks: ticks }
+  return { names: drawLabels(v, picked), marks: ticks }
+}
+
+// A picture for the agent (snapshot) has no
+// selection, so that each page of a view gives the same picture.
+function paintWindow() {
+  const v = live()
+  paint(v, false, sel)
+  drawSelection(v)
+}
+
+// A scene is G.hit: the edges of
+// the view as draw() got them, and what draw() computed for each.
+// The control points of edge i in CSS px with y up (curveOf of CURVE_GLSL: change both), and the part t0 to t1 of
+// the curve that shows. A plain line has two points. tip: the tip of the head of a directed loop, past the curve.
+function edgeCurve(scene, v, i) {
+  const [a, b] = scene.ends[i], ci = scene.ci[i]
+  const up = j => { const [x, y] = screenOf(v, scene.x[j], scene.y[j]); return [x, -y] }
+  const A = up(a), B = up(b)
+  if (ci < 0) return { p: [A, B], t0: 0, t1: 1, tip: [] }
+  const rimAt = j => scene.radius[j] < 0 ? pointSize(v.k) / 2 : scene.radius[j] * v.k
+  const [slot, room, n] = scene.shape[i], ra = rimAt(a), loop = scene.loops[i]
+  if (loop < 0) {
+    const { p, t0, t1 } = trimmed(A, B, ra, rimAt(b), slot, n, room * v.k)
+    return { p, t0, t1, tip: [] }
+  }
+  const wpx = Math.max(scene.width[i] * v.k, 1), spread = scene.spreads[i], cut = ra + GAP, reach = loopReachPx(ra, wpx)
+  const head = scene.directed[i] ? headPx(2 * reach, wpx) : 0
+  const arm = ((ra + reach + LOOP_HEAD * head) / Math.cos(spread) - 0.25 * cut - 0.125 * head) / 0.75
+  const at = (d, angle) => [A[0] + d * Math.cos(angle), A[1] + d * Math.sin(angle)]
+  const tip = at(cut, loop + spread), end = at(cut + head, loop + spread)
+  return { p: [at(cut, loop - spread), at(arm, loop - spread), at(arm, loop + spread), end], t0: 0, t1: 1, tip: [tip] }
+}
+// The corners of the head of edge i as ARROW_VS draws it, with y up, or [] with no head. curve: of edgeCurve. It is
+// not a part of edgeCurve: the hit test reads each edge, and only an edge near the point pays for its head.
+function edgeHead(scene, v, i, curve) {
+  if (!scene.directed[i]) return []
+  const [a, b] = scene.ends[i], wpx = Math.max(scene.width[i] * v.k, 1), A = curve.p[0], B = curve.p[curve.p.length - 1]
+  if (scene.loops[i] >= 0) {
+    // The curve of a directed loop ends at the base of its head.
+    const [tip] = curve.tip, long = Math.hypot(tip[0] - B[0], tip[1] - B[1])
+    return long > 0 ? headCorners(curve.p, 1, tip, long, wpx) : []
+  }
+  const rimAt = j => scene.radius[j] < 0 ? pointSize(v.k) / 2 : scene.radius[j] * v.k
+  const ra = rimAt(a), rb = rimAt(b), long = headPx(Math.max(0, Math.hypot(B[0] - A[0], B[1] - A[1]) - ra - rb), wpx)
+  if (!(long > 0)) return []
+  // A plain line goes from center to center, but its head comes from the same math as that of a curve.
+  const [slot, room, n] = scene.shape[i], { p, t0, t1 } = trimmed(A, B, ra, rb, slot, n, room * v.k)
+  return headCorners(p, Math.max(t0, t1 - long / Math.max(Math.hypot(...tan(p, t1)), 1e-3)), bez(p, t1), long, wpx)
+}
+function headCorners(p, tb, tip, long, wpx) {
+  const [x, y] = bez(p, tb), [dx, dy] = tan(p, tb), len = Math.hypot(dx, dy)
+  const [ux, uy] = len > 0 ? [dx / len, dy / len] : [1, 0], half = (ARROW_WIDE * (long - wpx) + wpx) / 2
+  return [[x - uy * half, y + ux * half], [x + uy * half, y - ux * half], tip]
+}
+function inTriangle(x, y, [a, b, c]) {
+  const side = ([px, py], [qx, qy]) => (qx - px) * (y - py) - (qy - py) * (x - px)
+  const s = [side(a, b), side(b, c), side(c, a)]
+  return s.every(d => d >= 0) || s.every(d => d <= 0)
+}
+// y down, unlike edgeCurve.
+function edgeLine(curve) {
+  const { p, t0, t1, tip } = curve, pts = []
+  if (p.length === 2) pts.push(p[0], p[1])
+  else for (let s = 0; s <= STEPS; s++) pts.push(bez(p, t0 + (t1 - t0) * s / STEPS))
+  return pts.concat(tip).map(([x, y]) => [x, -y])
+}
+function segDist(x, y, [ax, ay], [bx, by]) {
+  const dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy
+  const t = l > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l)) : 0
+  return Math.hypot(x - ax - t * dx, y - ay - t * dy)
+}
+// The hit area of an item is max(its size as shown, a minimum), in CSS px. A node takes a point up to NODE_HIT from
+// its center (a target of 44 px), an edge up to EDGE_HIT from its curve (a band of 24 px).
+const NODE_HIT = 22, EDGE_HIT = 12
+// The item at the point (x, y) of the screen. An item whose drawn shape holds the point wins over an item that holds
+// it only in its minimum area: else a small node takes clicks that are inside a large disc. At each of the two levels a
+// node wins over an edge, and between two of one kind the nearest wins.
+// hide, list: the hide flag of each curve and the marks (marks). A hidden edge takes no click on its line: its mark takes
+// it. A mark counts as an edge: its drawn shape is the tick, and a hit on it gives all the hidden edges of the mark.
+function hitTest(scene, v, hide, x, y, list = []) {
+  // rank: 0 a node in its shape, 1 an edge in its shape, 2 a node in its minimum area, 3 an edge in its minimum area.
+  let rank = 4, best = Infinity, hit = { kind: 'none' }
+  const offer = (r, d, found) => { if (r < rank || (r === rank && d < best)) { rank = r; best = d; hit = found } }
+  const rimOf = i => scene.radius[i] < 0 ? pointSize(v.k) / 2 : scene.radius[i] * v.k
+  for (let i = 0; i < scene.x.length; i++) {
+    const [sx, sy] = screenOf(v, scene.x[i], scene.y[i]), d = Math.hypot(sx - x, sy - y)
+    // The radius as drawn. rimOf has no DISC_MIN: it is where an edge and a mark take the node to end, as in the shaders.
+    const point = scene.radius[i] < 0, r = point ? rimOf(i) : Math.max(rimOf(i), DISC_MIN)
+    if (d > Math.max(r, NODE_HIT)) continue
+    const inside = point && 2 * r * v.dpr <= ROUND_PX ? Math.max(Math.abs(sx - x), Math.abs(sy - y)) <= r : d <= r
+    offer(inside ? 0 : 2, d, { kind: 'node', index: i })
+  }
+  if (rank === 0) return hit
+  for (const { p, hidden } of list) {
+    const [mx, my, ux, uy] = markAt(screenOf(v, scene.x[p.a], scene.y[p.a]), screenOf(v, scene.x[p.b], scene.y[p.b]), rimOf(p.a), rimOf(p.b))
+    const dx = ux * MARK / 2, dy = uy * MARK / 2, d = segDist(x, y, [mx - dx, my - dy], [mx + dx, my + dy])
+    if (d <= EDGE_HIT) offer(d <= MARK_W / 2 ? 1 : 3, d, { kind: 'mark', edges: hidden.map(e => e.i) })
+  }
+  for (let i = 0; i < scene.ends.length; i++) {
+    if (scene.ci[i] >= 0 && hide[scene.ci[i]]) continue
+    const curve = edgeCurve(scene, v, i), wpx = Math.max(scene.width[i] * v.k, 1), half = wpx / 2, reach = Math.max(half, EDGE_HIT)
+    // A cubic is inside the box of its control points, and a corner of a head is no farther from the curve than half
+    // the width of the head: most edges end here.
+    const margin = scene.directed[i] ? Math.max(reach, (ARROW_WIDE * Math.max(ARROW, wpx) + wpx) / 2) : reach
+    const all = curve.p.concat(curve.tip), xs = all.map(p => p[0]), ys = all.map(p => -p[1])
+    if (x < Math.min(...xs) - margin || x > Math.max(...xs) + margin || y < Math.min(...ys) - margin || y > Math.max(...ys) + margin) continue
+    const line = edgeLine(curve)
+    let d = Infinity
+    for (let j = 1; j < line.length; j++) d = Math.min(d, segDist(x, y, line[j - 1], line[j]))
+    // A head is at the tgt end of its edge: no corner is farther from that end than this. edgeHead gives y up.
+    const b = scene.ends[i][1], end = curve.p[curve.p.length - 1]
+    const far = 2 * (rimOf(b) + GAP + Math.max(ARROW, wpx) + wpx)
+    const head = d > half && Math.hypot(x - end[0], y + end[1]) <= far ? edgeHead(scene, v, i, curve) : []
+    const onHead = head.length > 0 && inTriangle(x, -y, head)
+    if (onHead || d <= reach) offer(onHead || d <= half ? 1 : 3, d, { kind: 'edge', index: i })
+  }
+  return hit
+}
+// The marks are of the data that marks() last drew: after a load, and until the next frame, they are not those of G.
+const marksNow = () => marked?.G === G ? marked : { hide: [], list: [] }
+function hitAt(x, y) { const { hide, list } = marksNow(); return hitTest(G.hit, live(), hide, x, y, list) }
+
+// The selection (quiver.mjs, the rules R1 to R6). R5: the page shows a click at once, and each selection event replaces what it shows.
+// Known limits: (1) when two POSTs of one page pass each other, the earlier click can be the result. (2) The event of
+// a click replaces what the page shows, and a Shift-click builds on what the page shows: clicks that come faster than
+// the round trip to the server can lose one.
+// USER: the color of the band around the selected items (BAND). DIM: the opacity of the graph while a selection exists.
+const USER = '#84b9cb', DIM = 0.4
+let sel = { nodes: [], edges: [] }
+let served = sel  // the last value of the stream
+let focus = { kind: 'list' }
+const sizeOf = s => s.nodes.length + s.edges.length
+function indexOf(type, id) {
+  G.at ??= { node: new Map(G.ids.map((n, i) => [n, i])), edge: new Map(G.hit.id.map((n, i) => [n, i])) }
+  return G.at[type].get(id) ?? -1
+}
+function setSelection(next) {
+  sel = next
+  if (focus.kind === 'item' && !sel[`${focus.type}s`].includes(focus.id)) focus = { kind: 'list' }
+  renderPanel()
+  dirty()
+}
+// The server can refuse the POST (no stream of this tab at the view of the URL, a value over a limit), and the fetch can
+// fail. No event follows then, so the page goes back to the last value of the stream.
+function choose(next) {
+  setSelection(next)
+  fetch(api('selection'), { method: 'POST', body: JSON.stringify({ session: SESSION, ...sel }) })
+    .then(r => r.ok, () => false).then(ok => { if (!ok) setSelection(served) })
+}
+function click(x, y, toggle) {
+  if (!takesClick()) return
+  const hit = hitAt(x, y)
+  if (hit.kind === 'none') { if (!toggle && sizeOf(sel)) choose({ nodes: [], edges: [] }); return }
+  const key = hit.kind === 'node' ? 'nodes' : 'edges'
+  const ids = hit.kind === 'node' ? [G.ids[hit.index]] : (hit.kind === 'mark' ? hit.edges : [hit.index]).map(i => G.hit.id[i])
+  focus = { kind: 'list' }
+  if (!toggle) { choose({ nodes: [], edges: [], [key]: ids.sort() }); return }
+  // A toggle removes the items when all of them are selected, and else adds them.
+  const have = new Set(sel[key]), all = ids.every(id => have.has(id))
+  for (const id of ids) if (all) have.delete(id); else have.add(id)
+  choose({ ...sel, [key]: [...have].sort() })
+}
+// The buffers of the selected items. They change with the selection, the graph and the marks, not with a pan, so the cost of a
+// frame on the CPU does not grow with the selection.
+function fillParts() {
+  chosen = { sel, G, marked }
+  const f32 = a => new Float32Array(a), u8 = a => new Uint8Array(a), at = type => sel[`${type}s`].map(id => indexOf(type, id)).filter(i => i >= 0)
+  // As in the scene, a point is on top of a disc.
+  const all = at('node'), nodes = [...all.filter(i => G.radius[i] >= 0), ...all.filter(i => G.radius[i] < 0)]
+  fillPart(parts.nodes, nodes.length, [f32(nodes.flatMap(i => [G.x[i], G.y[i], G.radius[i]])), u8(nodes.flatMap(i => G.colors[i]))])
+  const { hit } = G, edges = at('edge'), lines = edges.filter(i => hit.ci[i] < 0), curves = edges.filter(i => hit.ci[i] >= 0)
+  const ends = i => { const [a, b] = hit.ends[i]; return [G.x[a], G.y[a], G.x[b], G.y[b]] }
+  const arrow = i => [hit.directed[i] ? 1 : 0, hit.spreads[i]]
+  fillPart(parts.lines, lines.length, [f32(lines.flatMap(ends)), u8(lines.flatMap(i => G.colors[hit.ends[i][1]])), f32(lines.flatMap(arrow)), u8(lines.flatMap(i => G.colors[hit.ends[i][0]]))])
+  parts.lineHeads.count = lines.length
+  fillPart(parts.curves, curves.length, [
+    f32(curves.flatMap(ends)), f32(curves.flatMap(i => { const [slot, room, n] = hit.shape[i]; return [slot, n, room, hit.loops[i]] })),
+    f32(curves.flatMap(i => hit.ends[i].map(j => G.radius[j]))), f32(curves.map(i => hit.width[i])),
+    u8(curves.flatMap(i => [...G.curveColors.subarray(4 * hit.ci[i], 4 * hit.ci[i] + 4)])), f32(curves.flatMap(arrow)), f32(curves.map(i => marked.hide[hit.ci[i]])),
+  ])
+  parts.curveHeads.count = curves.length
+  const ab = [], rr = [], col = [], has = new Set(curves)
+  for (const { p, hidden } of marked.list) if (hidden.some(e => has.has(e.i))) pushTick(p, hidden, ab, rr, col)
+  fillPart(parts.ticks, rr.length / 2, [f32(ab), f32(rr), u8(col)])
+}
+// The selected items, in the order of paint.
+function drawParts(v) {
+  for (const { p, u, va, vertices, count } of [parts.lines, parts.curves, parts.curveHeads, parts.lineHeads, parts.nodes]) drawInstances(v, p, u, va, vertices, count)
+}
+function drawScreen([p, u], source, set = () => {}) {
+  gl.useProgram(p); set(u)
+  gl.bindTexture(gl.TEXTURE_2D, source); gl.bindVertexArray(emptyVao); gl.drawArrays(gl.TRIANGLES, 0, 3)
+}
+// The selection, over the scene that paint() drew for v: the scene gets dim, the selected items are drawn again in their
+// own colors, and a band goes around their union. The contrast is in brightness, so it holds for an item whose own color
+// is near USER. The band comes from a mask of the items and its distance field: its cost depends on the size of the
+// screen in CSS px, not on the number of items.
+// Known limits: an item that is off the screen has no band on the screen, also when it is less than BAND_GAP + BAND away.
+// The mask has MASK_SCALE px for each CSS px of the window, and nothing compares its size with the limit of the GPU: a
+// window of more CSS px than half that limit (a large screen at a small browser zoom) gets no band.
+// A zoom makes marked again, at once or when it stops (see marks), and then the buffers of the selected items are filled
+// again. A pan does not do this.
+function drawSelection(v) {
+  if (!sizeOf(sel)) return
+  if (chosen.sel !== sel || chosen.G !== G || chosen.marked !== marked) fillParts()
+  const { ticks } = parts, w = Math.round(v.w), h = Math.round(v.h), mw = w * MASK_SCALE, mh = h * MASK_SCALE
+  drawScreen(FILL, null, u => gl.uniform4f(u.color, ...rgba(BG).slice(0, 3), 1 - DIM))
+  // Full strength is opaque: no blending, and an alpha of 1 on the canvas, also for a color that has alpha.
+  gl.colorMask(false, false, false, true); gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.colorMask(true, true, true, false); gl.disable(gl.BLEND)
+  drawParts(v)
+  drawTicks(v, ticks.va, ticks.count, HALO)
+  drawTicks(v, ticks.va, ticks.count, 0)
+  gl.colorMask(true, true, true, true)
+
+  // The mask starts at 1, and each item writes 0 whatever its color is. Its size comes from the CSS px of the window, so its
+  // cost does not grow with the dpr. The copy to cover resolves the samples: a px that an item covers in part is between 0
+  // and 1.
+  sizeField(w, h)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, field.mask); gl.viewport(0, 0, mw, mh)
+  gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.ZERO)
+  const flat = { ...v, dpr: MASK_SCALE }
+  drawParts(flat)
+  drawTicks(flat, ticks.va, ticks.count, 0)
+  gl.disable(gl.BLEND)
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, field.cover.fb); gl.blitFramebuffer(0, 0, mw, mh, 0, 0, mw, mh, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+  gl.viewport(0, 0, w, h)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, field.span.fb); drawScreen(SPAN, field.cover.tex)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, field.dist.fb); drawScreen(DIST, field.span.tex)
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cv.width, cv.height)
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+  drawScreen(BAND_PASS, field.dist.tex, u => { gl.uniform4f(u.color, ...rgba(USER)); gl.uniform1f(u.dpr, v.dpr) })
+  gl.bindVertexArray(null)
+}
+
+// All text goes in with textContent: ids, titles and props are data from outside.
+const panelEl = document.getElementById('panel')
+function el(tag, cls, ...children) {
+  const e = document.createElement(tag)
+  if (cls) e.className = cls
+  e.append(...children)
+  return e
+}
+function button(text, onclick, cls) {
+  const b = el('button', cls, text)
+  b.type = 'button'; b.onclick = onclick
+  return b
+}
+const titleOfItem = (type, id) => {
+  const i = indexOf(type, id)
+  return i < 0 ? id : type === 'node' ? G.names[i] : G.hit.title[i]
+}
+const value = v => typeof v === 'string' ? v : JSON.stringify(v)
+const arrow = direction => ({ out: '\u2192', in: '\u2190', undirected: '\u2014' })[direction]
+// The details of one item at one view. The key has the view, because a title and the edges of a node come from it. When
+// the page moves to another view of the graph with the same item open, the panel keeps the details that it shows while
+// the new ones load. item has the graph: two graphs can have the same id for items that are not related.
+let details = { key: '', item: '', state: { kind: 'loading' } }
+function detailsOf(type, id) {
+  const key = `${api(type)}&id=${encodeURIComponent(id)}`, item = `${here().graph} ${type} ${id}`
+  if (details.key !== key) {
+    const shown = details.item === item && details.state.kind === 'ok' ? details.state : { kind: 'loading' }
+    const asked = details = { key, item, state: shown }
+    fetch(key).then(r => r.ok ? r.json().then(item => ({ kind: 'ok', item })) : { kind: 'missing' }).catch(() => ({ kind: 'missing' }))
+      // A read that failed is shown once and not kept: the next draw of the panel reads again.
+      .then(state => {
+        if (details !== asked) return
+        const same = JSON.stringify(state) === JSON.stringify(asked.state)
+        asked.state = state
+        if (!same) renderPanel()
+        if (state.kind !== 'ok') asked.key = ''
+      })
+  }
+  return details.state
+}
+function itemParts(type, id) {
+  const state = detailsOf(type, id), head = (tag, title) => [el('div', 'tag', tag), el('h1', '', title), el('div', 'id', id)]
+  if (state.kind !== 'ok') return [...head(type.toUpperCase(), titleOfItem(type, id)), ...state.kind === 'missing' ? [el('div', 'rule'), el('div', 'id', 'The details did not load.')] : []]
+  const d = state.item, props = Object.entries(d.props)
+  const rule = name => [el('div', 'rule'), el('div', 'sec', name)]
+  const out = head(type === 'node' ? d.labels.join(' ') || 'NODE' : d.label.tag === 'some' ? d.label.value : 'EDGE', d.title)
+  out.push(...rule('PROPERTIES'), el('dl', '', ...props.flatMap(([k, v]) => [el('dt', '', k), el('dd', '', value(v))])))
+  if (type === 'edge') {
+    const [a, b] = d.ends, way = d.direction.kind === 'directed' ? arrow('out') : arrow('undirected')
+    out.push(...rule('ENDS'), el('div', 'edge', el('span', '', a.title), el('i', '', way), el('span', '', b.title)))
+    return out
+  }
+  out.push(...rule('EDGES'), ...d.edges.map(e => el('div', 'edge', el('i', '', arrow(e.direction.kind)), el('span', '', e.label.tag === 'some' ? e.label.value : e.id), el('i', '', e.other.title))))
+  if (d.more) out.push(el('div', 'id', `${d.more} more edges in this view`))
+  if (d.outside) out.push(el('div', 'id', `${d.outside} edges to nodes that are not in this view`))
+  return out
+}
+function renderPanel() {
+  const n = sizeOf(sel)
+  if (panelEl.hidden !== !n) panelEl.hidden = !n
+  if (!n) { if (panelEl.firstChild) panelEl.replaceChildren(); return }
+  const all = [...sel.nodes.map(id => ['node', id]), ...sel.edges.map(id => ['edge', id])]
+  const item = n === 1 ? { kind: 'item', type: all[0][0], id: all[0][1] } : focus
+  // item.top: the scroll of the list when the row was opened.
+  const back = n > 1 && item.kind === 'item' ? [button('BACK', () => { focus = { kind: 'list' }; renderPanel(); panelEl.lastChild.scrollTop = item.top })] : []
+  // BACK and CLOSE stay in place, and so does the count of a list. The title and the id of an item come from the
+  // graph and can each be 1,024 characters long, so they scroll with its details: [parts that stay, parts that scroll].
+  const [name, rest] = item.kind === 'item' ? [[], itemParts(item.type, item.id)] : [
+    [el('div', 'tag', 'SELECTION'), el('h1', '', `${n} items`)],
+    all.map(([type, id]) => {
+      const row = button('', () => { focus = { kind: 'item', type, id, top: panelEl.lastChild.scrollTop }; renderPanel() }, 'row')
+      row.append(el('span', 'dot'), el('span', '', titleOfItem(type, id)))
+      // Two items can have the same title: the row has its item, so that it is not equal to a row of another item.
+      row.dataset.item = `${type} ${id}`
+      return row
+    }),
+  ]
+  // A render of the part that the panel shows keeps its scroll position: a selection event, a Shift-click and the load
+  // of details render again. part: the graph, and the list or the type and id of an item.
+  const part = `${here().graph} ${item.kind === 'item' ? `${item.type} ${item.id}` : 'list'}`, old = panelEl.lastChild, at = old?.dataset.part === part ? old.scrollTop : 0
+  // The full title of an item scrolls away with its details: one line of it then shows between BACK and CLOSE (past).
+  const mini = item.kind === 'item' ? [el('div', 'mini', rest.find(e => e.tagName === 'H1').textContent)] : []
+  const top = el('div', 'top', ...back, ...mini, button('CLOSE', () => choose({ nodes: [], edges: [] })))
+  const head = el('div', 'head', top, ...name), scroll = el('div', 'scroll', ...rest)
+  scroll.dataset.part = part
+  // A move to another view draws the canvas and asks for the details again, and it must change no other HTML: the
+  // panel keeps its nodes when the new ones are equal. An equal panel has the same graph and the same items (part, and
+  // the item of each row), so its buttons do the same.
+  if (old && panelEl.firstChild.isEqualNode(head) && old.isEqualNode(scroll)) return
+  scroll.addEventListener('scroll', past, { passive: true })
+  panelEl.replaceChildren(head, scroll)
+  scroll.scrollTop = at
+  past()
+}
+// past: the first line of the full title is above the part of the panel that shows. A title can be longer than the panel.
+// The places come from the boxes on the screen, not from offsetTop: browsers do not agree on the offsetTop of an element
+// in a scroll box. LINE is the line-height of #panel h1 in the style sheet.
+const LINE = 1.35
+function past() {
+  const s = panelEl.lastChild, h = s?.querySelector('h1')
+  panelEl.classList.toggle('past', !!h && h.getBoundingClientRect().top + LINE * parseFloat(getComputedStyle(h).fontSize) <= s.getBoundingClientRect().top)
 }
 
 // The pairs of nodes that have hidden edges, each with those edges, in marked.list, their marks in the tick buffers,
@@ -653,6 +1191,11 @@ function paint(v, fresh) {
 // result, and the pass runs again when the zoom has stopped for ZOOM_REST_MS. Until then, an edge can show short or a
 // mark can stay (plan 024, known limits).
 const MARKS_FRAME_MS = 4, ZOOM_REST_MS = 150
+// The instance of the mark of the pair p, for the buffers of TICK_VS.
+function pushTick(p, hidden, ab, rr, col) {
+  ab.push(G.x[p.a], G.y[p.a], G.x[p.b], G.y[p.b]); rr.push(G.radius[p.a], G.radius[p.b])
+  col.push(...(hidden.length === 1 ? hidden[0].color : p.color))
+}
 let marksMs = 0, restK = null, restTimer = null, rested = false
 function marks(v, fresh) {
   const { dpr } = v
@@ -673,8 +1216,7 @@ function marks(v, fresh) {
     if (!hidden.length) continue
     for (const e of hidden) hide[e.ci] = 1
     list.push({ p, hidden })
-    ab.push(G.x[p.a], G.y[p.a], G.x[p.b], G.y[p.b]); rr.push(G.radius[p.a], G.radius[p.b])
-    col.push(...(hidden.length === 1 ? hidden[0].color : p.color))
+    pushTick(p, hidden, ab, rr, col)
   }
   gl.bindBuffer(gl.ARRAY_BUFFER, tickAb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ab), gl.DYNAMIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, tickR); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rr), gl.DYNAMIC_DRAW)
@@ -688,9 +1230,16 @@ function marks(v, fresh) {
 // Names when the view is close: all of them, when the view holds at most LABELS nodes.
 // No cell rule: a rule that picks some names makes them blink while the view moves.
 const LABELS = 300
+// The selected items of picked as indexes of G, kept for the frames of a pan: a selection holds up to 10,000 ids.
+let lit = { picked: null, G: null, nodes: new Set(), edges: new Set() }
+function litOf(picked) {
+  if (lit.picked !== picked || lit.G !== G) lit = { picked, G, nodes: new Set(picked.nodes.map(id => indexOf('node', id))), edges: new Set(picked.edges.map(id => indexOf('edge', id))) }
+  return lit
+}
 // The result says whether the names show: { kind: 'drawn' }, { kind: 'tooMany' } (more than LABELS nodes on the
 // screen: the count stops there) or { kind: 'tooLarge' } (the view has too many nodes to count).
-function drawLabels(v) {
+// While picked has items, the text of each other item is dim, as its item is (DIM).
+function drawLabels(v, picked) {
   const { dpr, w, h } = v
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h)
   if (G.ids.length > 300000) return { kind: 'tooLarge' }
@@ -705,18 +1254,19 @@ function drawLabels(v) {
   // Each label has a halo: a stroke in the background color under the text, so a light node or an edge under it
   // does not hide it.
   ctx.strokeStyle = BG; ctx.lineWidth = HALO; ctx.lineJoin = 'round'
-  const say = (text, x, y) => { ctx.strokeText(text, x, y); ctx.fillText(text, x, y) }
+  const any = sizeOf(picked) > 0, { nodes, edges } = litOf(picked)
+  const say = (text, x, y, lit) => { ctx.globalAlpha = any && !lit ? DIM : 1; ctx.strokeText(text, x, y); ctx.fillText(text, x, y) }
   // A name goes right of its disc. The title of a node replaces its id.
   for (let k = 0; k < visible.length; k += 3) {
     const i = visible[k]
-    say(G.names[i], visible[k + 1] + Math.max(6, G.radius[i] * v.k + 4), visible[k + 2])
+    say(G.names[i], visible[k + 1] + Math.max(6, G.radius[i] * v.k + 4), visible[k + 2], nodes.has(i))
   }
   // The title of an edge between two nodes: its center is at the middle of the curve from rim to rim, the head
   // included, so the titles of a directed and an undirected edge of one group are at the same part of the way
   // between the two nodes, each on its own curve. The stroke, or the head on a short edge with a wide stroke, goes
   // through the middle of the text. The title of a loop goes outside the loop (below). A hidden edge (the flag of marks) has no curve: its title goes with the mark of its pair (below).
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-  for (const [a, b, slot, n, room, loop, width, text, ci, directed] of G.titles) {
+  for (const [a, b, slot, n, room, loop, width, text, ci, directed, i] of G.titles) {
     if (marked?.hide[ci]) continue
     let [px, py] = curveAt(v, a, b, slot, n, room, loop, width, directed)
     if (loop >= 0) {
@@ -726,7 +1276,7 @@ function drawLabels(v) {
       const ux = dx / len, uy = dy / len, out = width * v.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
       px += ux * out; py += uy * out
     }
-    if (px >= 0 && py >= 0 && px <= w && py <= h) say(text, px, py)
+    if (px >= 0 && py >= 0 && px <= w && py <= h) say(text, px, py, edges.has(i))
   }
   // Next to each mark: +N, the number of hidden edges between its two nodes in both directions, or the title of
   // the edge when one edge hides and it has a title. The text goes past the upper end of the mark; for two nodes at
@@ -737,9 +1287,9 @@ function drawLabels(v) {
     if (G.x[p.a] === G.x[p.b] && G.y[p.a] === G.y[p.b]) { ux = 0; uy = -1 } else if (uy > 0 || (uy === 0 && ux < 0)) { ux = -ux; uy = -uy }
     const out = MARK / 2 + HALO + 2 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
     x += ux * out; y += uy * out
-    if (x >= 0 && y >= 0 && x <= w && y <= h) say(text, x, y)
+    if (x >= 0 && y >= 0 && x <= w && y <= h) say(text, x, y, hidden.some(e => edges.has(e.i)))
   }
-  ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic'
+  ctx.globalAlpha = 1; ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic'
   return { kind: 'drawn' }
 }
 // The anchor of the title of an edge, in CSS px of the screen. For an edge between two nodes: the middle of the curve
@@ -768,14 +1318,14 @@ function curveAt(v, a, b, slot, n, room, loop, width, directed) {
 function snapshot(box, px) {
   const b = box ?? { x: cam.x, y: cam.y, width: innerWidth / cam.k, height: innerHeight / cam.k }
   const k = px / Math.max(b.width, b.height), w = Math.max(1, Math.round(b.width * k)), h = Math.max(1, Math.round(b.height * k))
-  const drew = paint({ x: b.x, y: b.y, k, w, h, dpr: 1 }, true)
+  const drew = paint({ x: b.x, y: b.y, k, w, h, dpr: 1 }, true, { nodes: [], edges: [] })
   const shot = document.createElement('canvas'), s = shot.getContext('2d')
   shot.width = w; shot.height = h
   // A stroke with alpha leaves alpha in the GL canvas: the background goes under it, as the page has it.
   s.fillStyle = BG; s.fillRect(0, 0, w, h); s.drawImage(cv, 0, 0); s.drawImage(tc, 0, 0)
   // The marks of the picture are not those of the window: the next draw makes them again.
   marked = null
-  paint(live(), false)
+  paintWindow()
   return { shot, width: w, height: h, box: b, zoom: k, ...drew }
 }
 // A request names its view (ev.view). A view does not change, so a picture of that view is the same at any time: the
@@ -874,10 +1424,34 @@ function gesture() {
   if (p.length === 1) drag = { x: p[0].x, y: p[0].y, cx: cam.x, cy: cam.y }
   else if (p.length >= 2) { const mx = (p[0].x + p[1].x) / 2, my = (p[0].y + p[1].y) / 2; pinch = { d0: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1, k0: cam.k, w: toWorld(mx, my) } }
 }
-cv.addEventListener('pointerdown', e => { pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); cv.setPointerCapture(e.pointerId); gesture(); human() })
+const CLICK_PX = 5, LONG_MS = 500
+let press = { kind: 'none' }
+function endPress() { clearTimeout(press.timer); press = { kind: 'none' } }
+cv.addEventListener('pointerdown', e => {
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); cv.setPointerCapture(e.pointerId); gesture(); human()
+  endPress()
+  if (pts.size > 1 || e.button !== 0) return
+  const { pointerId: id, clientX: x, clientY: y } = e
+  press = { kind: 'down', id, x, y }
+  if (e.pointerType !== 'mouse') press.timer = setTimeout(() => { press = { kind: 'held', id, x, y }; click(x, y, true) }, LONG_MS)
+})
+// The browser of a phone opens its own menu at a long press.
+cv.addEventListener('contextmenu', e => e.preventDefault())
+// The hit test reads each node and edge, so the wait for the next test grows with the time of the last one.
+let hoverAt = 0
+function hover(e) {
+  if (e.pointerType !== 'mouse' || e.timeStamp < hoverAt) return
+  const t0 = performance.now()
+  cv.style.cursor = takesClick() && hitAt(e.clientX, e.clientY).kind !== 'none' ? 'pointer' : ''
+  hoverAt = e.timeStamp + Math.max(50, 10 * (performance.now() - t0))
+}
 cv.addEventListener('pointermove', e => {
-  if (!pts.has(e.pointerId)) return
+  if (!pts.has(e.pointerId)) return hover(e)
   pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); const p = [...pts.values()]
+  if (press.kind !== 'none') {
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) <= CLICK_PX) return
+    endPress()
+  }
   if (pinch && p.length >= 2) {
     const mx = (p[0].x + p[1].x) / 2, my = (p[0].y + p[1].y) / 2
     cam.k = pinch.k0 * Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) / pinch.d0
@@ -886,7 +1460,11 @@ cv.addEventListener('pointermove', e => {
   human(); dirty()
 })
 const lift = e => { pts.delete(e.pointerId); gesture() }
-cv.addEventListener('pointerup', lift); cv.addEventListener('pointercancel', lift)
+cv.addEventListener('pointerup', e => {
+  if (press.kind === 'down' && press.id === e.pointerId) click(e.clientX, e.clientY, e.shiftKey)
+  endPress(); lift(e)
+})
+cv.addEventListener('pointercancel', e => { endPress(); lift(e) })
 function zoomAt(sx, sy, f) { const [wx, wy] = toWorld(sx, sy); cam.k *= f; cam.x = wx - (sx - innerWidth / 2) / cam.k; cam.y = wy + (sy - innerHeight / 2) / cam.k; human(); dirty() }
 cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)) }, { passive: false })
 addEventListener('keydown', e => {
@@ -932,15 +1510,18 @@ function hint() {
   else if (newest === null) parts = [`the name ${p.name} was dropped`]
   else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${p.graph}/${p.name}${location.search}`)]
   else parts = [link(`a newer view: ${newest}`, `${pathOf({ graph: p.graph, name: null, view: newest })}${location.search}`)]
-  hintEl.replaceChildren(...parts ?? [])
-  hintEl.hidden = !parts
+  // A move to another view, and each event of the stream, call this: the hint keeps its nodes when it says the same.
+  const next = document.createElement('div')
+  next.append(...parts ?? [])
+  if (hintEl.innerHTML !== next.innerHTML) hintEl.replaceChildren(...next.childNodes)
+  if (hintEl.hidden !== !parts) hintEl.hidden = !parts
 }
 // The browser opens the stream again by itself after an error, with the SSE id of the last event in Last-Event-ID: the server
 // then sends the place of the page in the first event. A stream that the server ends for good is CLOSED: the hint says so.
 function listen() {
   es?.close()
   newest = undefined
-  const s = es = new EventSource(api('events'))
+  const s = es = new EventSource(`${api('events')}&s=${SESSION}`)
   let first = false
   s.onerror = () => { if (s === es) hint() }
   // The server keeps the viewport on the stream, so each stream that opens, also again after an error, gets it. It goes after the
@@ -951,6 +1532,7 @@ function listen() {
     const ev = JSON.parse(m.data)
     if (ev.kind === 'fly') return flyTo(ev)
     if (ev.kind === 'snapshot') return void answer(ev)
+    if (ev.kind === 'selection') return setSelection(served = { nodes: ev.nodes, edges: ev.edges })
     // at: show `to`, a new entry of the history when it is not the URL; then the newest view, and the hint.
     const moves = segOf(ev.to) !== segOf(here())
     if (moves) history.pushState(null, '', `${pathOf(ev.to)}${location.search}`)
@@ -998,7 +1580,15 @@ document.addEventListener('visibilitychange', () => {
 addEventListener('popstate', () => { stopFlies(); listen(); show() })
 show()
 listen()
-window.__quiver = { cam, get G() { return G }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+// For the tests: the color of the GL canvas at a point of the window, in CSS px, after a new draw. The browser clears the canvas
+// after each frame, so the draw and the read are in one task.
+function pixel(x, y) {
+  const out = new Uint8Array(4)
+  paintWindow()
+  gl.readPixels(Math.floor(x * devicePixelRatio), cv.height - 1 - Math.floor(y * devicePixelRatio), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out)
+  return [...out]
+}
+window.__quiver = { cam, get G() { return G }, get selection() { return sel }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, pixel, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
 </html>

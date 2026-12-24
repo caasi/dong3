@@ -3,7 +3,8 @@
 # shows the view of its URL while the server holds the place of its event stream (#190, tools/quiver/tla/NavPage.tla),
 # what a second graph adds (tools/quiver/tla/NavGraphs.tla), a page of one view that follows the newest descendant of its
 # view (tools/quiver/tla/NavParent.tla), two such pages, one of them notified in a batch (tools/quiver/tla/NavBatch.tla),
-# and a request of the server to one page with its answer (#193, tools/quiver/tla/Ask.tla).
+# a request of the server to one page with its answer (#193, tools/quiver/tla/Ask.tla), and the selection of a web session
+# (#158, tools/quiver/tla/Select.tla).
 # Each model checks one concern and takes the others as assumptions: the header of each model says which.
 # The passing configurations must find no error. Each other configuration drops one rule and must break a property:
 # these runs show why each rule is necessary. Each run takes under one minute with tla-ts 0.0.24.
@@ -24,6 +25,8 @@ tla -config NavGraphs.cfg NavGraphs.tla
 tla -config NavParent.cfg NavParent.tla
 tla -config NavBatch.cfg NavBatch.tla
 tla -config Ask.cfg Ask.tla
+tla -config Select.cfg Select.tla
+tla -config SelectMoves.cfg Select.tla
 # NavPage.tla has four configurations here: NavPage.cfg (3 ids, 3 commits), NavPageWide.cfg (4 ids, 4 commits, no go and
 # no write on a view with no name), NavPageBig.cfg (2 commits, 3 acts of the human, 2 go, 2 drops) and NavPageWideGo.cfg
 # (NavPageWide.cfg with a go, 10,239,785 states, about 30 s). NavPageFull.cfg has each bound of NavPage.cfg and of
@@ -74,3 +77,8 @@ must_break NavBatchSame.cfg NavBatch.tla SamePlace
 # temporal property.
 must_break AskNoCheckId.cfg Ask.tla Match
 must_break AskNoLimit.cfg Ask.tla Ends
+# Select.tla. Each rule that is turned off here is a rule of the selection in quiver.mjs.
+must_break SelectNoEcho.cfg Select.tla Agree
+must_break SelectNoCheckView.cfg Select.tla Sound
+must_break SelectNoCut.cfg Select.tla Sound
+must_break SelectNoAwayCut.cfg Select.tla Sound

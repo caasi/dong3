@@ -46,6 +46,7 @@ type Color = string  // a hex color: #rgb, #rrggbb or #rrggbbaa
 // The look of a node or an edge in a view. A field that you leave out keeps its value; none removes it, and the page uses its default.
 type NodeLook = { id: string; radius?: number | None; color?: Color | None; title?: string | None }  // radius: in the units of the view
 type EdgeLook = { id: string; width?: number | None; color?: Color | None; title?: string | None }  // width: in the units of the view
+type SelectionRow = { session: string; view: number; page: 'open' | 'away'; nodes: string[]; edges: string[] }  // one browser tab: session is its id; each list of ids is sorted. away: the page has no open stream for the graph (in the background, closed, or at another graph), and view is its last view
 type Box = { x: number; y: number; width: number; height: number }  // a part of the plane of a view in world units, with x, y at its center: the shape of cam.viewport without zoom
 type Snapshot =
   | { kind: 'ok'; path: string; width: number; height: number; box: Box; zoom: number; view: number; names: { kind: 'drawn' } | { kind: 'tooMany' } | { kind: 'tooLarge' }; marks: number }  // path: a PNG file, kept until the session stops; zoom: px for each world unit in the picture; view: the view that the picture shows, the view of the place or the newest view of its name; names: whether the names of the nodes show (tooMany: more than 300 nodes in the box); marks: the pairs of nodes whose edges show as a mark at this zoom, in the whole view

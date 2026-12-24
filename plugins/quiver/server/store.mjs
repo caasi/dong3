@@ -883,6 +883,57 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
       viewId(w); flush(); viewRow(w)
       return q('SELECT id, look FROM view_edge WHERE view = ? ORDER BY id LIMIT ? OFFSET ?').all(w, ...page(opts)).map(r => [r.id, lookRows(r.look)])
     },
+    // The ids of a selection {nodes, edges} that the view has, in the same shape and order. An edge is in a view when
+    // the version has it and both of its ends are in the view. Each read goes by the ids, so the cost follows the
+    // selection and not the graph.
+    inView(w, { nodes, edges }) {
+      viewId(w); flush()
+      const { graph, at: ver } = viewRow(w)
+      const [we, ae] = at(ver, 'e.')
+      const has = new Set(q('SELECT id FROM view_node WHERE view = ? AND id IN (SELECT value FROM json_each(?))').all(w, JSON.stringify(nodes)).map(r => r.id))
+      const drawn = new Set(q(`SELECT e.id FROM json_each(?) j CROSS JOIN edge e INDEXED BY edge_id ON e.graph = ? AND e.id = j.value AND ${we}
+        WHERE EXISTS (SELECT 1 FROM view_node WHERE view = ? AND id = e.src) AND EXISTS (SELECT 1 FROM view_node WHERE view = ? AND id = e.tgt)`)
+        .all(JSON.stringify(edges), graph, ...ae, w, w).map(r => r.id))
+      return { nodes: nodes.filter(id => has.has(id)), edges: edges.filter(id => drawn.has(id)) }
+    },
+    // A node of a view at the version of the view, with each edge of the version that touches it, or null when the view
+    // does not have the node. far: the node at the other end (the node itself for a loop), with its look, and inView.
+    // There is no index on (src, version). The edges are the head rows of the node, and the rows that ended after the
+    // version (edge_v1), so the read grows with the history after the view, not with the graph. Known limit: a view
+    // that is far behind the head reads each edge row of its graph that ended since.
+    nodeAt(w, id) {
+      viewId(w); key('a node id', id); flush()
+      const { graph, at: ver } = viewRow(w)
+      const mine = q('SELECT look FROM view_node WHERE view = ? AND id = ?').get(w, id)
+      const [wn, an] = at(ver)
+      const node = mine && q(`SELECT id, labels, props FROM node INDEXED BY node_id WHERE graph = ? AND id = ? AND ${wn}`).get(graph, id, ...an)
+      if (!node) return null
+      const cols = 'id, src, tgt, label, sort'
+      const rows = q(`SELECT ${cols} FROM edge INDEXED BY edge_src_head WHERE graph = ? AND src = ? AND v1 IS NULL AND v0 <= ?
+          UNION SELECT ${cols} FROM edge INDEXED BY edge_tgt_head WHERE graph = ? AND tgt = ? AND v1 IS NULL AND v0 <= ?
+          UNION SELECT ${cols} FROM edge INDEXED BY edge_v1 WHERE graph = ? AND v1 > ? AND v0 <= ? AND (src = ? OR tgt = ?)
+          ORDER BY id`).all(graph, id, ver, graph, id, ver, graph, ver, ver, id, id)
+      const farOf = e => e.src === id ? e.tgt : e.src
+      const far = new Map(q('SELECT id, look FROM view_node WHERE view = ? AND id IN (SELECT value FROM json_each(?))').all(w, JSON.stringify(rows.map(farOf))).map(r => [r.id, lookRows(r.look)]))
+      return {
+        ...nodeRow(node), look: lookRows(mine.look),
+        edges: rows.map(e => ({ id: e.id, src: e.src, tgt: e.tgt, label: e.label, sort: e.sort, inView: far.has(farOf(e)), farLook: far.get(farOf(e)) ?? [] })),
+      }
+    },
+    // An edge of a view at the version of the view, with its look and the looks of its two ends, or null when the view
+    // does not have it.
+    edgeAt(w, id) {
+      viewId(w); key('an edge id', id); flush()
+      const { graph, at: ver } = viewRow(w)
+      const [we, ae] = at(ver)
+      const e = q(`SELECT id, src, tgt, label, props, sort FROM edge INDEXED BY edge_id WHERE graph = ? AND id = ? AND ${we}`).get(graph, id, ...ae)
+      if (!e) return null
+      const end = n => q('SELECT look FROM view_node WHERE view = ? AND id = ?').get(w, n)
+      const src = end(e.src), tgt = end(e.tgt)
+      if (!src || !tgt) return null
+      const own = q('SELECT look FROM view_edge WHERE view = ? AND id = ?').get(w, id)
+      return { id: e.id, src: e.src, tgt: e.tgt, label: e.label, props: JSON.parse(e.props), sort: e.sort, look: lookRows(own?.look), srcLook: lookRows(src.look), tgtLook: lookRows(tgt.look) }
+    },
     // The warnings of a view that does not match its version (mismatch): [] when it matches.
     viewProblems(w) { viewId(w); flush(); return mismatch(w) },
     // The view that a name points to, or null. version: an older version of the graph.

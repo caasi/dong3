@@ -22,7 +22,7 @@ import { spawn } from 'node:child_process'
 import { openStore } from './store.mjs'
 import { runCode } from './runtime.mjs'
 import { INSTRUCTIONS, NAMESPACE_LIST, NAMESPACES, REFERENCE_DESCRIPTION, RUN_DESCRIPTION, TOPICS } from './reference.mjs'
-import { makeOps, some, none, placeOut } from './ops.mjs'
+import { makeOps, some, none, placeOut, pathOf, parseSelection, SELECTION_BYTES } from './ops.mjs'
 import { compileTs } from './typecheck.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -53,10 +53,80 @@ let runs = Promise.resolve()  // one run at a time in a session: the store has o
 // the page shows the view of its URL. The server holds the place of each stream and decides every change of it: a move of
 // a name takes the streams of that name at the view that the new view was made from (placeAfter), a new descendant of a view takes the streams with no
 // name at their newest view to it, and a cam.go takes the streams that it selects. A stream: { graph, name, view, newest (the newest view in the last event: null when the name was
-// dropped), seq (the last commit that the server had seen when it placed the stream or looked at its graph), res, vp, vpAt, ping }.
+// dropped), seq (the last commit that the server had seen when it placed the stream or looked at its graph), res, vp, vpAt, ping,
+// session (the id of the web session) }.
+// Selection (#158, the model tools/quiver/tla/Select.tla, with its rule numbers). A web session is one browser tab: the
+// page makes its id and gives it with its stream and with each POST. The server holds, in memory only, one selection
+// for each web session and graph, and it is the one place of truth.
+// R1: a selection is of one web session. Only the POSTs of its page and cam.select set it.
+// R2: the server takes a POST only when the web session has a stream at the view of the POST, and it keeps the ids
+// that the view has.
+// R3: when a stream opens or moves, the server cuts the value of its graph to its view, and keeps the cut value.
+// R4: the server sends the value to each stream of the web session and graph after each change, and to a stream after
+// each open and move.
+// R5: a page shows a click at once, but each selection event replaces what it shows, and after a POST that fails the
+// page shows the last value of the stream again.
+// R6: cam.select sets the value of each web session that has a stream at the place, or that is away from it, cut to
+// its view.
+// A web session is away from a graph when it has a kept value and no stream for the graph: the page is in the
+// background (a phone browser closes the stream), closed, or at another graph. Its page gets the value when its stream
+// opens again (R3, R4). Its place is that of its last stream.
+// Known limit: a copied tab can have the id of the tab that it was copied from, and then the two share one value.
 const streams = new Set()
+const NO_SELECTION = Object.freeze({ nodes: [], edges: [] })
+const hasItems = items => items.nodes.length + items.edges.length > 0
+// web session -> graph -> {items, name, view}. items is {nodes, edges}; name and view are the place of the stream that
+// wrote the entry last. A change replaces an entry. A web session with no selection has no entry.
+const selections = new Map()
+const valueOf = (session, graph) => selections.get(session)?.get(graph)?.items ?? NO_SELECTION
+function keep({ session, graph, name, view }, items) {
+  const graphs = selections.get(session) ?? new Map()
+  if (hasItems(items)) graphs.set(graph, { items, name, view })
+  else graphs.delete(graph)
+  if (graphs.size) selections.set(session, graphs)
+  else selections.delete(session)
+}
+// What the page of a stream shows. A web session can have two streams at two views (two tabs with one id, or a dead
+// stream that the server has not closed yet), so the value can have ids that this view does not have.
+const shown = st => reader().inView(st.view, valueOf(st.session, st.graph))
+const send = (st, value = shown(st)) => st.res.write(`data: ${JSON.stringify({ kind: 'selection', ...value })}\n\n`)
+const tell = st => { for (const o of streams) if (o.session === st.session && o.graph === st.graph) send(o) }
+function setSelection(st, items) {
+  keep(st, reader().inView(st.view, items))
+  tell(st)
+}
+// R3, for a stream that just opened or moved.
+function settle(st) {
+  const before = valueOf(st.session, st.graph), value = shown(st)
+  keep(st, value)
+  // A cut drops ids, so a change is a change of a count.
+  if (value.nodes.length !== before.nodes.length || value.edges.length !== before.edges.length) tell(st)
+  else send(st, value)
+}
+// The values of a web session with no open stream stay this long, so that a reload, a lost connection or a phone in a
+// pocket keeps the selection, and the map does not grow with each tab that ever opened.
+const KEEP_MS = Number(process.env.QUIVER_SELECTION_KEEP_MS || 24 * 3600 * 1000)
+const drops = new Map()
+function stayFor(session) {
+  clearTimeout(drops.get(session))
+  drops.delete(session)
+}
+function dropLater(session) {
+  if (!selections.has(session) || [...streams].some(st => st.session === session)) return
+  drops.set(session, setTimeout(() => { selections.delete(session); drops.delete(session) }, KEEP_MS).unref())
+}
+const WEB_SESSION = /^[A-Za-z0-9_-]{8,64}$/
+const BAD_WEB_SESSION = 'the web session id must be 8 to 64 letters, digits, "_" or "-"'
 const NO_VIEWPORT = { kind: 'none' }
 const streamsOf = graph => [...streams].filter(st => st.graph === graph)
+// One record for each web session that is away from the graph, with the fields of a stream that shown and keep read.
+function awayOf(graph) {
+  const open = new Set(streamsOf(graph).map(st => st.session))
+  return [...selections].flatMap(([session, graphs]) => {
+    const kept = graphs.get(graph)
+    return kept && !open.has(session) ? [{ session, graph, name: kept.name, view: kept.view, page: 'away' }] : []
+  })
+}
 
 // The newest view of the place of a stream: of its name, or for a page with no name the newest descendant of its view (store.mjs).
 // The last commit, and the newest view of a place at a commit. A stream keeps the commit that its place and its newest
@@ -116,8 +186,10 @@ function notify() {
   for (const g of graphs) for (const st of streamsOf(g)) {
     const n = newestAt(st, log.seq), view = st.name == null ? (st.view === st.newest && n != null ? n : st.view) : placeAfter(st, log.seq)
     if (n === st.newest && view === st.view) { st.seq = log.seq; continue }
+    const moved = view !== st.view
     st.view = view
     sendAt(st, n, log.seq)
+    if (moved) settle(st)
   }
   sentSeq = log.seq
 }
@@ -218,7 +290,7 @@ async function handle(req, res) {
   // /g/<graph>/<name>/:<id>, /g/<graph>/:<id>, the bare name /g/<graph>/<name> (302 to its newest view), and
   // /g/<graph>/v/<id>, the form before 0.8 (301). A name cannot have a colon, so ":12" is never a name; an encoded
   // colon (%3A) is a 404 (a known limit).
-  const m = /^\/g\/([^/]+)\/(?:v\/([1-9][0-9]{0,15})|(?:([^/:]+)\/)?:([1-9][0-9]{0,15})|([^/:]+))(\/data|\/events|\/viewport|\/answer)?$/.exec(url.pathname)
+  const m = /^\/g\/([^/]+)\/(?:v\/([1-9][0-9]{0,15})|(?:([^/:]+)\/)?:([1-9][0-9]{0,15})|([^/:]+))(\/data|\/events|\/viewport|\/answer|\/selection|\/node|\/edge)?$/.exec(url.pathname)
   const badName = n => n != null && (!GRAPH_ID.test(n) || n === 'v')
   if (!m || !GRAPH_ID.test(m[1]) || badName(m[3]) || badName(m[5])) { res.writeHead(404).end(); return }
   const [, graph, oldText, pageName = null, viewText = oldText, bare = null, sub = ''] = m, route = `${req.method} ${sub}`
@@ -241,28 +313,51 @@ async function handle(req, res) {
   } else if (route === 'GET /data') {
     res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(reader().drawView(view)))
   } else if (route === 'GET /events') {
+    // The id of the web session is input from outside. A stream with none is a web session of its own.
+    const session = url.searchParams.get('s') ?? crypto.randomUUID()
+    if (!WEB_SESSION.test(session)) { res.writeHead(400, HEADERS).end(BAD_WEB_SESSION); return }
     res.writeHead(200, { 'Content-Type': 'text/event-stream', ...HEADERS })
     // The watcher starts before the stream reads its commit: a commit between the two is then after the commit of the
     // watcher too, and the next notify looks at its graph.
     watchCommits()
     const seq = lastSeq(), [place, newest] = openPlace(graph, { graph, name: pageName, view }, req.headers['last-event-id'], seq)
-    const st = { ...place, newest: null, res, vp: NO_VIEWPORT, vpAt: 0, ping: setInterval(() => res.write(': ping\n\n'), 15000) }
+    const st = { ...place, page: 'open', newest: null, res, vp: NO_VIEWPORT, vpAt: 0, session, ping: setInterval(() => res.write(': ping\n\n'), 15000) }
+    stayFor(session)
     streams.add(st)
     sendAt(st, newest, seq)
-    req.on('close', () => { clearInterval(st.ping); streams.delete(st); if (asked?.sts.delete(st) && !asked.sts.size) asked.end({ kind: 'closed' }) })
+    settle(st)
+    req.on('close', () => { clearInterval(st.ping); streams.delete(st); keep(st, valueOf(st.session, st.graph)); dropLater(session); if (asked?.sts.delete(st) && !asked.sts.size) asked.end({ kind: 'closed' }) })
   } else if (route === 'POST /viewport') {
     const j = await readJson(req, 1024)
     if (j.kind !== 'ok') { refuseBody(req, res, j); return }
     const b = j.value
     const bad = ['x', 'y', 'zoom', 'width', 'height'].find(k => typeof b?.[k] !== 'number' || !Number.isFinite(b[k]))
     if (bad) { res.writeHead(400, HEADERS).end(`the field ${bad} of the viewport must be a finite number`); return }
-    // The page has no id, so the viewport goes to each stream at the place of its URL: two tabs of one URL share it
+    // This POST has no web session id, so the viewport goes to each stream at the place of its URL: two tabs of one URL share it
     // (a known limit). A late POST of a place that the page left goes to the streams that are there now, or to none.
     const here = streamsOf(graph).filter(st => st.name === pageName && st.view === view)
     if (!here.length) { res.writeHead(409, HEADERS).end('no open page at this place'); return }
     const vp = { kind: 'some', value: { x: b.x, y: b.y, zoom: b.zoom, width: b.width, height: b.height } }, n = ++vpSeq
     for (const st of here) { st.vp = vp; st.vpAt = n }
     res.writeHead(204, HEADERS).end()
+  } else if (route === 'POST /selection') {
+    const j = await readJson(req, SELECTION_BYTES + 1024)
+    if (j.kind !== 'ok') { refuseBody(req, res, j); return }
+    const sel = parseSelection(j.value)
+    if (sel.kind !== 'ok') { res.writeHead(400, HEADERS).end(sel.error); return }
+    const { session } = j.value
+    if (typeof session !== 'string' || !WEB_SESSION.test(session)) { res.writeHead(400, HEADERS).end(BAD_WEB_SESSION); return }
+    // R2. The view is of the graph of the URL, so a stream at the view shows that graph.
+    const st = [...streams].find(o => o.session === session && o.view === view)
+    if (!st) { res.writeHead(409, HEADERS).end('this web session has no open page at this view'); return }
+    setSelection(st, sel.value)
+    res.writeHead(204, HEADERS).end()
+  } else if (route === 'GET /node' || route === 'GET /edge') {
+    const id = url.searchParams.get('id') ?? ''
+    // A length that the store refuses is an id that no view has.
+    const detail = id && id.length <= 1024 ? detailOf(view, route === 'GET /node' ? 'node' : 'edge', id) : { kind: 'missing' }
+    if (detail.kind === 'missing') { res.writeHead(404, HEADERS).end('the view does not have this item'); return }
+    res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(detail))
   } else if (route === 'POST /answer') {
     // Only the request that waits takes an answer (Ask.tla, Match): a late answer, or one with another id, is dropped.
     // With no request, the body is not read into memory.
@@ -485,10 +580,13 @@ function ownView(graph, id) {
   if (v?.graph !== graph) throw new Error(`view ${id} is not a view of graph ${graph}`)
   return id
 }
+const isAt = p => st => st.name === p.name && (p.view == null || st.view === p.view)
 const selected = p => {
   if (p.view != null) ownView(p.graph, p.view)
-  return streamsOf(p.graph).filter(st => st.name === p.name && (p.view == null || st.view === p.view))
+  return streamsOf(p.graph).filter(isAt(p))
 }
+// The selection also has the web sessions that are away. The camera ops have open pages only.
+const tabsAt = p => [...selected(p), ...awayOf(p.graph).filter(isAt(p))]
 
 // With {node}, each page looks up the node in its own view: the pages of a place can show different views.
 function fly(p, target = {}) {
@@ -506,6 +604,36 @@ function fly(p, target = {}) {
 function viewport(p) {
   const best = selected(p).filter(st => st.vp.kind === 'some').sort((a, b) => b.vpAt - a.vpAt)[0]
   return best ? some(best.vp.value) : none
+}
+
+const rowOf = st => ({ session: st.session, view: st.view, page: st.page, ...shown(st) })
+const selection = p => tabsAt(p).map(rowOf)
+// R6.
+function select(p, items) {
+  const hit = tabsAt(p)
+  for (const st of hit) setSelection(st, items)
+  return hit.map(rowOf)
+}
+
+// The most edges of a node that the details give. The panel says how many are over this limit.
+const DETAIL_EDGES = 200
+const titleOf = (look, id) => new Map(look).get('title') ?? id
+const labelOf = l => l == null ? none : some(l)
+function detailOf(view, kind, id) {
+  if (kind === 'edge') {
+    const e = reader().edgeAt(view, id)
+    if (!e) return { kind: 'missing' }
+    const ends = [{ id: e.src, title: titleOf(e.srcLook, e.src) }, { id: e.tgt, title: titleOf(e.tgtLook, e.tgt) }]
+    return { kind: 'edge', id: e.id, title: titleOf(e.look, e.label ?? e.id), label: labelOf(e.label), props: e.props, direction: { kind: e.sort }, ends }
+  }
+  const n = reader().nodeAt(view, id)
+  if (!n) return { kind: 'missing' }
+  const inView = n.edges.filter(e => e.inView)
+  const edges = inView.slice(0, DETAIL_EDGES).map(e => {
+    const far = e.src === id ? e.tgt : e.src
+    return { id: e.id, label: labelOf(e.label), direction: { kind: e.sort === 'undirected' ? 'undirected' : e.src === id ? 'out' : 'in' }, other: { id: far, title: titleOf(e.farLook, far) } }
+  })
+  return { kind: 'node', id: n.id, title: titleOf(n.look, n.id), labels: n.labels, props: n.props, edges, more: inView.length - edges.length, outside: n.edges.length - inView.length }
 }
 
 // --- cam.snapshot: one page draws a picture of a box, and posts it (#193). The model is tools/quiver/tla/Ask.tla.
@@ -581,7 +709,11 @@ function go(from, to) {
     t.view = newestAt(t, seq)
     if (t.view == null) throw new Error(`no view named ${t.name} in graph ${t.graph}`)
   } else ownView(t.graph, t.view)
-  for (const st of hit) { st.graph = t.graph; st.name = t.name; st.view = t.view; sendAt(st, newestAt(st, seq), seq) }
+  for (const st of hit) {
+    st.graph = t.graph; st.name = t.name; st.view = t.view
+    sendAt(st, newestAt(st, seq), seq)
+    settle(st)
+  }
   return { pages: hit.length }
 }
 
@@ -608,7 +740,7 @@ async function run(code, lang) {
   try { s = db() } catch (e) { return { text: JSON.stringify(failed(`the store did not open (the run did not start): ${e.message}`), null, 1), error: true } }
   const warnings = []
   const used = new Set()
-  const ops = makeOps(s, { fly, pages: placesOf, viewport, go, snapshot }, { until: Date.now() + RUN_MS, warn: w => warnings.push(w), used: g => used.add(g), committed: notify })
+  const ops = makeOps(s, { fly, pages: placesOf, viewport, go, snapshot, selection, select }, { until: Date.now() + RUN_MS, warn: w => warnings.push(w), used: g => used.add(g), committed: notify })
   const abort = () => { const names = []; while (s.openTasks()) { names.push(`task ${s.openTasks()}`); s.rollback() } return names }
   const since = s.lastCommit()
   // runCode can throw after the run: QuickJS aborted at dispose when the code changed a built-in prototype.
@@ -623,7 +755,12 @@ async function run(code, lang) {
   // places that the server holds, so they need no state of their own. With no such page, the result has no behind key.
   const behind = [...used].flatMap(g => placesOf(g).filter(p => p.newest !== p.view).map(p => ({ graph: g, ...placeOut(p) })))
   const late = behind.length ? { behind } : {}
-  const out = 'error' in ran ? { ...failed(ran.error, s.commitsSince(since), ran.rolledBack, ran.logs, warnings), ...late } : { ...warned(warnings), ...late, result: ran.result, logs: ran.logs }
+  // selection gives the counts, not the ids: each run of a graph has this key while a page has a selection, and a
+  // selection holds up to SELECTION_MAX ids. cam.selection gives the ids to the code that asks for them.
+  const picked = [...used].flatMap(g => [...streamsOf(g), ...awayOf(g)].map(st => ({ path: pathOf(st), ...rowOf(st) })).filter(hasItems))
+    .map(r => ({ ...r, nodes: r.nodes.length, edges: r.edges.length }))
+  const chosen = picked.length ? { selection: picked } : {}
+  const out = 'error' in ran ? { ...failed(ran.error, s.commitsSince(since), ran.rolledBack, ran.logs, warnings), ...late, ...chosen } : { ...warned(warnings), ...late, result: ran.result, logs: ran.logs, ...chosen }
   let text = JSON.stringify(out, null, 1)
   if (text.length > RESULT_MAX) text = `${text.slice(0, RESULT_MAX)}\n... (cut at ${RESULT_MAX} characters: read less, with limit and offset)`
   return { text, error: 'error' in out }

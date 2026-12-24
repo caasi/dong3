@@ -63,10 +63,14 @@ const browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader', '-
 const network = [], faults = []
 const isNetwork = t => t.startsWith('Failed to load resource:')
 // Every page of the suite comes from here, so that no flow escapes the fault check.
-async function newPage() {
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true }), page = await ctx.newPage()
+async function newPage(options = {}) {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, ...options }), page = await ctx.newPage()
   page.on('pageerror', e => faults.push(String(e)))
-  page.on('console', m => { if (m.type() === 'error') (isNetwork(m.text()) ? network : faults).push(m.text()) })
+  page.on('console', m => {
+    if (m.type() === 'error') (isNetwork(m.text()) ? network : faults).push(m.text())
+    // The browser reports a WebGL call that is not valid as a warning.
+    if (m.type() === 'warning' && m.text().includes('INVALID_')) faults.push(m.text())
+  })
   return { ctx, page }
 }
 async function open(u = url) {
@@ -495,12 +499,10 @@ await test('a directed edge has the head of an arrow at its tgt end, as a line a
   assert.deepEqual(await page.evaluate(() => { const { lines, heads, curves } = window.__quiver.G; return { lines, heads, curves } }), { lines: 2, heads: 1, curves: 2 })
   // Only the WebGL canvas: the names of the nodes are on another canvas, beside the left ends.
   await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
-  await sleep(500)
-  const shot = (await page.screenshot()).toString('base64')
   // How wide the drawing is near each end of each edge: the most pixels that are not the background in one column
   // of a box. The box starts 12 px off the center of the node, so the point of the node is not in it. A stroke is a
   // few px wide, and the head of an arrow is wider. The page has y up (toScreen).
-  const counts = await page.evaluate(async b64 => {
+  const widths = async () => { await sleep(500); return page.evaluate(async b64 => {
     const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode()
     const c = document.createElement('canvas'); c.width = img.width; c.height = img.height
     const g2 = c.getContext('2d'); g2.drawImage(img, 0, 0)
@@ -509,14 +511,34 @@ await test('a directed edge has the head of an arrow at its tgt end, as a line a
     const drawn = (x, y, w, h) => { const d = g2.getImageData(Math.round(x), Math.round(y), w, h).data; const col = new Array(w).fill(0); for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) > 24) col[(i / 4) % w]++; return Math.max(...col) }
     const sx = x => W / 2 + (x - cam.x) * cam.k, sy = y => H / 2 - (y - cam.y) * cam.k
     return [0, 1, 2, 3].map(i => [drawn(sx(0) + 12, sy(6 * i) - 9, 14, 18), drawn(sx(20) - 26, sy(6 * i) - 9, 14, 18)])
-  }, shot)
+  }, (await page.screenshot()).toString('base64')) }
+  const heads = (counts, when) => {
   const [[l0, r0], [l1, r1], [l2, r2], [l3, r3]] = counts
-  const all = JSON.stringify(counts)
+  const all = `${when}: ${JSON.stringify(counts)}`
   assert.ok(l0 > 0 && l1 > 0 && l2 > 0 && l3 > 0 && r0 > 0 && r1 > 0 && r2 > 0 && r3 > 0, `each edge is drawn near each end: ${all}`)
   assert.ok(r0 >= l0 + 3, `e0 (l0 -> r0, a line) has its head at the right: ${all}`)
   assert.equal(l1, r1, `e1 (undirected, a line) is the same at both ends: ${all}`)
   assert.ok(l2 >= r2 + 3, `e2 (r2 -> l2, a curve) has its head at the left: ${all}`)
   assert.equal(l3, r3, `e3 (undirected, a curve) is the same at both ends: ${all}`)
+  }
+  heads(await widths(), 'no selection')
+  // A selected edge keeps its shape: the band goes around a head only where the edge has one.
+  await run(`yield cam.select('/g/arrows/main', { edges: ['e0', 'e1', 'e2', 'e3'] })`)
+  await page.waitForFunction(() => window.__quiver.selection.edges.length === 4)
+  heads(await widths(), 'each edge selected')
+  // Far out, the two points of e0 lie on each other, and the scene draws no line between them. Only the selected line can
+  // give a band there. The four places are 4 or 5 px from the middle of e0, where the band of a short line is.
+  await run(`yield cam.select('/g/arrows/main', { edges: ['e0'] })`)
+  await page.waitForFunction(() => window.__quiver.selection.edges.length === 1)
+  // e0 is 20 units long and a point is 2 px wide here: at 0.05 the points lie on each other, at 0.1 they touch, and at
+  // 0.101 and 0.1025 the part from rim to rim is under 0.1 px, which the mask does not catch.
+  const mid = await page.evaluate(() => [innerWidth / 2, innerHeight / 2])
+  for (const k of [0.05, 0.1, 0.101, 0.1025]) {
+    await page.evaluate(k => { Object.assign(window.__quiver.cam, { x: 10, y: 0, k }); dispatchEvent(new Event('resize')) }, k)
+    await sleep(300)
+    const band = await Promise.all([[0, -4], [0, 4], [-5, 0], [5, 0]].map(([dx, dy]) => page.evaluate(([x, y]) => window.__quiver.pixel(x, y), [mid[0] + dx, mid[1] + dy])))
+    assert.ok(band.some(c => Math.abs(c[0] - 0x84) < 8 && Math.abs(c[1] - 0xb9) < 8 && Math.abs(c[2] - 0xcb) < 8), `a band goes around a selected line that is about as long as a point, at zoom ${k}: ${JSON.stringify(band)}`)
+  }
   await closed(ctx)
 })
 
@@ -619,6 +641,640 @@ await test('cam.snapshot: the page draws a picture of a box for its own camera, 
   // A lost GL context draws nothing: the page gives no answer, not an empty picture.
   await page.evaluate(() => document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext())
   assert.deepEqual(await run(`return yield ${far}`), { kind: 'timeout' })
+  await closed(ctx)
+})
+
+// The camera of the tests is at (0, 0) with zoom 1, so a world point (x, y) is at (640 + x, 360 - y).
+await run(`yield* task('sel', function* () {
+  yield g.addGraph('/g/s')
+  yield g.addNodes('/g/s', [{ id: 'a', labels: ['Person'], props: { age: 3, note: '<b>x</b>' } }, { id: 'b' }, { id: 'c' }, { id: 'd' }, { id: 'e' }])
+  yield g.addEdges('/g/s', [{ id: 'ab', src: 'a', tgt: 'b', label: 'knows' }, { id: 'loop', src: 'c', tgt: 'c' }, { id: 'de', src: 'd', tgt: 'e' }])
+  yield view.show('/g/s/main', ['a', 'b', 'c', { id: 'd', title: 'Dee' }, 'e'], { edges: [{ id: 'de', width: 60 }] })
+  yield view.place('/g/s/main', [['a', -200, 0], ['b', 200, 0], ['c', 0, 150], ['d', -200, -200], ['e', 200, -200]])
+})`)
+const at = (x, y) => [640 + x, 360 - y]
+async function openSel(options = {}) {
+  const { ctx, page } = await newPage({ viewport: { width: 1280, height: 720 }, ...options })
+  await page.goto(url.replace('/g/g/a?', '/g/s/main?'))
+  await page.waitForFunction(() => window.__quiver?.newest !== undefined && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
+  // The first fit comes with the first draw, so the camera of the test comes after it.
+  await sleep(200)
+  await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k: 1 }); dispatchEvent(new Event('resize')) })
+  await sleep(200)
+  return { ctx, page }
+}
+const selOf = page => page.evaluate(() => window.__quiver.selection)
+const none = { nodes: [], edges: [] }
+const selIs = (page, want) => page.waitForFunction(w => JSON.stringify(window.__quiver.selection) === w, JSON.stringify(want), { timeout: 8000 })
+// The tabs that earlier tests closed have rows too, with page 'away'. These tests read the open pages.
+const openSelection = async path => (await run(`return yield cam.selection('${path}')`)).filter(r => r.page === 'open')
+const serverSel = async () => (await openSelection('/g/s/main')).map(({ nodes, edges }) => ({ nodes, edges }))
+const serverIs = (...want) => until(`the server has ${JSON.stringify(want)}`, async () => JSON.stringify(await serverSel()) === JSON.stringify(want))
+// The event of a click replaces what the page shows, so a second click that comes before the event of the first can
+// lose it (a known limit). The wait is the time of a human between two clicks.
+const clickAt = async (page, x, y) => { await page.mouse.click(...at(x, y)); await sleep(150) }
+async function shiftClick(page, x, y) { await page.keyboard.down('Shift'); await clickAt(page, x, y); await page.keyboard.up('Shift') }
+const panelText = page => page.locator('#panel').innerText()
+
+await test('a click selects a node or an edge: the hit areas, node over edge, and the server has the selection', async () => {
+  const { ctx, page } = await openSel()
+  for (const [x, y, want, why] of [
+    [-200, 0, { nodes: ['a'], edges: [] }, 'the center of a node'],
+    [-200, 22, { nodes: ['a'], edges: [] }, 'the edge of the 44 px target'],
+    [-200, 24, none, '2 px outside'],
+    [0, 12, { nodes: [], edges: ['ab'] }, 'the edge of the 24 px band'],
+    [0, -14, none, '2 px outside the band'],
+    [-190, 0, { nodes: [], edges: ['ab'] }, 'on the line of an edge and near a node: the drawn shape wins over the minimum area'],
+    [-190, 3, { nodes: ['a'], edges: [] }, 'off the line, in both minimum areas: the node wins'],
+    [22, 172, { nodes: [], edges: ['loop'] }, 'the far side of a loop'],
+    [0, -172, { nodes: [], edges: ['de'] }, 'a wide edge takes a click up to half its width'],
+    [0, -166, none, 'and no farther'],
+    [80, -155, { nodes: [], edges: ['de'] }, 'the arrow head of a wide edge, 45 px from its center line'],
+    [80, -143, none, 'and not past the head'],
+  ]) {
+    await clickAt(page, x, y)
+    assert.deepEqual(await selOf(page), want, `${why} (${x}, ${y})`)
+    await serverIs(want)
+  }
+  await closed(ctx)
+})
+
+await test('Shift-click adds and removes, a click on nothing ends the selection, a drag pans and selects nothing', async () => {
+  const { ctx, page } = await openSel()
+  await clickAt(page, -200, 0)
+  await shiftClick(page, 200, 0)
+  await shiftClick(page, 0, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['a', 'b'], edges: ['ab'] })
+  await shiftClick(page, -200, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['b'], edges: ['ab'] })
+  await shiftClick(page, 0, 80)
+  assert.deepEqual(await selOf(page), { nodes: ['b'], edges: ['ab'] }, 'Shift-click on nothing changes nothing')
+  await serverIs({ nodes: ['b'], edges: ['ab'] })
+  await clickAt(page, 200, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['b'], edges: [] }, 'a click selects only its item')
+  await clickAt(page, 0, 80)
+  assert.deepEqual(await selOf(page), none)
+  await serverIs(none)
+  await page.mouse.move(...at(-200, 0)); await page.mouse.down(); await page.mouse.move(...at(-140, 30), { steps: 5 }); await page.mouse.up()
+  assert.deepEqual(await selOf(page), none, 'a drag from a node selects nothing')
+  assert.deepEqual(await page.evaluate(() => [window.__quiver.cam.x, window.__quiver.cam.y]), [-60, -30], 'it pans')
+  await page.mouse.move(...at(-140, 30)); await page.mouse.down(); await page.mouse.move(at(-140, 30)[0] + 3, at(-140, 30)[1] + 3); await page.mouse.up()
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] })
+  assert.deepEqual(await page.evaluate(() => [window.__quiver.cam.x, window.__quiver.cam.y]), [-60, -30], 'it does not pan')
+  await page.mouse.move(...at(-140, 30))
+  await page.waitForFunction(() => document.getElementById('gl').style.cursor === 'pointer')
+  await closed(ctx)
+})
+
+await test('the panel shows the details of one item as text, a list for more, and Close ends the selection', async () => {
+  const { ctx, page } = await openSel()
+  assert.equal(await page.locator('#panel').isVisible(), false)
+  // The sum of the alpha of the canvas of the names: less while the names of items that are not selected are dim.
+  const ink = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+    const c = document.getElementById('text'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    let sum = 0; for (let i = 3; i < d.length; i += 4) sum += d[i]
+    done(sum)
+  }))))
+  const bright = await ink()
+  assert.ok(bright > 0, 'the view has names')
+  await clickAt(page, -200, 0)
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))
+  const some = await ink()
+  assert.ok(some < bright, `the names of the other items are dim: ${some} < ${bright}`)
+  await run(`yield cam.select('/g/s/main', { nodes: ['a', 'b', 'c', 'd', 'e'] })`)
+  await page.waitForFunction(() => window.__quiver.selection.nodes.length === 5)
+  const allNodes = await ink()
+  assert.ok(allNodes > some, `a selected item keeps its name: ${allNodes} > ${some}`)
+  await clickAt(page, 200, 300)
+  await page.waitForFunction(() => window.__quiver.selection.nodes.length === 0)
+  const again = await ink()
+  assert.ok(Math.abs(again - bright) < bright / 1000, `no selection: the names as before: ${again}, ${bright}`)
+  await clickAt(page, -200, 0)
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))
+  const one = await panelText(page)
+  for (const text of ['Person', 'age', '3', '<b>x</b>', 'EDGES', 'knows']) assert.ok(one.includes(text), `${text} in ${one}`)
+  assert.equal(await page.locator('#panel b').count(), 0, 'a prop is text, not HTML')
+  await shiftClick(page, 0, -200)
+  assert.match(await panelText(page), /2 items[\s\S]*a[\s\S]*de/)
+  await page.locator('#panel .row').nth(1).click()
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
+  assert.match(await panelText(page), /ENDS\s*Dee\s*\u2192\s*e/)
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: ['de'] }, 'a row keeps the selection')
+  await page.getByRole('button', { name: 'BACK' }).click()
+  await page.getByRole('button', { name: 'CLOSE' }).click()
+  assert.equal(await page.locator('#panel').isVisible(), false)
+  await serverIs(none)
+  await closed(ctx)
+})
+
+await test('the agent sets the selection of each page, two tabs do not share one, a view change cuts it, and a reload keeps it', async () => {
+  const { ctx, page } = await openSel()
+  const two = await openSel()
+  const all = { nodes: ['a', 'e'], edges: ['ab'] }, less = { nodes: ['a'], edges: ['ab'] }, b = { nodes: ['b'], edges: [] }
+  await run(`yield cam.select('/g/s/main', { nodes: ['a', 'e'], edges: ['ab'] })`)
+  await selIs(page, all)
+  await selIs(two.page, all)
+  assert.match(await panelText(page), /3 items/)
+  const whole = JSON.parse((await call('run', { code: `return yield g.count('/g/s')` })).content[0].text)
+  assert.deepEqual(whole.selection.filter(r => r.page === 'open').map(({ nodes, edges }) => ({ nodes, edges })), [all, all].map(s => ({ nodes: s.nodes.length, edges: s.edges.length })))
+  await clickAt(two.page, 200, 0)
+  await selIs(two.page, b)
+  await serverIs(all, b)
+  assert.deepEqual(await selOf(page), all, 'the other tab keeps its own')
+  await closed(two.ctx)
+  await run(`yield* task('rm', function* () { yield view.remove('/g/s/main', ['e']) })`)
+  await selIs(page, less)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 4)
+  await page.goBack()
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 5, null, { timeout: 8000 })
+  await selIs(page, less)
+  await page.reload()
+  await page.waitForFunction(() => window.__quiver?.G.ids.length === 5, null, { timeout: 15000 })
+  await selIs(page, less)
+  assert.match(await panelText(page), /2 items/)
+  await run(`yield* task('back', function* () { yield view.add('/g/s/main', ['e']); yield view.place('/g/s/main', [['e', 200, -200]]) })`)
+  await closed(ctx)
+})
+
+await test('a late POST is refused and the page shows what the server has, and Back to another graph shows the selection of that graph', async () => {
+  await run(`yield* task('other', function* () { yield g.addGraph('/g/o'); yield g.addNodes('/g/o', [{ id: 'a' }, { id: 'z' }]); yield view.show('/g/o/main', ['a', 'z']) })`)
+  const { ctx, page } = await openSel()
+  await clickAt(page, -200, 0)
+  await serverIs({ nodes: ['a'], edges: [] })
+  const held = []
+  await page.route('**/selection?*', route => held.push(route))
+  await clickAt(page, 200, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['b'], edges: [] }, 'the page shows the click at once')
+  await run(`yield* task('rm', function* () { yield view.remove('/g/s/main', ['e']) })`)
+  await selIs(page, { nodes: ['a'], edges: [] })
+  const answer = page.waitForResponse(r => r.url().includes('/selection?'))
+  await held[0].continue()
+  assert.equal((await answer).status(), 409)
+  await serverIs({ nodes: ['a'], edges: [] })
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] })
+  await page.unroute('**/selection?*')
+  await run(`yield cam.go('/g/s/main', '/g/o/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await selIs(page, none)
+  await run(`yield cam.select('/g/o/main', { nodes: ['z'] })`)
+  await selIs(page, { nodes: ['z'], edges: [] })
+  await page.goBack()
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 4, null, { timeout: 8000 })
+  await selIs(page, { nodes: ['a'], edges: [] })
+  await page.goForward()
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2, null, { timeout: 8000 })
+  await selIs(page, { nodes: ['z'], edges: [] })
+  await run(`yield* task('back', function* () { yield view.add('/g/s/main', ['e']); yield view.place('/g/s/main', [['e', 200, -200]]) })`)
+  await closed(ctx)
+})
+
+await test('a phone: a tap selects, a long press adds and removes, and the panel is at the bottom with a limit', async () => {
+  const { ctx, page } = await openSel({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+  // At zoom 0.5, the nodes a and b are at 95 and 295 of the 390 px of the screen.
+  await page.evaluate(() => { window.__quiver.cam.k = 0.5; dispatchEvent(new Event('resize')) })
+  const cdp = await ctx.newCDPSession(page)
+  const touch = async (x, y, ms) => {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    await sleep(ms)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await sleep(100)
+  }
+  await touch(95, 422, 50)
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] })
+  await touch(295, 422, 800)
+  assert.deepEqual(await selOf(page), { nodes: ['a', 'b'], edges: [] }, 'a long press adds, and its release does nothing')
+  await touch(295, 422, 800)
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] })
+  await touch(195, 300, 800)
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] }, 'a long press on nothing changes nothing')
+  const box = await page.locator('#panel').boundingBox()
+  assert.equal(await page.locator('#mini').isVisible(), false, 'the minimap does not show through the panel')
+  assert.ok(box.x === 0 && box.width === 390 && Math.abs(box.y + box.height - 844) < 1 && box.height <= 0.45 * 844 + 1, JSON.stringify(box))
+  await closed(ctx)
+})
+
+await test('a drawn shape wins over a minimum area: a click inside a large disc takes it, not a point node near it', async () => {
+  await run(`yield* task('hit', function* () {
+    yield g.addGraph('/g/hit')
+    yield g.addNodes('/g/hit', [{ id: 'disc' }, { id: 'point' }])
+    yield view.show('/g/hit/main', [{ id: 'disc', radius: 60 }, 'point'])
+    yield view.place('/g/hit/main', [['disc', 0, 0], ['point', 75, 0]])
+  })`)
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/hit/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await clickAt(page, 55, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['disc'], edges: [] }, '5 px inside the disc and 20 px from the point')
+  await clickAt(page, 65, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['point'], edges: [] }, 'outside the disc')
+  await closed(ctx)
+})
+
+await test('each selected item has a row, and the list scrolls inside the panel; a short window has the panel at the bottom', async () => {
+  const ids = Array.from({ length: 300 }, (_, i) => 'n' + String(i).padStart(3, '0'))
+  await run(`yield* task('many', function* () {
+    yield g.addGraph('/g/many')
+    yield g.addNodes('/g/many', ${JSON.stringify(ids.map(id => ({ id })))})
+    yield view.show('/g/many/main', ${JSON.stringify(ids)})
+  })`)
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/many/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 300)
+  await run(`yield cam.select('/g/many/main', { nodes: ${JSON.stringify(ids)} })`)
+  await page.waitForFunction(() => window.__quiver.selection.nodes.length === 300)
+  assert.equal(await page.locator('#panel .row').count(), 300)
+  assert.ok(await page.evaluate(() => { const p = document.getElementById('panel'), s = p.querySelector('.scroll'); return s.scrollHeight > s.clientHeight && p.scrollHeight === p.clientHeight && p.getBoundingClientRect().bottom < innerHeight }), 'the list scrolls, the panel does not')
+  await page.locator('#panel .row').nth(299).click()
+  await page.waitForFunction(() => document.querySelector('#panel h1').textContent === 'n299')
+  // BACK returns the list to the place where the row was opened.
+  await page.getByRole('button', { name: 'BACK' }).click()
+  const listAt = () => page.evaluate(() => {
+    const p = document.querySelector('#panel .scroll'), rows = [...p.querySelectorAll('.row')], top = p.getBoundingClientRect().top
+    return { top: p.scrollTop, first: rows.findIndex(r => r.getBoundingClientRect().bottom > top) }
+  })
+  await page.evaluate(() => { document.querySelector('#panel .scroll').scrollTop = 3000 })
+  await sleep(200)
+  const before = await listAt()
+  assert.equal(before.top, 3000)
+  assert.ok(await page.getByRole('button', { name: 'CLOSE' }).isVisible() && await page.locator('#panel h1').isVisible(), 'the title and CLOSE stay while the list scrolls')
+  assert.ok(await page.evaluate(() => { const b = document.querySelector('#panel h1').getBoundingClientRect(), p = document.getElementById('panel').getBoundingClientRect(); return b.top >= p.top && b.bottom <= p.bottom }), 'the title is inside the panel')
+  // A selection event renders the list again: its scroll position stays.
+  const scrollTop = () => page.evaluate(() => document.querySelector('#panel .scroll').scrollTop)
+  await run(`yield cam.select('/g/many/main', { nodes: ${JSON.stringify(ids.slice(0, 299))} })`)
+  await page.waitForFunction(() => window.__quiver.selection.nodes.length === 299)
+  assert.equal(await scrollTop(), 3000, 'the list keeps its place when the selection changes')
+  await run(`yield cam.select('/g/many/main', { nodes: ${JSON.stringify(ids)} })`)
+  await page.waitForFunction(() => window.__quiver.selection.nodes.length === 300)
+  assert.equal(await scrollTop(), 3000)
+  await page.locator('#panel .row').nth(before.first + 3).click()
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))
+  await page.getByRole('button', { name: 'BACK' }).click()
+  await sleep(200)
+  assert.deepEqual(await listAt(), before)
+  await page.locator('#panel .row').nth(299).click()
+  await page.setViewportSize({ width: 667, height: 320 })
+  await page.getByRole('button', { name: 'BACK' }).click()
+  const box = await page.locator('#panel').boundingBox()
+  assert.ok(box.x === 0 && box.width === 667 && Math.abs(box.y + box.height - 320) < 1 && box.height >= 100 && box.height <= 0.45 * 320 + 1, JSON.stringify(box))
+  await closed(ctx)
+})
+
+await test('a long title scrolls with the details of its item, and CLOSE stays', async () => {
+  await run(`yield* task('long', function* () {
+    // A title has at most 1,024 characters.
+    yield g.addGraph('/g/long')
+    yield g.addNodes('/g/long', [{ id: 'n', props: { last: 'the end' } }, { id: 'm' }])
+    yield view.show('/g/long/main', [{ id: 'n', title: ${JSON.stringify('word '.repeat(200))} }, 'm'])
+    yield view.place('/g/long/main', [['n', 0, 0], ['m', 300, 0]])
+  })`)
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/long/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await run(`yield cam.select('/g/long/main', { nodes: ['n'] })`)
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('the end'))
+  const inPanel = sel => page.evaluate(sel => {
+    const p = document.getElementById('panel').getBoundingClientRect(), list = [...document.querySelectorAll(sel)], b = list.at(-1).getBoundingClientRect()
+    return b.height > 0 && b.top >= p.top && b.bottom <= p.bottom
+  }, sel)
+  assert.equal(await inPanel('#panel dd'), false, 'the title is longer than the panel')
+  const mini = () => page.evaluate(() => { const m = document.querySelector('#panel .mini'); return { shows: m.getBoundingClientRect().width > 0, cut: m.scrollWidth > m.clientWidth, lines: Math.round(m.getBoundingClientRect().height / (1.35 * parseFloat(getComputedStyle(m).fontSize))), text: m.textContent.slice(0, 9) } })
+  assert.equal((await mini()).shows, false, 'at the top the full title shows, and the short one does not')
+  await page.evaluate(() => { const s = document.querySelector('#panel .scroll'); s.scrollTop = s.scrollHeight })
+  // The small line comes when the first line of the full title is gone, not before.
+  const edge = await page.evaluate(() => { const s = document.querySelector('#panel .scroll'), h = s.querySelector('h1'); return h.offsetTop - s.offsetTop + parseFloat(getComputedStyle(h).lineHeight) })
+  assert.ok(edge > 20 && edge < 80, String(edge))
+  for (const [at, shows] of [[edge - 2, false], [edge, true]]) {
+    await page.evaluate(at => { document.querySelector('#panel .scroll').scrollTop = at }, at)
+    await page.waitForFunction(shows => document.getElementById('panel').classList.contains('past') === shows, shows)
+  }
+  await page.evaluate(() => { const s = document.querySelector('#panel .scroll'); s.scrollTop = s.scrollHeight })
+  assert.deepEqual(await mini(), { shows: true, cut: true, lines: 1, text: 'word word' }, 'when the start of the full title is gone, one cut line of it shows beside CLOSE')
+  assert.equal(await inPanel('#panel dd'), true, 'the last property comes into the panel')
+  assert.equal(await inPanel('#panel .top button'), true, 'CLOSE stays in the panel')
+  const top = await page.evaluate(() => document.querySelector('#panel .scroll').scrollTop)
+  assert.ok(top > 0)
+  const view = await page.evaluate(() => window.__quiver.place.view)
+  // The bar at the top left has the id of the view, so its text changes one time. The load bar (#load) shows the move.
+  await page.evaluate(() => {
+    window.changes = { panel: 0, hint: 0, warn: 0, hud: 0 }
+    window.watch = Object.keys(window.changes).map(id => { const o = new MutationObserver(list => { window.changes[id] += list.length }); o.observe(document.getElementById(id), { childList: true, subtree: true, attributes: true, characterData: true }); return o })
+  })
+  await run(`yield* task('move', function* () { yield view.place('/g/long/main', [['m', 310, 0]]) })`)
+  await page.waitForFunction(v => window.__quiver.place.view !== v && window.__quiver.G.ids.length === 2, view)
+  await sleep(500)
+  assert.equal(await page.evaluate(() => document.querySelector('#panel .scroll').scrollTop), top, 'the item keeps its scroll position when the page moves to a new view')
+  assert.deepEqual(await page.evaluate(() => { window.watch.forEach(o => o.disconnect()); return window.changes }), { panel: 0, hint: 0, warn: 0, hud: 1 }, 'a move to another view changes no HTML but the id of the view in the bar')
+  // Another graph has a node with the same id. Its details are slow: the panel must not show the details of the first graph.
+  await run(`yield* task('long2', function* () {
+    yield g.addGraph('/g/long2')
+    yield g.addNodes('/g/long2', [{ id: 'n', props: { other: 'elsewhere' } }])
+    yield view.show('/g/long2/main', ['n'])
+    yield view.place('/g/long2/main', [['n', 0, 0]])
+  })`)
+  await page.route('**/g/long2/**/node?*', async r => { await sleep(1500); await r.continue() })
+  await run(`yield cam.go('/g/long/main', '/g/long2/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 1)
+  await run(`yield cam.select('/g/long2/main', { nodes: ['n'] })`)
+  await page.waitForFunction(() => window.__quiver.selection.nodes.length === 1)
+  await sleep(300)
+  assert.equal((await panelText(page)).includes('the end'), false, 'no details of the same id in another graph')
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('elsewhere'))
+  await page.unroute('**/g/long2/**/node?*')
+  // Two selections whose rows look the same: a row opens the item of the selection that shows.
+  await run(`yield* task('same', function* () {
+    yield g.addGraph('/g/same')
+    yield g.addNodes('/g/same', ['a', 'b', 'c', 'd'].map(id => ({ id, props: { which: 'is ' + id } })))
+    yield view.show('/g/same/main', ['a', 'b', 'c', 'd'].map(id => ({ id, title: 'same' })))
+    yield view.place('/g/same/main', [['a', 0, 0], ['b', 100, 0], ['c', 200, 0], ['d', 300, 0]])
+  })`)
+  await run(`yield cam.go('/g/long2/main', '/g/same/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 4)
+  for (const [ids, first] of [[['a', 'b'], 'is a'], [['c', 'd'], 'is c']]) {
+    await run(`yield cam.select('/g/same/main', { nodes: ${JSON.stringify(ids)} })`)
+    await page.waitForFunction(ids => JSON.stringify(window.__quiver.selection.nodes) === JSON.stringify(ids), ids)
+    await page.locator('#panel .row').first().click()
+    await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))
+    assert.ok((await page.locator('#panel').innerText()).includes(first), `the first row of ${ids} opens ${first}`)
+    await page.getByRole('button', { name: 'BACK' }).click()
+  }
+  await closed(ctx)
+})
+
+await test('a large disc takes a click in its whole size, a snapshot has no selection, the panel stays above the minimap, and a failed read says so and is read again', async () => {
+  await run(`yield* task('big', function* () {
+    yield g.addGraph('/g/big')
+    yield g.addNodes('/g/big', [{ id: 'n', props: Object.fromEntries(Array.from({ length: 60 }, (_, i) => ['p' + i, i])) }, { id: 'm' }])
+    yield view.show('/g/big/main', [{ id: 'n', radius: 60 }, 'm'])
+    yield view.place('/g/big/main', [['n', 0, 0], ['m', 300, 0]])
+  })`)
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/big/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await page.route('**/node?*', r => r.abort())
+  await clickAt(page, 58, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['n'], edges: [] }, '58 px from the center of a disc of radius 60')
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('The details did not load.'))
+  assert.equal((await panelText(page)).includes('PROPERTIES'), false)
+  await clickAt(page, 0, -64)
+  assert.deepEqual(await selOf(page), none, '4 px outside the disc')
+  await page.unroute('**/node?*')
+  const shot = async () => fs.readFileSync((await run(`return yield cam.snapshot('/g/big/main', { box: { x: 0, y: 0, width: 400, height: 300 }, px: 400 })`)).path)
+  const plain = await shot()
+  await clickAt(page, 0, 0)
+  await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))
+  assert.ok((await shot()).equals(plain), 'the picture of the agent is the same with a selection')
+  const panel = await page.locator('#panel').boundingBox(), mini = await page.locator('#mini').boundingBox()
+  assert.ok(panel.y + panel.height <= mini.y, `a long panel ends above the minimap: ${JSON.stringify({ panel, mini })}`)
+  await closed(ctx)
+})
+
+await test('while the drawing is not the view of the URL, a click and a long press do nothing and no hand cursor shows', async () => {
+  await run(`yield* task('twin', function* () {
+    yield g.addGraph('/g/twin')
+    yield g.addNodes('/g/twin', [{ id: 'a' }, { id: 'b' }])
+    yield view.show('/g/twin/main', ['a', 'b'])
+    yield view.show('/g/s/other', ['a', 'b'])
+  })`)
+  for (const to of ['/g/twin/main', '/g/s/other']) {
+    const { ctx, page } = await openSel({ hasTouch: true })
+    const cdp = await ctx.newCDPSession(page)
+    const longPress = async (x, y) => {
+      const [sx, sy] = at(x, y)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: sx, y: sy }] })
+      await sleep(800)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await sleep(150)
+    }
+    const cursor = () => page.evaluate(() => document.getElementById('gl').style.cursor)
+    await clickAt(page, 200, 0)
+    await serverIs({ nodes: ['b'], edges: [] })
+    await page.mouse.move(...at(-200, 0))
+    await page.waitForFunction(() => document.getElementById('gl').style.cursor === 'pointer')
+    const held = [], posts = []
+    await page.route(u => u.pathname.endsWith('/data'), r => held.push(r))
+    page.on('request', r => { if (r.method() === 'POST' && r.url().includes('/selection?')) posts.push(r.url()) })
+    await run(`yield cam.go('/g/s/main', '${to}')`)
+    await until('the load of the new view is held', () => held.length === 1)
+    // The stream gives the selection of the new place: empty in another graph, b in another view of the graph.
+    const want = to === '/g/s/other' ? { nodes: ['b'], edges: [] } : none
+    await selIs(page, want)
+    assert.equal(await cursor(), '', `${to}: the hand cursor goes with the move`)
+    await page.mouse.move(at(-200, 0)[0] + 1, at(-200, 0)[1])
+    assert.equal(await cursor(), '', `${to}: no hand cursor over the old drawing`)
+    await clickAt(page, -200, 0)
+    await clickAt(page, 0, 80)
+    await longPress(-200, 0)
+    assert.deepEqual(await selOf(page), want, `${to}: the selection does not change`)
+    assert.deepEqual(posts, [], `${to}: no POST`)
+    await held[0].continue()
+    await page.waitForFunction(() => !window.__quiver.loading && window.__quiver.G.ids.length === 2)
+    await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k: 1 }); dispatchEvent(new Event('resize')) })
+    const [x, y] = await page.evaluate(() => { const g = window.__quiver.G, i = g.ids.indexOf('a'); return [g.x[i], g.y[i]] })
+    await clickAt(page, x, y)
+    assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] }, `${to}: a click works again after the draw`)
+    assert.equal(posts.length, 1)
+    await closed(ctx)
+  }
+})
+
+await test('a POST of a selection that fails: the page shows again the last value that the server sent', async () => {
+  const { ctx, page } = await openSel()
+  await clickAt(page, -200, 0)
+  await serverIs({ nodes: ['a'], edges: [] })
+  const a = { nodes: ['a'], edges: [] }
+  for (const [why, fail] of [['refused', r => r.fulfill({ status: 413, body: 'too large' })], ['a failed fetch', r => r.abort()]]) {
+    const held = []
+    await page.route('**/selection?*', r => held.push(r))
+    await shiftClick(page, 200, 0)
+    assert.deepEqual(await selOf(page), { nodes: ['a', 'b'], edges: [] }, `${why}: the page shows the click at once`)
+    await fail(held[0])
+    await selIs(page, a)
+    assert.equal(await page.locator('#panel .row').count(), 0, `${why}: the panel has no list`)
+    await serverIs(a)
+    await page.unroute('**/selection?*')
+  }
+  await closed(ctx)
+})
+
+// Two pairs of discs whose edges are too short to show, so each pair has a mark. h1, h2: radius 10, centers 28 px
+// apart, so the tick is at x = 13 to 15 and y = -4 to 4, and the line of each hidden edge is at x = 12 to 16. d1, d2:
+// radius 30, centers 66 px apart, 150 px lower, so the minimum area of its tick goes past the two discs. e1, e2: as h1
+// and h2, 150 px higher, with one edge, so its line is straight: two parallel edges bend off y = 0.
+await run(`yield* task('hidden', function* () {
+  yield g.addGraph('/g/hidden')
+  yield g.addNodes('/g/hidden', ['d1', 'd2', 'e1', 'e2', 'h1', 'h2'].map(id => ({ id })))
+  yield g.addEdges('/g/hidden', [{ id: 'd', src: 'd1', tgt: 'd2' }, { id: 'one', src: 'e1', tgt: 'e2' }, { id: 'h', src: 'h1', tgt: 'h2' }, { id: 'back', src: 'h2', tgt: 'h1' }])
+  // No names: a name lies over a mark that is this close to its node.
+  yield view.show('/g/hidden/main', [['d1', 30], ['d2', 30], ['h1', 10], ['h2', 10], ['e1', 10], ['e2', 10]].map(([id, radius]) => ({ id, radius, title: '' })))
+  yield view.place('/g/hidden/main', [['h1', 0, 0], ['h2', 28, 0], ['d1', 0, -150], ['d2', 66, -150], ['e1', 0, 150], ['e2', 28, 150]])
+})`)
+async function openHidden() {
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/hidden/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 6 && !window.__quiver.loading)
+  await sleep(200)
+  return { ctx, page }
+}
+const onlyEdges = (...edges) => ({ nodes: [], edges })
+const hiddenIs = want => until(`the server has ${JSON.stringify(want)}`, async () => JSON.stringify((await openSelection('/g/hidden/main')).map(({ nodes, edges }) => ({ nodes, edges }))) === JSON.stringify([want]))
+
+await test('a hidden edge takes no click: its line, off the mark, gives the node near it', async () => {
+  const { ctx, page } = await openHidden()
+  await clickAt(page, 12, 150)
+  assert.deepEqual(await selOf(page), { nodes: ['e1'], edges: [] })
+  await closed(ctx)
+})
+
+await test('a click on a mark selects all its hidden edges, and a node wins on its disc and between minimum areas', async () => {
+  const { ctx, page } = await openHidden()
+  for (const [x, y, want, why] of [
+    [14, 0, onlyEdges('back', 'h'), 'the middle of the tick'],
+    [14, -4, onlyEdges('back', 'h'), 'the end of the tick'],
+    [9, 0, { nodes: ['h1'], edges: [] }, 'a disc beside the tick'],
+    [14, -16, { nodes: ['h1'], edges: [] }, 'in the minimum areas of the mark and of two nodes'],
+    [33, -160, onlyEdges('d'), 'in the minimum area of the mark alone'],
+    [33, -172, none, 'and not farther than 12 px from the tick'],
+  ]) {
+    await clickAt(page, x, y)
+    assert.deepEqual(await selOf(page), want, `${why} (${x}, ${y})`)
+    await hiddenIs(want)
+  }
+  await page.mouse.move(...at(14, 0))
+  await page.waitForFunction(() => document.getElementById('gl').style.cursor === 'pointer')
+  await clickAt(page, 0, 0)
+  await shiftClick(page, 14, 0)
+  await hiddenIs({ nodes: ['h1'], edges: ['back', 'h'] })
+  await shiftClick(page, 14, 0)
+  await hiddenIs({ nodes: ['h1'], edges: [] })
+  // Only some of the edges of the mark are selected: a Shift-click adds the others.
+  await run(`yield cam.select('/g/hidden/main', { edges: ['h'] })`)
+  await selIs(page, onlyEdges('h'))
+  await shiftClick(page, 14, 0)
+  await hiddenIs(onlyEdges('back', 'h'))
+  await closed(ctx)
+})
+
+await test('a selected edge or its mark keeps its own color at full strength inside a band, and the rest is dim', async () => {
+  const { ctx, page } = await openHidden()
+  const pixel = async (x, y) => (await page.evaluate(([x, y]) => window.__quiver.pixel(x, y), [x, y])).slice(0, 3)
+  const near = (a, b) => a.every((c, i) => Math.abs(c - b[i]) < 8)
+  const own = (await page.evaluate(() => window.__quiver.G.colors[0])).slice(0, 3)
+  const isOwn = async (x, y) => near(await pixel(x, y), own), isBand = async (x, y) => near(await pixel(x, y), [0x84, 0xb9, 0xcb])
+  const other = at(33, -153), disc = at(0, 150), background = [0x0e, 0x0f, 0x12]
+  const before = { other: await pixel(...other), disc: await pixel(...disc) }
+  const dim = c => c.map((v, i) => background[i] + 0.4 * (v - background[i]))
+  assert.equal(near(dim(before.disc), before.disc), false, 'a dim disc differs from a disc')
+  assert.equal(await isBand(...at(19, 0)), false)
+  await run(`yield cam.select('/g/hidden/main', { edges: ['h'] })`)
+  await selIs(page, onlyEdges('h'))
+  assert.equal(await isOwn(...at(14, -3)), true, 'the mark of h has its own color')
+  // The mark is at x = 13 to 15, and the band is 3 to 5 px from it.
+  assert.equal(await isBand(...at(18.5, 0)), true, 'a band goes around the mark of h')
+  assert.equal(near(await pixel(...other), dim(before.other)), true, 'the other mark is dim')
+  assert.equal(near(await pixel(...disc), dim(before.disc)), true, 'a disc that is not selected is dim')
+  // At 5 px for each world unit, the edge d shows as a line and has no mark. Its line, 1 px wide, is on the row 360 of px.
+  await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 33, y: -149.9, k: 5 }); dispatchEvent(new Event('resize')) })
+  await sleep(200)
+  await clickAt(page, -33, 150)
+  assert.deepEqual(await selOf(page), none, 'nothing is at the old place of the mark in this zoom')
+  await page.mouse.click(640, 360)
+  await hiddenIs(onlyEdges('d'))
+  assert.equal(await isOwn(632, 360), true, 'the line of d has its own color')
+  for (const y of [356, 364]) assert.equal(await isBand(632, y), true, `a band is 4 px from the line of d, at ${y}`)
+  for (const y of [358, 362, 352, 368]) assert.equal(await isBand(632, y), false, `no band 2 px or 8 px from the line of d, at ${y}`)
+  // The head is at d2, right of the middle, and it is wider than the line.
+  assert.equal(await isOwn(641, 358), true, 'the head of the arrow has its own color')
+  assert.equal(await isBand(640, 352), true, 'the band goes around the head')
+  await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k: 1 }); dispatchEvent(new Event('resize')) })
+  await run(`yield cam.select('/g/hidden/main', {})`)
+  await selIs(page, none)
+  assert.deepEqual({ other: await pixel(...other), disc: await pixel(...disc) }, before, 'with no selection, nothing is dim')
+  await closed(ctx)
+})
+
+await test('a page whose view did not load takes no click and no long press and shows no hand cursor', async () => {
+  await run(`yield* task('unread', function* () {
+    yield g.addGraph('/g/unread')
+    yield g.addNodes('/g/unread', [{ id: 'a' }, { id: 'b' }])
+    yield view.show('/g/unread/main', ['a', 'b'])
+    yield view.place('/g/unread/main', [['a', -200, 0], ['b', 200, 0]])
+  })`)
+  const server = async () => (await openSelection('/g/unread/main')).map(({ nodes, edges }) => ({ nodes, edges }))
+  const { ctx, page } = await openSel({ hasTouch: true })
+  const cdp = await ctx.newCDPSession(page)
+  await run(`yield cam.go('/g/s/main', '/g/unread/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2 && !window.__quiver.loading)
+  await sleep(200)
+  await clickAt(page, -200, 0)
+  const a = [{ nodes: ['a'], edges: [] }]
+  await until('the server has a', async () => JSON.stringify(await server()) === JSON.stringify(a))
+  await page.route(u => u.pathname.endsWith('/data'), r => r.abort())
+  const posts = []
+  page.on('request', r => { if (r.method() === 'POST' && r.url().includes('/selection?')) posts.push(r.url()) })
+  await run(`yield* task('move', function* () { yield view.place('/g/unread/main', [['a', -200, 10]]) })`)
+  await page.waitForFunction(() => window.__quiver.hint?.startsWith('could not read view'))
+  await clickAt(page, -200, 0)
+  await clickAt(page, 0, 80)
+  const [x, y] = at(-200, 0)
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+  await sleep(800)
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await page.mouse.move(...at(-199, 0))
+  await sleep(150)
+  assert.deepEqual(posts, [], 'no POST')
+  assert.deepEqual(await selOf(page), a[0])
+  assert.deepEqual(await server(), a)
+  assert.equal(await page.evaluate(() => document.getElementById('gl').style.cursor), '')
+  await closed(ctx)
+})
+
+await test('a mark inside the discs of its nodes takes no click at any zoom, and cam.select selects its edge', async () => {
+  // Discs of radius 10 with centers 16 px apart: they overlap, and at zoom 1 the tick at x = 8 is inside them.
+  await run(`yield* task('inside', function* () {
+    yield g.addGraph('/g/inside')
+    yield g.addNodes('/g/inside', [{ id: 'i1' }, { id: 'i2' }])
+    yield g.addEdges('/g/inside', [{ id: 'i', src: 'i1', tgt: 'i2' }])
+    yield view.show('/g/inside/main', ['i1', 'i2'].map(id => ({ id, radius: 10, title: '' })))
+    yield view.place('/g/inside/main', [['i1', 0, 0], ['i2', 16, 0]])
+  })`)
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/inside/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 2 && !window.__quiver.loading)
+  await sleep(200)
+  for (const k of [1, 8]) {
+    await page.evaluate(k => { Object.assign(window.__quiver.cam, { x: 8, y: 0, k }); dispatchEvent(new Event('resize')) }, k)
+    await sleep(200)
+    for (const dy of [-4, 0, 4]) {
+      await page.mouse.click(640, 360 + dy)
+      await sleep(150)
+      const { nodes, edges } = await selOf(page)
+      assert.deepEqual([nodes.length, edges], [1, []], `zoom ${k}, ${dy} px off the contact`)
+    }
+  }
+  await run(`yield cam.select('/g/inside/main', { edges: ['i'] })`)
+  await selIs(page, { nodes: [], edges: ['i'] })
+  await closed(ctx)
+})
+
+await test('the drawn shape of a node is that of the shader: a disc is 1 px or more, and a small point is a square', async () => {
+  // At zoom 1, the disc of radius 0.2 draws with radius 1 px, and a point is a square of 2 by 2 px. A click is at whole px:
+  // (0, 0) is 0.5 px from the disc, and (200, 100) is 0.9 px in x and in y from the point p, 1.27 px from its center.
+  // Each of the two clicks is also on the line of an edge of two other nodes.
+  await run(`yield* task('tiny', function* () {
+    yield g.addGraph('/g/tiny')
+    yield g.addNodes('/g/tiny', ['disc', 'p', 'u', 'w', 'x', 'y'].map(id => ({ id })))
+    yield g.addEdges('/g/tiny', [{ id: 'uw', src: 'u', tgt: 'w' }, { id: 'xy', src: 'x', tgt: 'y' }])
+    yield view.show('/g/tiny/main', [{ id: 'disc', radius: 0.2 }, 'p', 'u', 'w', 'x', 'y'])
+    yield view.place('/g/tiny/main', [['disc', 0.5, 0], ['u', -100, 0], ['w', 100, 0], ['p', 200.9, 100.9], ['x', 150, 100], ['y', 250, 100]])
+  })`)
+  const { ctx, page } = await openSel()
+  await run(`yield cam.go('/g/s/main', '/g/tiny/main')`)
+  await page.waitForFunction(() => window.__quiver.G.ids.length === 6 && !window.__quiver.loading)
+  await sleep(200)
+  await clickAt(page, 0, 0)
+  assert.deepEqual(await selOf(page), { nodes: ['disc'], edges: [] }, 'inside the drawn disc, on the line of uw')
+  await clickAt(page, 200, 100)
+  assert.deepEqual(await selOf(page), { nodes: ['p'], edges: [] }, 'inside the drawn square, on the line of xy')
   await closed(ctx)
 })
 

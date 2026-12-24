@@ -269,6 +269,20 @@ export function parseTarget(path) {
 }
 export const pathOf = p => `/g/${p.graph}/${p.name == null ? '' : p.name}${p.name != null && p.view != null ? '/' : ''}${p.view == null ? '' : `:${p.view}`}`
 const edgeOut = e => ({ ...e, label: option(e.label) })
+
+// A selection {nodes, edges}: a list of ids of each, sorted, with no id twice. The POST of a page and cam.select
+// both parse with this, so a page can always send back a selection that the server keeps.
+// The limits bound what the server keeps and what cam.selection gives. The byte limit is on the JSON.
+export const SELECTION_MAX = 10000, SELECTION_BYTES = 1 << 20
+export function parseSelection({ nodes, edges }) {
+  const bad = error => ({ kind: 'error', error })
+  const ids = v => Array.isArray(v) && v.every(i => typeof i === 'string')
+  if (!ids(nodes) || !ids(edges)) return bad('nodes and edges of a selection must be lists of strings')
+  const value = { nodes: [...new Set(nodes)].sort(), edges: [...new Set(edges)].sort() }
+  if (value.nodes.length + value.edges.length > SELECTION_MAX) return bad(`a selection holds at most ${SELECTION_MAX} ids`)
+  if (Buffer.byteLength(JSON.stringify(value)) > SELECTION_BYTES) return bad(`a selection is at most ${SELECTION_BYTES} bytes as JSON`)
+  return { kind: 'ok', value }
+}
 // The darts of an edge of the store ({src, tgt} or {ends}): its directions (the Alloy model bc.als). A directed edge is
 // one dart with no rev. An undirected edge between two nodes is two darts, each the rev of the other. An undirected
 // self-loop is one dart that is its own rev: so it counts 1 in a degree, as the user decided (#167).
@@ -412,6 +426,8 @@ export const SHAPES = {
   'cam.go': [['from', viewAt], ['to', viewAt]],
   'cam.fly': [['at', viewAt], ['target', flyTo]],
   'cam.viewport': [['at', viewAt]],
+  'cam.selection': [['at', viewAt]],
+  'cam.select': [['at', viewAt], ['o', obj({ 'nodes?': listOf(str), 'edges?': listOf(str) })]],
   'cam.snapshot': [['at', viewAt], ['o?', obj({ 'box?': obj({ x: num, y: num, width: num, height: num }), 'px?': num })]],
 }
 const placeOf = path => path.map(k => typeof k === 'number' ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join('')
@@ -458,7 +474,7 @@ const split = items => ({ ids: items.map(i => typeof i === 'string' ? i : i.id),
 // write takes (nodeLook, edgeLook), not an Option, so the code can write back a look that it read.
 const lookOut = (fields, pairs) => { const m = new Map(pairs); return Object.fromEntries(fields.map(f => [f, m.has(f) ? m.get(f) : none])) }
 
-// store: from openStore. cam: { pages, go, fly, viewport, snapshot } from the page server (quiver.mjs); each row of pages has
+// store: from openStore. cam: { pages, go, fly, viewport, snapshot, selection, select } from the page server (quiver.mjs); each row of pages has
 // its graph, for the path of the row.
 // until: the deadline of the run, for the ops that loop on the host. warn: gets each warning of the run (a view
 // that does not match its graph), once for each view: makeOps is called once for each run. used: gets each graph
@@ -654,6 +670,13 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
     'cam.go': (from, to) => (outside('cam.go'), cam.go(from, to)),
     'cam.fly': (at, target) => (outside('cam.fly'), cam.fly(at, target)),
     'cam.viewport': at => (outside('cam.viewport'), cam.viewport(at)),
+    'cam.selection': at => (outside('cam.selection'), cam.selection(at)),
+    'cam.select': (at, { nodes = [], edges = [] }) => {
+      outside('cam.select')
+      const sel = parseSelection({ nodes, edges })
+      if (sel.kind !== 'ok') throw new Error(`cam.select: ${sel.error}`)
+      return cam.select(at, sel.value)
+    },
     'cam.snapshot': (at, o) => (outside('cam.snapshot'), cam.snapshot(at, o, until)),
   }
   for (const [op, params] of Object.entries(SHAPES)) {

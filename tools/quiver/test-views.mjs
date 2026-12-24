@@ -660,7 +660,7 @@ test('a curved edge with no color has the final alpha of a plain GL line, which 
 function pageMarks() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]
-  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'bez', 'trimmed', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
+  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'bez', 'trimmed', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
   return new Function('env', `${consts}
 const devicePixelRatio = 1, gl = { ARRAY_BUFFER: 1, bindBuffer() {}, bufferData() {} }, tickAb = 0, tickR = 0, tickCol = 0, curveHide = 0
 let marked = null, G = null, calls = 0
