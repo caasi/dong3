@@ -214,6 +214,7 @@ The core idea: the graph and the view are immutable. The user made these decisio
 - A selection is a set of node ids and a set of edge ids. It belongs to a web session (one browser tab) and a graph. This is the third design: the first put it on an event stream, and the second on a view, as rows of a second SQLite file.
 - The server holds it in memory, and it is the one place of truth (`tools/quiver/tla/Select.tla`). The server cuts it to the view when the page comes to another view, and keeps the cut value.
 - The agent reads and sets the selection of each open page with `cam.selection` and `cam.select`.
+- Changed on 2026-12-24, after a field test on a phone: a page in the background has no event stream, so `cam.selection` gave no row. `cam.selection`, `cam.select` and the run result now also cover a web session that has a kept value and no stream, with `page: 'away'`.
 - A selection that stays after a restart, a history or undo of selections, owners, agent selections and a map of a selection along a hom are not in 0.15.0.
 - An item takes a click in max(its size as shown, a minimum): 22 px from a node, 12 px from the center line of an edge. An item whose drawn shape holds the point wins over one that holds it only in its minimum area. A node wins over an edge at each of the two levels. The mark of hidden edges counts as an edge and gives all of them.
 - The look is quiet: a selection is 浅縹 `#84b9cb`. Reserved for agents later: 芥子色 `#d0af4c` and 青磁色 `#7ebeab`.
