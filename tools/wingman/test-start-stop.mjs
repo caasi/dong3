@@ -55,6 +55,7 @@ const FAKE = path.join(tmp, 'fake.mjs')
 fs.writeFileSync(FAKE, `
 import http from 'node:http'
 const [mode, port, delay = '0'] = process.argv.slice(2), said = [], audio = [], modes = {}, calls = [], streams = {}, glossaries = []
+let cut = 0  // the /say answers with a body that does not end, whose connection the client closed
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
   // The streaming contract (#169): a stream id that ends in eeee fails each /stream; one that ends in dddd loses a piece;
@@ -69,8 +70,8 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/finish') { const n = streams[id]?.n ?? 0; delete streams[id]; res.end(JSON.stringify({ text: ' streamed ', pieces: id.endsWith('dddd') ? n - 1 : n })); return }
     if (u.pathname === '/cancel') { delete streams[id]; res.writeHead(204).end(); return }
     b.toString() === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' ? 'hello' : '') }); return }
-  if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
-  if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio })); return }
+  if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { if (b === 'SAY-500') { res.writeHead(500); const t = setInterval(() => res.write('x'), 100); res.on('close', () => { clearInterval(t); cut++ }); return } said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
+  if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio, cut })); return }
   if (u.pathname === '/voices') { res.end(JSON.stringify({ voices: [{ name: 'fake', languages: ['English'] }] })); return }
   if (u.pathname === '/mode') { modes[u.searchParams.get('s')] = u.searchParams.get('audio'); res.writeHead(204).end(); return }
   if (u.pathname === '/audio') {
@@ -1221,6 +1222,38 @@ try {
   await until('with a page, the speech goes to the /say server', async () => (await saidO()).length)
   assert.deepEqual(await saidO(), ['after'])
   assert.equal(speechReqs.length, 2, 'after the daemon restart, a reply does not go to the speech server')
+  // A /say answer that is not 2xx (#184): the page gets an error line, and later speech still goes out.
+  assert.equal((await d.call('reply', { text: 'x', speech: 'SAY-500' })).content[0].text, 'sent')
+  await until('the page gets an error line for the failed /say', () => evS.data().some(e => e.kind === 'error' && e.text === 'TTS: /say answered 500'))
+  // The body of that answer does not end: the status is the whole answer, so the session closes the connection.
+  await until('the session closes the /say connection', async () => (await ttsLog()).cut === 1, 4000)
+  // Speech that is not text is refused, and the server lives: req.end() throws for it, and an unhandled rejection ends Node.
+  const notText = await d.call('reply', { text: 'x', speech: 42 })
+  assert.equal(notText.isError, true, 'a number as speech is refused')
+  assert.match(notText.content[0].text, /speech is not text/)
+  assert.equal((await d.call('reply', { text: 'x', speech: 'still here' })).content[0].text, 'sent')
+  await until('the speech after a refused reply goes to the /say server', async () => (await saidO()).includes('still here'))
+  // A URL that http.request refuses: start and a reload refuse it, but a daemon that starts again gives it to the
+  // session with no check. The request throws, the page gets an error line, and the server lives.
+  const cfgSay = fs.readFileSync(cfgPath, 'utf8')
+  const relinked = async what => {
+    const [pid] = daemons()
+    process.kill(pid, 'SIGKILL')
+    await until(`the killed daemon is gone (${what})`, () => !daemons().includes(pid))
+    await until(`the session registers again (${what})`, async () => listening(port) && (await hello())?.sessions === 1)
+    const ev = sse(`${base}/${idO}/events?t=${tokO}`)
+    await until(`the event stream of the page opens again (${what})`, () => ev.text.includes(': open'))
+    return ev
+  }
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(cfgSay), tts: { ...JSON.parse(cfgSay).tts, url: 'https://127.0.0.1:1' } }))
+  const evT = await relinked('an https URL')
+  assert.equal((await d.call('reply', { text: 'x', speech: 'thrown' })).content[0].text, 'sent')
+  await until('the page gets an error line for the request that throws', () => evT.data().some(e => e.kind === 'error' && /^TTS: Protocol "https:" not supported/.test(e.text)))
+  fs.writeFileSync(cfgPath, cfgSay)
+  const evU = await relinked('the /say URL again')
+  assert.equal((await d.call('reply', { text: 'x', speech: 'after the throw' })).content[0].text, 'sent')
+  await until('the speech after a request that throws goes to the /say server', async () => (await saidO()).includes('after the throw'))
+  evT.req.destroy(); evU.req.destroy()
   // The last page closed: the session counts it no more, and the speech does not go to TTS (#145).
   auS.destroy()
   evO.req.destroy(); evS.req.destroy()
@@ -1376,6 +1409,10 @@ try {
   assert.match((await d.call('reload')).content[0].text, /is not valid: asr\.stream is not an object/, 'null as asr.stream')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, ref_wav: tmp } }))
   assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.ref_wav is not a file\./, 'a directory as ref_wav')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { url: 'https://127.0.0.1:1' } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.url is not an http: URL/, 'an https URL for the /say contract')
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { url: 'localhost:8000', api: 'openai' } }))
+  assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.url is not an http: or https: URL/, 'a URL with no scheme for tts.api openai')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, gain_db: 100 } }))
   assert.match((await d.call('reload')).content[0].text, /is not valid: tts\.gain_db is 100: give a gain from -60 to \+40 dB\./, 'a gain out of range')
   fs.writeFileSync(cfgPath, JSON.stringify({ ...cfg, tts: { ...cfg.tts, gain_db: '-6' } }))

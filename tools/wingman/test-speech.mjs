@@ -30,7 +30,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const { openaiSpeech, sentences, requests: requests_ } = await import(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/speech.mjs'))
+const { openaiSpeech, urlProblem, sentences, requests: requests_ } = await import(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/speech.mjs'))
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 async function until(ok, what, ms = 3000) {
   for (const end = Date.now() + ms; !ok();) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(10) }
@@ -447,6 +447,30 @@ try {
     await sleep(20)
     assert.equal(w.pauses(), null, 'a warm-up text goes to no page, so it gives no pause')
     w.close()
+  }
+  {
+    // A request that throws: node:http refuses this timeout. speak() must not reject, or Node ends the process (#184).
+    const before = errors.length
+    const s = make({ timeout: '5m' })
+    s.say('Throws.')
+    await until(() => errors.length > before, 'a request that throws gives an error line')
+    assert.match(errors.at(-1), /^TTS: /)
+    s.say('Throws again.')
+    await until(() => errors.length > before + 1, 'the queue goes on after a request that throws')
+    s.close()
+    // The check of tts.url reads the URL as the client requests it: with a path after it.
+    const say = 'tts.url is not an http: URL (the /say contract has no TLS; a server with https needs tts.api "openai")', openai = 'tts.url is not an http: or https: URL'
+    assert.equal(urlProblem({ url: 'http://127.0.0.1:9' }), null)
+    assert.equal(urlProblem({ url: 'http://127.0.0.1:9/' }), null)
+    assert.equal(urlProblem({ url: ' http://127.0.0.1:9' }), null, 'a space in front: the request accepts it')
+    assert.equal(urlProblem({ url: 'http://127.0.0.1:9 ' }), say, 'a space at the end is in the port after the path is added')
+    assert.equal(urlProblem({ url: 'https://127.0.0.1:9' }), say)
+    assert.equal(urlProblem({ url: 'localhost:8000' }), say, 'no scheme: the host parses as the protocol')
+    assert.equal(urlProblem({ url: 'http://127.0.0.1:99999' }), say)
+    assert.equal(urlProblem({ url: ['http://127.0.0.1:9'] }), say, 'not a string')
+    assert.equal(urlProblem({ url: 'https://127.0.0.1:9', api: 'openai' }), null)
+    assert.equal(urlProblem({ url: 'localhost:8000', api: 'openai' }), openai)
+    assert.equal(urlProblem({ url: 'ftp://127.0.0.1', api: 'openai' }), openai)
   }
   console.log('ok: speech.mjs')
 } finally {
