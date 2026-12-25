@@ -1073,9 +1073,21 @@ try {
   assert.ok(startWait.includes(directNote), `with a TTS backend that does not answer, the start reply still names the broken link:\n${startWait}`)
   assert.ok(Date.now() - waitFrom < 15000, `the start reply does not wait for the TTS backend: ${Date.now() - waitFrom} ms`)
   assert.ok(!(await r6.call('stop')).isError)
+  await daemonGone('after the broken ASR link with a silent TTS backend')
+  // The two commands exchanged: the TTS backend cannot start, so the ASR backend does not wait for it.
+  const asrPortL = await freePort(), asrCmdL = backend('asr', asrPortL, '0', 'broken-tts')
+  withCfg({ url: `${urlOf(asrPortL)}/`, command: asrCmdL }, { url: urlOf(await freePort()), command: directCmd })
+  const r7 = session(path.join(tmp, 'proj-alpha2'), undefined, undefined, { ...READY_ENV, WINGMAN_TTS_FIRST_MS: '60000' })
+  all.push(r7)
+  await r7.init()
+  const startTtsLost = (await r7.call('start')).content[0].text
+  assert.ok(startTtsLost.includes(directNote.replace('asr:', 'tts:')), `the start reply names the broken link of the TTS command:\n${startTtsLost}`)
+  assert.doesNotMatch(startTtsLost, /asr: starts when the TTS backend answers/, 'the ASR backend does not wait for a TTS backend that cannot start')
+  await until('the ASR backend starts with a broken TTS link', () => procsOf(asrCmdL).length === 1, 10000)
+  assert.ok(!(await r7.call('stop')).isError)
   fs.writeFileSync(cfgPath, cfgText)
   await daemonGone('after the ready tests')
-  console.log('ok: the ready state: in the register reply and in /events of a new page, off to starting to up, back to up soon after an end or a reload, failed for a backend that nobody restarts, failed after the give-up, failed for a command that does not start, failed with no spawn for a venv whose python link is broken, and its note in the start reply also when the TTS backend does not answer')
+  console.log('ok: the ready state: in the register reply and in /events of a new page, off to starting to up, back to up soon after an end or a reload, failed for a backend that nobody restarts, failed after the give-up, failed for a command that does not start, failed with no spawn for a venv whose python link is broken, its note in the start reply also when the TTS backend does not answer, and an ASR backend that starts at once when the TTS command has the broken link')
 
   // Rule 15, the register race (Restart.tla with Regs = 1): a session that registers during the await of answers() in
   // the ensure of a restart timer. The ASR URL here goes to a server that accepts each connection and never answers,
