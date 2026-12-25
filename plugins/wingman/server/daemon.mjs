@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 14
+const DAEMON_VERSION = 15
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -221,6 +221,7 @@ async function waitsForTts() {
   const asr = commandLine('asr')
   if (!asr || !commandLine('tts')) return false
   if (brokenLinks('asr').length) return false  // nothing will start: the note goes in the reply now, not after the wait
+  if (brokenLinks('tts').length) return false  // the daemon starts no TTS backend. Known limit (backends.md): one that already runs and still loads
   if (procs().some(p => p.args === asr) || await answers(cfg.tts.url)) return false
   return !await answers(cfg.asr.url)  // last: an ASR URL that does not answer takes the timeout of answers()
 }
