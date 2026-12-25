@@ -102,6 +102,8 @@ Version 0.15 lets you select nodes and edges on a page, and lets the agent read 
 
 Version 0.16 makes the panel of a selection easier to read. In the list, the nodes and the edges are two groups, each with its count. A node row is a dot in the color of the node and its title. An edge row reads from top to bottom: its source, an arrow with the title of the edge (a line for an undirected edge), and its target, so two edges with the same label between other nodes do not look the same. Two edges with the same ends and the same title still do. The title of an opened item is the same drawing. In the details, the `EDGES` of a node and the `ENDS` of an edge are rows too: click one to open that item, and `BACK` returns one step. An item that you open this way is not selected, so the agent still reads only what you selected on the canvas. A new selection closes the items that you opened.
 
+Version 0.17 lets the agent read nodes and edges by their ids. Before, the agent got the ids of your selection, and then had to read the whole graph and match the ids in its own code to find the labels and the properties of those items. Now `g.nodes`, `g.edges` and `g.darts` take `ids`, a list of at most 10000 ids, which is what one selection can hold. With the version of the view, the agent reads the items as your page shows them, also when a later change removed one of them.
+
 The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
 
 ## Install
