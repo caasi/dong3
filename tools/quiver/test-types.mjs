@@ -196,6 +196,14 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   yield* cam.go('/g/G/main', '/g/G/main/:' + vw)
   // @ts-expect-error a where value is a string, a number or a boolean
   yield* g.nodes('/g/G', { where: { k: [1] } })
+  const sel = yield* cam.selection('/g/G/main')
+  // The recipe of the reference for a selection: the items as the page of the row shows them.
+  for (const row of sel) { const { version } = yield* view.get(\`/g/G/:\${row.view}\`); yield* g.nodes('/g/G', { ids: row.nodes, version, limit: row.nodes.length }); yield* g.edges('/g/G', { ids: row.edges, version, limit: row.edges.length }) }
+  for (const row of sel) { yield* g.nodes('/g/G', { ids: row.nodes, version: 1 }); yield* g.edges('/g/G', { ids: row.edges, label: 'r' }); yield* g.darts('/g/G', { ids: row.edges }) }
+  // @ts-expect-error ids is a list of strings
+  yield* g.nodes('/g/G', { ids: 'a' })
+  // @ts-expect-error neighbors reads one node: it takes a page, not ids
+  yield* g.neighbors('/g/G', 'a', { ids: ['a'] })
   // @ts-expect-error undefined in a prop, at any depth
   yield* g.addNodes('/g/G', [{ id: 'a', props: { a: { b: undefined } } }])
   // @ts-expect-error undefined in the result

@@ -638,6 +638,45 @@ test('import CSV: undirected makes each row an undirected edge between its two c
   done()
 })
 
+// #229: g.nodes, g.edges and g.darts read by a list of ids, for example the ids of cam.selection.
+test('g.nodes, g.edges and g.darts take ids; a list of more than a selection can hold is refused', () => {
+  const { s, ops, done } = fresh()
+  s.task('g', () => {
+    ops['g.addGraph']('/g/G')
+    ops['g.addNodes']('/g/G', [{ id: 'a', labels: ['P'], props: { k: 1 } }, { id: 'b' }, { id: 'c' }])
+    ops['g.addEdges']('/g/G', [{ id: 'e1', src: 'a', tgt: 'b', label: 'r', props: { w: 1 } }, { id: 'e2', src: 'b', tgt: 'c' }, { id: 'e3', ends: ['a', 'c'] }])
+  })
+  assert.deepEqual(ops['g.nodes']('/g/G', { ids: ['c', 'a', 'gone'] }), [{ id: 'a', labels: ['P'], props: { k: 1 } }, { id: 'c', labels: [], props: {} }])
+  assert.deepEqual(ops['g.edges']('/g/G', { ids: ['e2', 'e1'] }).map(e => [e.id, e.label]), [['e1', some('r')], ['e2', none]], 'an edge row has the shape of g.edges')
+  assert.deepEqual(ops['g.darts']('/g/G', { ids: ['e3', 'e1'] }).map(d => d.edge), ['e1', 'e3', 'e3'], 'the darts of the edges with these ids: an undirected edge has two')
+  assert.deepEqual(ops['g.nodes']('/g/G', { ids: ['a', 'b'], label: 'P' }).map(n => n.id), ['a'], 'ids and label must both match')
+  const v1 = ops['g.history']('/g/G').at(-1).version
+  s.task('rm', () => ops['g.removeNodes']('/g/G', ['a']))
+  assert.deepEqual(ops['g.nodes']('/g/G', { ids: ['a'] }), [])
+  assert.deepEqual(ops['g.nodes']('/g/G', { ids: ['a'], version: v1 }).map(n => n.id), ['a'], 'with the version of a view, the read gives the item that the page shows')
+  assert.deepEqual(ops['g.nodes']('/g/G', { ids: [] }), [])
+  // g.darts takes the same options as g.edges: the label, the where, the version and the page select edges.
+  const dartsOf = o => ops['g.darts']('/g/G', { ids: ['e1', 'e2', 'e3'], ...o }).map(d => d.edge)
+  assert.deepEqual(dartsOf({}), ['e2'], 'the edges of the removed node are removed')
+  assert.deepEqual(dartsOf({ version: v1 }), ['e1', 'e2', 'e3', 'e3'])
+  assert.deepEqual(dartsOf({ version: v1, label: 'r' }), ['e1'])
+  assert.deepEqual(dartsOf({ version: v1, where: { w: 1 } }), ['e1'])
+  assert.deepEqual(dartsOf({ version: v1, limit: 1, offset: 2 }), ['e3', 'e3'], 'a page counts edges: the third edge has two darts')
+  // The most ids: what one selection can hold, so each result of cam.selection is a legal argument.
+  const many = n => Array.from({ length: n }, (_, i) => `x${i}`)
+  assert.deepEqual(ops['g.nodes']('/g/G', { ids: many(SELECTION_MAX) }), [])
+  for (const op of ['g.nodes', 'g.edges', 'g.darts'])
+    assert.throws(() => ops[op]('/g/G', { ids: many(SELECTION_MAX + 1) }), new RegExp(`^Error: argument 2 of ${op.replace('.', '\\.')} at \\.ids must be a list of at most ${SELECTION_MAX} ids: read the rest with one more op$`))
+  assert.throws(() => ops['g.nodes']('/g/G', { ids: 'a' }), /^Error: argument 2 of g\.nodes at \.ids must be a list$/)
+  assert.throws(() => ops['g.nodes']('/g/G', { ids: ['a', 1] }), /^Error: argument 2 of g\.nodes at \.ids\[1\] must be a string$/)
+  // More than 1000 rows with no limit throw, as for a read with no ids: the ids do not change the rule of a page.
+  s.task('many', () => ops['g.addNodes']('/g/G', many(1001).map(id => ({ id }))))
+  assert.throws(() => ops['g.nodes']('/g/G', { ids: many(1001) }), /^Error: g\.nodes gives more than 1000 rows: give limit \(and offset\) to read a page/)
+  assert.equal(ops['g.nodes']('/g/G', { ids: many(1001), limit: 1000, offset: 1000 }).length, 1)
+  assert.equal(ops['g.nodes']('/g/G', { ids: many(1000) }).length, 1000)
+  done()
+})
+
 test('a where value that is not a scalar is refused, and the error names no null', () => {
   const { s, ops, done } = fresh()
   s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a', props: { k: 1 } }]) })
@@ -674,7 +713,7 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
   const { s, ops, done } = fresh()
   s.task('g', () => { ops['g.addGraph']('/g/G'); ops['g.addNodes']('/g/G', [{ id: 'a', props: { k: 1 } }, { id: 'b' }]) })
   const cases = [
-    [() => ops['g.nodes']('/g/G', { wher: { k: 1 } }), /^Error: argument 2 of g\.nodes at \.wher is not a key of it: use label, where, version, limit or offset$/],
+    [() => ops['g.nodes']('/g/G', { wher: { k: 1 } }), /^Error: argument 2 of g\.nodes at \.wher is not a key of it: use label, where, version, ids, limit or offset$/],
     [() => ops['g.nodes']('/g/G', { limt: 1 }), /at \.limt is not a key of it/],
     [() => ops['g.nodes']('/g/G', { where: 'k=1' }), /^Error: argument 2 of g\.nodes at \.where must be an object$/],
     [() => ops['g.count']('/g/G', {}, 'extra'), /^Error: g\.count takes up to 2 arguments, not 3$/],

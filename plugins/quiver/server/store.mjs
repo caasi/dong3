@@ -674,9 +674,19 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
   const page = ({ limit = 1000, offset = 0 } = {}) => [count('limit', limit), count('offset', offset)]
   // The values that SQLite can compare with a JSON value. An object or an array would give a raw SQLite error.
   const scalar = v => v === null || ['string', 'number', 'boolean', 'bigint'].includes(typeof v)
-  // A filter of nodes or edges: { label, where: { key: value } }. A key goes in as a JSON path parameter, not as SQL.
-  function filter(t, { label, where = {} } = {}) {
+  // A head read by ids names its head index: without it, SQLite can pick the index (graph, id, v0), which reads each
+  // older version of each id. A read at a version needs that index.
+  const byIds = (t, { ids, version }) => ids !== undefined && version == null ? ` INDEXED BY ${t}_head` : ''
+  // A filter of nodes or edges: { label, where: { key: value }, ids }. A key goes in as a JSON path parameter, not as SQL.
+  function filter(t, { label, where = {}, ids } = {}) {
     const sql = [], args = []
+    // json_each and not temp.ids: a read then writes nothing. With 10000 ids on a graph of 16621 nodes, it took 5 ms
+    // and temp.ids took 22 ms. SQLite looks each id up in the index (graph, id).
+    if (ids !== undefined) {
+      if (!Array.isArray(ids) || !ids.every(i => typeof i === 'string')) throw new Error('ids must be a list of strings')
+      sql.push('id IN (SELECT value FROM json_each(?))')
+      args.push(JSON.stringify(ids))
+    }
     if (label != null) {
       sql.push(t === 'node' ? 'EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)' : 'label = ?')
       if (typeof label !== 'string') throw new Error(`label must be a string: ${JSON.stringify(label)}`)
@@ -826,8 +836,8 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     task, begin, commit, rollback, undo, ...W,
     checkHom,
     graphs: read(() => q('SELECT id FROM graph WHERE v1 IS NULL ORDER BY id').all().map(r => ({ id: r.id }))),
-    nodes: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('node', opts); return q(`SELECT id, labels, props FROM node WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(nodeRow) }),
-    edges: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props, sort FROM edge WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
+    nodes: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('node', opts); return q(`SELECT id, labels, props FROM node${byIds('node', opts)} WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(nodeRow) }),
+    edges: ofGraph((graph, opts = {}) => { const [v, va] = at(opts.version), [w, a] = filter('edge', opts); return q(`SELECT id, src, tgt, label, props, sort FROM edge${byIds('edge', opts)} WHERE graph = ? AND ${v}${w} ORDER BY id LIMIT ? OFFSET ?`).all(graph, ...va, ...a, ...page(opts)).map(edgeRow) }),
     // Two indexed reads, not one with OR: an OR of src and tgt does not use the indexes (plan 024). INDEXED BY,
     // because the store runs no ANALYZE: without statistics SQLite picks edge_head and reads every head edge (#196).
     neighbors(graph, id, opts) {
