@@ -238,23 +238,39 @@ function authorized(url) {
 const HEADERS = { 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' }
 
 // The body of a POST is a trust boundary: the page sends it, and the browser can be any program that has the token.
+// The server reads the body of each POST to its end before it sends any answer, also a 403 or a 404. The daemon is the
+// client here: when an answer goes out while the daemon still sends the body, the write of the daemon fails, and the
+// page gets a 404 with no text in place of the answer. So no code path answers a POST before readBody() is done.
+// readBody() keeps the first `keep` bytes and drops the rest. It stops at dropMax() bytes, so that a body with no end
+// does not hold the session: the answer then closes the connection, and the page can get that 404 (a known limit).
+const dropMax = () => ANSWER_MAX + (8 << 20)  // the largest body that a route takes, and 8 MiB
+const NO_BODY = { kind: 'whole', keep: 0, size: 0, bytes: Buffer.alloc(0) }
+/** @returns {Promise<{ kind: 'whole', keep: number, size: number, bytes: Buffer } | { kind: 'cut' }>} cut: over dropMax(), or the client left */
+function readBody(req, keep) {
+  return new Promise(resolve => {
+    let size = 0
+    const chunks = []
+    const done = body => { req.off('data', data); resolve(body) }
+    const data = c => {
+      size += c.length
+      if (size <= keep) chunks.push(c)
+      else chunks.length = 0
+      if (size > dropMax()) { req.pause(); done({ kind: 'cut' }) }
+    }
+    req.on('data', data).once('end', () => done({ kind: 'whole', keep, size, bytes: Buffer.concat(chunks) })).once('close', () => done({ kind: 'cut' }))
+  })
+}
 // ok: a JSON object. bad: anything else (the caller answers 400). too-large: more than max bytes (413).
-async function readJson(req, max) {
-  let size = 0
-  const chunks = []
-  for await (const c of req) {
-    size += c.length
-    if (size > max) return { kind: 'too-large' }
-    chunks.push(c)
-  }
+function readJson(body, max) {
+  if (body.kind !== 'whole' || body.size > max || body.keep < max) return { kind: 'too-large' }
   try {
-    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const value = JSON.parse(body.bytes.toString('utf8'))
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? { kind: 'ok', value } : { kind: 'bad' }
   } catch { return { kind: 'bad' } }
 }
-// The answer for a body that is not ok. The rest of a body over the limit is read and dropped, so that the client gets the answer.
-function refuseBody(req, res, j) {
-  if (j.kind === 'too-large') { req.resume(); res.writeHead(413, { ...HEADERS, Connection: 'close' }).end('the body is too large'); return }
+// The answer for a body that is not ok.
+function refuseBody(res, j) {
+  if (j.kind === 'too-large') { res.writeHead(413, HEADERS).end('the body is too large'); return }
   res.writeHead(400, HEADERS).end('the body must be a JSON object')
 }
 // Last-Event-ID: "<name>/<view>/<1 if it was the newest view>/<seq>", from sendAt. The browser sends it back, so it is input from
@@ -283,9 +299,18 @@ function openPlace(graph, place, header, seq) {
   const newest = newestAt(at, seq)
   return [{ ...at, view: newest ?? view }, newest]
 }
+// The bytes of a POST body that each route takes. A request with no token, and an answer that no request waits for,
+// keep nothing in memory.
+const keepOf = url => !running || !authorized(url) ? 0
+  : url.pathname.endsWith('/viewport') ? 1024
+    : url.pathname.endsWith('/selection') ? SELECTION_BYTES + 1024
+      : url.pathname.endsWith('/answer') && asked ? ANSWER_MAX : 0
 async function handle(req, res) {
-  if (!running) { res.writeHead(404).end(); return }
   const url = new URL(req.url, 'http://x')
+  const body = req.method === 'POST' ? await readBody(req, keepOf(url)) : NO_BODY
+  // After a cut, the client can still send: the connection must not take another request.
+  if (body.kind === 'cut') res.setHeader('Connection', 'close')
+  if (!running) { res.writeHead(404).end(); return }
   if (!authorized(url)) { res.writeHead(403).end('forbidden'); return }
   // /g/<graph>/<name>/:<id>, /g/<graph>/:<id>, the bare name /g/<graph>/<name> (302 to its newest view), and
   // /g/<graph>/v/<id>, the form before 0.8 (301). A name cannot have a colon, so ":12" is never a name; an encoded
@@ -328,8 +353,8 @@ async function handle(req, res) {
     settle(st)
     req.on('close', () => { clearInterval(st.ping); streams.delete(st); keep(st, valueOf(st.session, st.graph)); dropLater(session); if (asked?.sts.delete(st) && !asked.sts.size) asked.end({ kind: 'closed' }) })
   } else if (route === 'POST /viewport') {
-    const j = await readJson(req, 1024)
-    if (j.kind !== 'ok') { refuseBody(req, res, j); return }
+    const j = readJson(body, 1024)
+    if (j.kind !== 'ok') { refuseBody(res, j); return }
     const b = j.value
     const bad = ['x', 'y', 'zoom', 'width', 'height'].find(k => typeof b?.[k] !== 'number' || !Number.isFinite(b[k]))
     if (bad) { res.writeHead(400, HEADERS).end(`the field ${bad} of the viewport must be a finite number`); return }
@@ -341,8 +366,8 @@ async function handle(req, res) {
     for (const st of here) { st.vp = vp; st.vpAt = n }
     res.writeHead(204, HEADERS).end()
   } else if (route === 'POST /selection') {
-    const j = await readJson(req, SELECTION_BYTES + 1024)
-    if (j.kind !== 'ok') { refuseBody(req, res, j); return }
+    const j = readJson(body, SELECTION_BYTES + 1024)
+    if (j.kind !== 'ok') { refuseBody(res, j); return }
     const sel = parseSelection(j.value)
     if (sel.kind !== 'ok') { res.writeHead(400, HEADERS).end(sel.error); return }
     const { session } = j.value
@@ -360,11 +385,11 @@ async function handle(req, res) {
     res.writeHead(200, { 'Content-Type': 'application/json', ...HEADERS }).end(JSON.stringify(detail))
   } else if (route === 'POST /answer') {
     // Only the request that waits takes an answer (Ask.tla, Match): a late answer, or one with another id, is dropped.
-    // With no request, the body is not read into memory.
-    const late = () => res.writeHead(409, { ...HEADERS, Connection: 'close' }).end('no request waits for this answer')
-    if (!asked) { req.resume(); late(); return }
-    const j = await readJson(req, ANSWER_MAX)
-    if (j.kind !== 'ok') { refuseBody(req, res, j); return }
+    // With no request when the body came, the body was not kept (keepOf).
+    const late = () => res.writeHead(409, HEADERS).end('no request waits for this answer')
+    if (!asked || body.kind === 'whole' && body.keep < ANSWER_MAX) { late(); return }
+    const j = readJson(body, ANSWER_MAX)
+    if (j.kind !== 'ok') { refuseBody(res, j); return }
     if (!asked || j.value.id !== asked.id) { late(); return }
     const shot = parseShot(j.value, asked)
     if (shot.kind !== 'ok') { res.writeHead(400, HEADERS).end(shot.error); return }

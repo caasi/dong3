@@ -9,9 +9,9 @@ export const closeAll = async (...evs) => { for (const ev of evs) ev.req.destroy
 
 /** The HTTPS client of a world: it trusts the CA of that world. */
 export function client(CA) {
-  function request(url, { method = 'GET', body: data } = {}) {
+  function request(url, { method = 'GET', body: data, headers = {} } = {}) {
     return new Promise((resolve, reject) => {
-      https.request(url, { method, ca: CA }, res => {
+      https.request(url, { method, ca: CA, headers }, res => {
         let body = ''
         res.on('data', c => body += c).on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
       }).on('error', reject).end(data)

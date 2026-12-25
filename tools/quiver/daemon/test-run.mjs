@@ -2,6 +2,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import https from 'node:https'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import zlib from 'node:zlib'
@@ -10,9 +11,9 @@ import { sub } from './harness.mjs'
 import { g1 } from './g1.mjs'
 
 // The world of this file: before makes it, and each test reads it.
-let tmp, DATA, session, request, events, status, a, b, urlA, placeUrl, main, mainA
+let tmp, DATA, CA, session, request, events, status, a, b, urlA, placeUrl, main, mainA
 before(async () => {
-  ;({ tmp, DATA, session, request, events, status, a, b, urlA, placeUrl, main, mainA } = await g1())
+  ;({ tmp, DATA, CA, session, request, events, status, a, b, urlA, placeUrl, main, mainA } = await g1())
 })
 after(end)
 
@@ -94,6 +95,41 @@ test('POST /viewport: 400 for a body that is not a JSON object, 413 for a body o
   }
   const big = await request(sub(mainA, 'viewport'), { method: 'POST', body: JSON.stringify({ pad: 'x'.repeat(1024) }) })
   assert.equal(big.status, 413)
+})
+
+test('a POST with a body far over the limit gets the answer of the session, not a 404 of the daemon', async () => {
+  // The session must read the body to its end before it answers: with an earlier answer, the write of the daemon fails.
+  const body = JSON.stringify({ pad: 'x'.repeat(5_000_000) })
+  const status = async part => (await request(sub(mainA, part), { method: 'POST', body })).status
+  assert.deepEqual([await status('viewport'), await status('answer'), await status('selection')], [413, 409, 413])
+  // The answers that come before the route: a wrong token, a view that does not exist, and the URL form before 0.8.
+  // With Connection: close, the daemon ends its side when the body ended, so an early answer was lost each time.
+  const post = url => request(url, { method: 'POST', body, headers: { Connection: 'close' } })
+  const viewport = sub(mainA, 'viewport')
+  const forbidden = await post(viewport.replace(/t=[^&]+/, 't=0000'))
+  assert.deepEqual([forbidden.status, forbidden.body], [403, 'forbidden'])
+  const noView = await post(viewport.replace(`/:${main}/`, '/:99999/'))
+  assert.deepEqual([noView.status, noView.body], [404, 'no view 99999 of graph g1'])
+  const old = await post(viewport.replace(`/main/:${main}/`, `/v/${main}/`))
+  assert.equal(old.status, 301)
+})
+
+test('a POST body with no end does not hold the session: the connection ends after a fixed number of bytes', async () => {
+  const chunk = Buffer.alloc(1 << 20, 'x')
+  const started = Date.now()
+  const sent = await new Promise(resolve => {
+    let bytes = 0
+    const done = () => resolve(bytes)
+    const req = https.request(sub(mainA, 'viewport'), { method: 'POST', ca: CA }, res => { res.resume(); res.on('close', done) }).on('error', done).on('close', done)
+    const more = () => { while (!req.destroyed && req.write(chunk)) bytes += chunk.length; bytes += chunk.length }
+    req.on('drain', more)
+    more()
+  })
+  assert.ok(Date.now() - started < 20000, 'the request ended')
+  // The session stops at 32 MiB. The client can have more than that on its way through the daemon.
+  assert.ok(sent >= 32 << 20 && sent < 1 << 30, `the client sent ${sent} bytes`)
+  // The session takes the next request.
+  assert.equal((await request(sub(mainA, 'viewport'), { method: 'POST', body: '{}' })).status, 400)
 })
 
 test('cam.snapshot: each page of the place gets the request, and only the first answer for that request gives the picture', async () => {
