@@ -131,65 +131,167 @@ async function* csvBatches(path, until, columns, ragged, size = 5000) {
   if (batch.length) yield batch
 }
 
-// A force layout: springs on edges, repulsion between near nodes on a grid. It is O(n + m) for each
-// round, so it is usable for tens of thousands of nodes, not for millions (plan 024, step 8).
+// A force layout: springs on edges, repulsion between each two nodes through a tree of cells (Barnes-Hut), and a
+// pull to the center. A round costs about n * log(n) + m, so it is usable for tens of thousands of nodes, not for
+// millions.
 // until: a time (ms) after which the layout throws. The layout runs on the host, out of reach of the deadline of the sandbox.
 export function forceLayout(ids, edges, { rounds = 200, seed = 1, fixed = new Map(), until = Infinity } = {}) {
   const n = ids.length, index = new Map(ids.map((id, i) => [id, i]))
-  const x = new Float64Array(n), y = new Float64Array(n)
+  const x = new Float64Array(n), y = new Float64Array(n), free = new Uint8Array(n)
   let s = seed >>> 0
   const rnd = () => { s = (s + 0x6D2B79F5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
   const side = Math.sqrt(n) * 10
-  for (let i = 0; i < n; i++) {
-    const f = fixed.get(ids[i])
-    if (f) { x[i] = f[0]; y[i] = f[1] } else { x[i] = (rnd() - 0.5) * side; y[i] = (rnd() - 0.5) * side }
+  const L = 10
+  for (let i = 0; i < n; i++) { const f = fixed.get(ids[i]); if (f) { x[i] = f[0]; y[i] = f[1] } else free[i] = 1 }
+  const ea = new Int32Array(edges.length), eb = new Int32Array(edges.length)
+  let pairs = 0
+  for (const [from, to] of edges) { const a = index.get(from), b = index.get(to); if (a !== undefined && b !== undefined && a !== b) { ea[pairs] = a; eb[pairs++] = b } }
+  // The center, and the disc of the layout around it. With no fixed node: the origin, and a disc with one node for
+  // each L * L. With fixed nodes: their middle, and the larger of that disc and a disc for the fixed nodes. Half of
+  // an even disc is nearer to its center than its radius / √2, so the disc for the fixed nodes has √2 * (the
+  // median of their distances from the middle) as its radius. These are medians, not means: one fixed node far from
+  // the others sets a mean, and it moves a median by one place in the sorted list at most. disc: the square of the
+  // radius.
+  const held = []
+  for (let i = 0; i < n; i++) if (!free[i]) held.push(i)
+  const median = list => list.sort((a, b) => a - b)[(list.length - 1) >> 1]
+  // The middle is the fixed node nearest to the medians of x and of y. The medians alone can be a position far
+  // from every fixed node: for two fixed nodes they are the smaller x and the smaller y.
+  let gx = 0, gy = 0
+  if (held.length) {
+    const midX = median(held.map(i => x[i])), midY = median(held.map(i => y[i]))
+    let best = Infinity
+    for (const i of held) { const d = (x[i] - midX) ** 2 + (y[i] - midY) ** 2; if (d < best) { best = d; gx = x[i]; gy = y[i] } }
   }
-  const pairs = edges.map(([a, b]) => [index.get(a), index.get(b)]).filter(([a, b]) => a !== undefined && b !== undefined && a !== b)
-  const L = 10, cell = 2 * L, CROWD = 16
+  const disc = Math.max(n * L * L / Math.PI, held.length ? 2 * median(held.map(i => (x[i] - gx) ** 2 + (y[i] - gy) ** 2)) : 0)
+  // The start. A free node that a path of edges joins to a fixed node is tied. It starts at the mean of the nodes
+  // of its edges that are one edge nearer to a fixed node: a round moves a node by a limited distance, so from the
+  // center it cannot come to a fixed node that is far away. The other free nodes start in a square around the
+  // center.
+  // next: for each node, where the nodes of its edges start in near.
+  const next = new Int32Array(n + 1)
+  for (let e = 0; e < pairs; e++) { next[ea[e] + 1]++; next[eb[e] + 1]++ }
+  for (let i = 0; i < n; i++) next[i + 1] += next[i]
+  const near = new Int32Array(2 * pairs), at = next.slice(0, n)
+  for (let e = 0; e < pairs; e++) { near[at[ea[e]]++] = eb[e]; near[at[eb[e]]++] = ea[e] }
+  // step: the number of edges on a shortest path to a fixed node, and -1 for a node with no such path.
+  const step = Int32Array.from(free, f => -f), order = new Int32Array(n)
+  order.set(held)
+  let tail = held.length
+  for (let head = 0; head < tail; head++) {
+    const i = order[head]
+    if (free[i]) {
+      let sx = 0, sy = 0, count = 0
+      for (let a = next[i]; a < next[i + 1]; a++) { const j = near[a]; if (step[j] === step[i] - 1) { sx += x[j]; sy += y[j]; count++ } }
+      x[i] = sx / count + (rnd() - 0.5) * L; y[i] = sy / count + (rnd() - 0.5) * L
+    }
+    for (let a = next[i]; a < next[i + 1]; a++) { const j = near[a]; if (step[j] < 0) { step[j] = step[i] + 1; order[tail++] = j } }
+  }
+  for (let i = 0; i < n; i++) if (step[i] < 0) { x[i] = gx + (rnd() - 0.5) * side; y[i] = gy + (rnd() - 0.5) * side }
+  // The forces, with d the distance between two nodes: a repulsion of L * L / d between each two nodes, at every
+  // distance, and an attraction of d * d / L along each edge. A repulsion with a largest distance cannot balance
+  // the edges of a dense graph: they pull the nodes onto each other (#214).
+  // The gravity pulls each node to the center with gravity * (its distance): nodes with no edge would leave without
+  // it. In the plane, the repulsion of n nodes in an even disc of radius R is n * L * L / (R * R) * (the distance
+  // from the center) inside the disc, and n * L * L / (the distance) outside it. The gravity has that size inside
+  // the disc, so it holds the disc as it is: with no fixed node the gravity is PI, and nodes with no edge come to
+  // rest about L apart.
+  // A node that is not tied always has the gravity PI, so it stays around the center, also when the fixed nodes
+  // are far apart. Fixed nodes that are closer together than L push it out of their area, to at most about
+  // √(n / PI) * L from the center.
+  // A tied node has the gravity of the disc, and outside the disc only as much as the repulsion of the disc: its
+  // edge can hold it beside a fixed node that is far from the others.
+  const gravity = n ? n * L * L / disc : 0
+  // THETA: a cell of the tree acts as one mass at its centroid for a node that is farther from the centroid than
+  // (the width of the cell) / THETA, and farther from the middle of the cell than 3 / 4 of its width on one axis. A
+  // larger THETA is faster and less exact. The second condition is for a cell above DEEP that has most of its mass
+  // at one side: a node in the cell or just outside it is far from the centroid, and as one mass the cell would
+  // hide the repulsion of the nodes beside that node. They would come to rest on each other.
+  const THETA = 1.2
+  // DEEP: a cell at this depth keeps the nodes that come to it as one mass, so nodes at one position end the walk.
+  // Its width is the width of all positions / 2 ** DEEP. So in a view that is more than about 1e10 units across,
+  // nodes that are some units apart can be in one such cell, and they do not part.
+  const DEEP = 32
   const dx = new Float64Array(n), dy = new Float64Array(n)
+  // The tree of a round (Barnes-Hut), in arrays that all rounds share. The arrays grow: two nodes that are close
+  // to each other and far from the others make a cell for each level down to the level that parts them.
+  // kid: the 4 cells in a cell, -1 for none. one: the node of a cell with one node, else -1, also for a cell at DEEP
+  // with more nodes. mx, my, half: the middle of the cell and half of its width. cx, cy: the sum of the positions in
+  // the cell, and then its centroid. far: (the width / THETA) squared.
+  let size = 2 * n + 64, cells = 0
+  let kid = new Int32Array(size * 4), one = new Int32Array(size), mass = new Float64Array(size)
+  let cx = new Float64Array(size), cy = new Float64Array(size), mx = new Float64Array(size), my = new Float64Array(size)
+  let half = new Float64Array(size), far = new Float64Array(size)
+  const more = (old, length) => { const a = new old.constructor(length); a.set(old); return a }
+  const cellAt = (h, px, py) => {
+    if (cells === size) {
+      size *= 2
+      kid = more(kid, size * 4); one = more(one, size); mass = more(mass, size); cx = more(cx, size); cy = more(cy, size)
+      mx = more(mx, size); my = more(my, size); half = more(half, size); far = more(far, size)
+    }
+    const c = cells++
+    kid[4 * c] = kid[4 * c + 1] = kid[4 * c + 2] = kid[4 * c + 3] = -1
+    mass[c] = 0; cx[c] = 0; cy[c] = 0; half[c] = h; mx[c] = px; my[c] = py; one[c] = -1
+    return c
+  }
+  const child = (c, px, py) => {
+    const q = (px > mx[c] ? 1 : 0) + (py > my[c] ? 2 : 0)
+    if (kid[4 * c + q] < 0) { const h = half[c] / 2, k = cellAt(h, mx[c] + (q & 1 ? h : -h), my[c] + (q & 2 ? h : -h)); kid[4 * c + q] = k }
+    return kid[4 * c + q]
+  }
+  // The walk keeps at most 3 cells for each level above the cell that it reads, and 4 for that cell.
+  const stack = new Int32Array(3 * DEEP + 8)
   for (let r = 0; r < rounds; r++) {
     if (Date.now() > until) throw new Error(`the layout passed the deadline of the run after ${r} rounds: use fewer rounds`)
     const temp = side * 0.1 * (1 - r / rounds) + 0.5
-    dx.fill(0); dy.fill(0)
-    // The grid: node indexes sorted by cell, and for each cell the range in that order. Number keys, no strings.
-    const key = new Float64Array(n), order = new Int32Array(n)
-    for (let i = 0; i < n; i++) { key[i] = (Math.floor(x[i] / cell) + 2 ** 20) * 2 ** 21 + Math.floor(y[i] / cell) + 2 ** 20; order[i] = i }
-    order.sort((a, b) => key[a] - key[b])
-    // A crowded cell acts as one mass at its centroid, so a round costs at most 9 * CROWD checks for each node.
-    const range = new Map()
-    for (let k = 0; k < n;) {
-      let e = k, cx = 0, cy = 0
-      while (e < n && key[order[e]] === key[order[k]]) { cx += x[order[e]]; cy += y[order[e]]; e++ }
-      range.set(key[order[k]], [k, e, cx / (e - k), cy / (e - k)])
-      k = e
-    }
-    const push = (i, ex, ey, mass) => {
-      let d2 = ex * ex + ey * ey
-      if (d2 < 1e-6) { ex = rnd() - 0.5; ey = rnd() - 0.5; d2 = 0.01 }
-      if (d2 > cell * cell) return
-      const f = mass * (L * L) / d2
-      dx[i] += ex * f; dy[i] += ey * f
-    }
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
+    for (let i = 0; i < n; i++) { if (x[i] < x0) x0 = x[i]; if (x[i] > x1) x1 = x[i]; if (y[i] < y0) y0 = y[i]; if (y[i] > y1) y1 = y[i] }
+    cells = 0
+    if (n) cellAt(Math.max(x1 - x0, y1 - y0) / 2 + 1e-9, (x0 + x1) / 2, (y0 + y1) / 2)
     for (let i = 0; i < n; i++) {
-      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
-        const r = range.get(key[i] + ox * 2 ** 21 + oy)
-        if (!r) continue
-        if (r[1] - r[0] > CROWD) { push(i, x[i] - r[2], y[i] - r[3], r[1] - r[0]); continue }
-        for (let p = r[0]; p < r[1]; p++) { const j = order[p]; if (j !== i) push(i, x[i] - x[j], y[i] - y[j], 1) }
+      let c = 0
+      for (let depth = 0; ; depth++) {
+        mass[c]++; cx[c] += x[i]; cy[c] += y[i]
+        if (mass[c] === 1) { one[c] = i; break }
+        if (depth === DEEP) { one[c] = -1; break }
+        if (one[c] >= 0) { const j = one[c], k = child(c, x[j], y[j]); one[c] = -1; mass[k] = 1; cx[k] = x[j]; cy[k] = y[j]; one[k] = j }
+        c = child(c, x[i], y[i])
       }
     }
-    for (const [a, b] of pairs) {
-      const ex = x[a] - x[b], ey = y[a] - y[b], d = Math.sqrt(ex * ex + ey * ey) || 0.01
-      const f = d / L
+    for (let c = 0; c < cells; c++) { cx[c] /= mass[c]; cy[c] /= mass[c]; far[c] = 4 * half[c] * half[c] / (THETA * THETA) }
+    for (let i = 0; i < n; i++) {
+      if (!free[i]) continue
+      const xi = x[i], yi = y[i]
+      const out = (gx - xi) ** 2 + (gy - yi) ** 2, pull = step[i] < 0 ? Math.PI : out > disc ? gravity * disc / out : gravity
+      let fx = (gx - xi) * pull, fy = (gy - yi) * pull, sp = 0
+      stack[sp++] = 0
+      while (sp) {
+        const c = stack[--sp]
+        if (one[c] === i) continue
+        let ex = xi - cx[c], ey = yi - cy[c], d2 = ex * ex + ey * ey
+        const k0 = kid[4 * c], k1 = kid[4 * c + 1], k2 = kid[4 * c + 2], k3 = kid[4 * c + 3]
+        // One mass: a cell that is far and that the node is not in or near, a cell with one node, and a cell at
+        // DEEP (no cell in it).
+        if ((far[c] < d2 && (Math.abs(xi - mx[c]) > 1.5 * half[c] || Math.abs(yi - my[c]) > 1.5 * half[c])) || one[c] >= 0 || (k0 & k1 & k2 & k3) < 0) {
+          if (d2 < 1e-6) { ex = rnd() - 0.5; ey = rnd() - 0.5; d2 = 0.01 }
+          const f = mass[c] * (L * L) / d2
+          fx += ex * f; fy += ey * f
+        } else { if (k0 >= 0) stack[sp++] = k0; if (k1 >= 0) stack[sp++] = k1; if (k2 >= 0) stack[sp++] = k2; if (k3 >= 0) stack[sp++] = k3 }
+      }
+      dx[i] = fx; dy[i] = fy
+    }
+    for (let e = 0; e < pairs; e++) {
+      const a = ea[e], b = eb[e], ex = x[a] - x[b], ey = y[a] - y[b], f = (Math.sqrt(ex * ex + ey * ey) || 0.01) / L
       dx[a] -= ex * f; dy[a] -= ey * f; dx[b] += ex * f; dy[b] += ey * f
     }
     for (let i = 0; i < n; i++) {
-      if (fixed.has(ids[i])) continue
+      if (!free[i]) continue
       const d = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i])
-      if (d > 0) { const m = Math.min(d, temp) / d; x[i] += dx[i] * m; y[i] += dy[i] * m }
+      if (d > 0) { const k = Math.min(d, temp) / d; x[i] += dx[i] * k; y[i] += dy[i] * k }
     }
   }
-  return ids.map((id, i) => [id, Math.round(x[i] * 100) / 100, Math.round(y[i] * 100) / 100])
+  // A fixed node keeps the position that the caller gave, with each digit.
+  return ids.map((id, i) => free[i] ? [id, Math.round(x[i] * 100) / 100, Math.round(y[i] * 100) / 100] : [id, x[i], y[i]])
 }
 
 const ALL = { limit: 1e9 }
