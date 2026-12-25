@@ -514,7 +514,7 @@ function glslMarkAt(glsl) {
 
 test('the mark of TICK_VS is markAt of the page: the same middle and the same direction', () => {
   const { TICK_VS } = pageShaders({})
-  const { markAt } = pageFns(['markAt'])
+  const { markAt } = pageFns(['markInto', 'markAt'])
   const gl = glslMarkAt(TICK_VS)
   assert.ok(/vec4 m = markAt\(a, b, ra, rb\);/.test(TICK_VS), 'main() of TICK_VS uses markAt')
   for (const [A, B, ra, rb] of [[[0, 0], [20, 0], 10, 10], [[0, 0], [10, 0], 10, 6], [[5, 5], [5, 5], 4, 4], [[-3, 7], [40, -12], 2.5, 9], [[1, 1], [1, 30], 0, 3]]) {
@@ -576,10 +576,10 @@ test('the title of a loop is as far from its node as the middle of the loop that
   }
   assert.ok(loopFar(20, 6, true) > loopFar(20, 6, false), 'a directed loop reaches more, for its head')
   // The data of each curve has the spread of its loop. The anchor of the title of an edge is at the middle of the
-  // height of the text (the baseline 'middle'), not at its baseline. Where the anchor is: curveAt, and for a loop
+  // height of the text (the baseline 'middle'), not at its baseline. Where the anchor is: drawLabels, and for a loop
   // the page then moves the title outside the loop.
   assert.ok(html.includes('curveA.push(directed ? 1 : 0, spreads ? spreads[i] : 0)'), 'the spread of loopSpreads goes to the shader')
-  assert.ok(html.includes('const far = loopFar(rim(v, a), Math.max(width * v.k, 1), directed)'), 'the title of a loop uses the radius, the width and the sort of its loop')
+  assert.ok(html.includes('const width = t[6] * k, far = loopFar(rim(v, a), Math.max(width, 1), t[9])'), 'the title of a loop uses the radius, the width and the sort of its loop')
   assert.ok(html.includes("ctx.textAlign = 'center'; ctx.textBaseline = 'middle'") && !html.includes("'alphabetic' : "), 'the anchor of the title of an edge is at the middle of the height of its text')
 })
 
@@ -634,7 +634,7 @@ function pageFns(fnNames, vals) {
 }
 
 test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and marks the pair at the contact of the rims', () => {
-  const { trimmed, markAt } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'bez', 'trimmed', 'markAt'])
+  const { trimmed, markAt } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'trimmed', 'markInto', 'markAt'])
   // Two discs of radius 10 on the screen, centers d px apart, one edge alone.
   const at = d => trimmed([0, 0], [d, 0], 10, 10, 0, 1, 0)
   assert.equal(at(20).hidden, true, 'the discs touch')
@@ -649,6 +649,305 @@ test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and mark
   assert.deepEqual(markAt([5, 5], [5, 5], 4, 4), [5, 5, 1, 0], 'one position: the center, and the mark is horizontal')
 })
 
+test('the label pass leaves out only a title or a mark that cannot be on the screen', () => {
+  const { cub, cut, bendPad, rayHits } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'bendPad', 'rayHits'])
+  // The box of the two centers, made larger by bendPad, holds each point of the curve: so a title whose box is off
+  // the screen has its anchor off the screen. A random generator with a seed, so a failure repeats.
+  let seed = 187
+  const r = () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 }
+  const o = new Float64Array(6)
+  for (let i = 0; i < 20000; i++) {
+    const ax = (r() - 0.5) * 4000, ay = (r() - 0.5) * 4000, far = r() < 0.5 ? 60 : 3000, bx = ax + (r() - 0.5) * far, by = ay + (r() - 0.5) * far
+    const n = 1 + Math.floor(r() * 8), slot = Math.floor(r() * n) - (n - 1) / 2, room = r() < 0.5 ? 0 : (r() - 0.5) * 200
+    cut(o, ax, ay, bx, by, r() * 40, r() * 40, slot, n, room)
+    const pad = bendPad(slot, room)
+    for (const t of [0, o[4], (o[4] + o[5]) / 2, o[5], 1].filter(t => t >= 0 && t <= 1)) {
+      const x = cub(ax, o[0], o[2], bx, t), y = cub(ay, o[1], o[3], by, t)
+      assert.ok(x >= Math.min(ax, bx) - pad && x <= Math.max(ax, bx) + pad && y >= Math.min(ay, by) - pad && y <= Math.max(ay, by) + pad,
+        `the point at ${t} of the curve ${JSON.stringify([ax, ay, bx, by, slot, n, room])} is in its box`)
+    }
+  }
+  // The text of a loop or of a mark moves along one direction by its width: a ray. rayHits is true for each point
+  // of the ray that is on the screen.
+  for (let i = 0; i < 20000; i++) {
+    const x = (r() - 0.5) * 3000, y = (r() - 0.5) * 3000, a = r() * 2 * Math.PI, ux = r() < 0.1 ? 0 : Math.cos(a), uy = r() < 0.1 ? 0 : Math.sin(a), s = r() * 2000
+    const px = x + ux * s, py = y + uy * s
+    if (px >= 0 && py >= 0 && px <= 800 && py <= 600) assert.equal(rayHits(x, y, ux, uy, 800, 600), true, `the ray ${JSON.stringify([x, y, ux, uy])} has ${s} on the screen`)
+  }
+  assert.equal(rayHits(-10, 300, 1, 0, 800, 600), true, 'from the left, to the right')
+  assert.equal(rayHits(-10, 300, -1, 0, 800, 600), false, 'from the left, away')
+  assert.equal(rayHits(400, 700, 0, -1, 800, 600), true, 'from below, up')
+  assert.equal(rayHits(900, 700, 0, -1, 800, 600), false, 'up, but right of the screen')
+  assert.equal(rayHits(400, 300, 0, 0, 800, 600), true, 'a point on the screen that does not move')
+  assert.equal(rayHits(-1, 300, 0, 0, 800, 600), false, 'a point off the screen that does not move')
+  assert.equal(rayHits(-100, 500, 0.6, 0.8, 800, 600), false, 'from the left and down: it passes below the lower left corner')
+  assert.equal(rayHits(-100, 500, 0.6, -0.8, 800, 600), true, 'from the left and up: it comes onto the screen')
+  assert.equal(rayHits(900, -50, -0.8, 0.6, 800, 600), true, 'from the upper right, into the screen')
+  assert.equal(rayHits(900, -50, 0.8, 0.6, 800, 600), false, 'from the upper right, away')
+})
+
+// marks, drawLabels and fillParts of the page, with a 2D context that keeps each text, each halo and each text that it
+// measures, a GL that keeps each buffer, and a count of the curves that drawLabels makes. The text of the stub is 10 px wide for each character.
+function pageLabels() {
+  const { html, consts } = pageSource()
+  const line = re => re.exec(html)[0]
+  const names = ['gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar', 'edgeHidden', 'cub', 'cut', 'bendPad', 'markInto', 'rayHits', 'pushTick', 'marks', 'indexOf', 'litOf', 'say', 'anyLit', 'drawLabels', 'fillParts']
+  const fns = names.map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
+  return new Function(`${consts}
+const texts = [], halos = [], measured = [], buffers = new Map(), filled = new Map()
+let bound = null, marked = null, G = null, sel = null, chosen = null, stroke = null, scale = null
+const gl = { ARRAY_BUFFER: 1, bindBuffer(target, buffer) { bound = buffer }, bufferData(target, data) { buffers.set(bound, [...data]) } }
+const tickAb = 'ab', tickR = 'r', tickCol = 'col', curveHide = 'hide'
+// A halo is the stroke that comes directly before a text. halos has it for each text, or null.
+const ctx = { globalAlpha: 1, textAlign: 'start', setTransform(a, b, c, d, e, f) { scale = [a, b, c, d, e, f] }, clearRect() {}, strokeText(text, x, y) { stroke = [text, x, y, this.globalAlpha] },
+  fillText(text, x, y) { texts.push([text, x, y, this.globalAlpha, this.textAlign]); halos.push(stroke); stroke = null }, measureText(text) { measured.push(text); return { width: 10 * text.length } } }
+const performance = { now: () => 0 }, setTimeout = () => 0, clearTimeout = () => {}, dirty = () => {}
+const parts = { nodes: 'nodes', lines: 'lines', lineHeads: {}, curves: 'curves', curveHeads: {}, ticks: 'ticks' }
+const fillPart = (part, count, arrays) => filled.set(part, [count, ...arrays.map(a => [...a])])
+${line(/^const BG = .*$/m)}
+${line(/^const USER = .*$/m)}
+${line(/^const LABEL_PX = .*$/m)}
+${line(/^const pointSize = .*$/m)}
+${line(/^const rim = .*$/m)}
+${line(/^const sizeOf = .*$/m)}
+${line(/^const CUT = .*$/m)}
+${line(/^let marksMs.*$/m)}
+${line(/^let lit = .*$/m)}
+${line(/^const SEEN = .*$/m)}
+${fns.join('\n')}
+let cuts = 0
+const pageCut = cut
+cut = function (...args) { cuts++; return pageCut(...args) }
+return {
+  draw(g, v, picked) {
+    G = g; texts.length = 0; halos.length = 0; measured.length = 0; stroke = null; scale = null; marks(v, true); cuts = 0
+    const result = drawLabels(v, picked)
+    return { result, texts: [...texts], halos: [...halos], measured: [...measured], cuts, scale, buffers }
+  },
+  parts(picked) { sel = picked; fillParts(); return filled },
+  consts: { DIM, MARK, HALO, LABEL_HALF, LABELS, BEND, pointSize },
+}`)()
+}
+const sameTexts = (got, exp, note) => {
+  assert.deepEqual(got.map(t => t[0]), exp.map(t => t[0]), `${note}: the texts`)
+  got.forEach((t, i) => [1, 2, 3].forEach(j => assert.ok(Math.abs(t[j] - exp[i][j]) < 1e-6, `${note}: ${t[0]} has ${t.slice(1)}, not ${exp[i].slice(1)}`)))
+  assert.deepEqual(got.map(t => t[4]), exp.map(t => t[4]), `${note}: a name starts at its place, and each other text has its center there`)
+}
+
+test('the label pass draws each name, title and mark text of the screen at its place, and each mark goes to its own instance', () => {
+  const page = pageLabels(), { DIM, MARK, HALO, LABEL_HALF, LABELS, BEND } = page.consts
+  const { loopFar } = pageFns(['loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
+  // A screen of 800 by 600 px at a zoom of 2, with its center at (30, -20). Each node is given by its place on the
+  // screen; its radius of 5 units is 10 px.
+  const v = { x: 30, y: -20, k: 2, w: 800, h: 600, dpr: 1 }, R = 5, rim = R * v.k
+  const far = loopFar(rim, 1, false)
+  const nodes = [
+    ['a', 300, 300], ['b', 500, 300],        // a straight edge on the screen
+    ['c', 100, -100], ['d', 100, 800],       // both ends off the screen, the title on it
+    ['e', -5, 200], ['f', -5, 400],          // both ends left of the screen: one of two bent edges comes onto it
+    ['m', 400, 500], ['n', 410, 500],        // two discs that overlap: their two edges hide, and the mark says +2
+    ['o', 200, 100], ['p', 200, 110],        // one hidden edge with a title: the mark has the title, and the curve has none
+    ['q', -14, 100], ['r', -14, 110],        // the same, with the mark off the screen and its text on it
+    ['l', -9 - far, 300],                    // a loop off the screen whose title comes onto it
+    ['s', 100, -2000], ['t', 100, -1990],    // a mark and a loop whose texts go right, far above the screen
+    ['u', 3000, 3000], ['w', 3100, 3000],    // a straight edge far off the screen
+  ]
+  const at = new Map(nodes.map(([id], i) => [id, i]))
+  // [id, a, b, slot, n, room, loop, title]. The room is in world units: 10 units are 20 px. The view has three
+  // plain lines before the curves, so the index of an edge (i) is not the index of its curve (ci).
+  const LINES = 3
+  const edges = [
+    ['ab', 'a', 'b', 0, 1, 0, -1, 'AB'], ['cd', 'c', 'd', 0, 1, 0, -1, 'CD'], ['ef1', 'e', 'f', -2, 5, -10, -1, 'EF1'], ['ef2', 'e', 'f', 2, 5, 10, -1, 'EF2'],
+    ['mn1', 'm', 'n', -0.5, 2, 0, -1, ''], ['mn2', 'm', 'n', 0.5, 2, 0, -1, ''], ['op', 'o', 'p', 0, 1, 0, -1, 'HIDDEN'], ['qr', 'q', 'r', 0, 1, 0, -1, 'OUT'],
+    ['ll', 'l', 'l', 0, 1, 0, 0, 'LOOP'], ['st', 's', 't', 0, 1, 0, -1, 'GONE'], ['ss', 's', 's', 0, 1, 0, 0, 'FAR'], ['uw', 'u', 'w', 0, 1, 0, -1, 'AWAY'],
+  ].map(([id, a, b, slot, n, room, loop, title], ci) => ({ id, a: at.get(a), b: at.get(b), slot, n, room, loop, title, i: ci + LINES, ci, color: [ci, ci, ci, 255], look: new Map(title ? [['title', title]] : []) }))
+  const pairs = []
+  for (const e of edges) {
+    if (e.loop >= 0) continue
+    const last = pairs.at(-1)
+    if (last && last.a === e.a && last.b === e.b) last.links.push(e); else pairs.push({ a: e.a, b: e.b, color: [9, 9, 9, 9], links: [e] })
+  }
+  const hits = [...Array.from({ length: LINES }, (_, i) => ({ id: `line${i}`, a: 0, b: 1, slot: 0, n: 1, room: 0, loop: -1, ci: -1 })), ...edges]
+  const G = {
+    ids: nodes.map(n => n[0]), names: nodes.map(n => n[0]), x: nodes.map(n => v.x + (n[1] - 400) / v.k), y: nodes.map(n => v.y + (300 - n[2]) / v.k), radius: nodes.map(() => R),
+    colors: nodes.map(() => [1, 2, 3, 255]), curves: edges.length, curveColors: new Uint8Array(4 * edges.length), pairs,
+    titles: edges.filter(e => e.title).map(e => [e.a, e.b, e.slot, e.n, e.room, e.loop, 0, e.title, e.ci, false, e.i]),
+    hit: { id: hits.map(e => e.id), ci: hits.map(e => e.ci), ends: hits.map(e => [e.a, e.b]), shape: hits.map(e => [e.slot, e.room, e.n]), loops: hits.map(e => e.loop),
+      width: hits.map(() => 0), directed: hits.map(() => false), spreads: hits.map(() => 0) },
+  }
+  const up = MARK / 2 + HALO + 2 + LABEL_HALF
+  const want = dim => [
+    ['a', 314, 300, dim.a], ['b', 514, 300, dim.rest], ['m', 414, 500, dim.rest], ['n', 424, 500, dim.rest], ['o', 214, 100, dim.rest], ['p', 214, 110, dim.rest],
+    ['AB', 400, 300, dim.a], ['CD', 100, 350, dim.rest],
+    // e and f have equal rims, so the middle of the curve is at the middle of the line, as far from it as the bend:
+    // 2 slots of BEND px and a room of 20 px. The other edge of the pair bends to the left.
+    ['EF2', -5 + 2 * BEND + 20, 300, dim.rest],
+    // The loop goes right: 4 px past the middle of the loop, then half of its 40 px.
+    ['LOOP', 15, 300, dim.rest],
+    // The discs m and n overlap from 400 to 410: the mark is at 405, and the text is above it.
+    ['+2', 405, 500 - up, dim.a],
+    // o is above p: the mark is horizontal at (200, 105), and the text goes right, by half of its 60 px.
+    ['HIDDEN', 200 + MARK / 2 + HALO + 2 + 30, 105, dim.rest],
+    ['OUT', -14 + MARK / 2 + HALO + 2 + 15, 105, dim.rest],
+  ].map((t, i) => [...t, i < 6 ? 'start' : 'center'])
+  const plain = page.draw(G, v, { nodes: [], edges: [] })
+  assert.deepEqual(plain.result, { kind: 'drawn' })
+  sameTexts(plain.texts, want({ a: 1, rest: 1 }), 'no selection')
+  assert.deepEqual(plain.halos, plain.texts.map(t => t.slice(0, 4)), 'each text has its halo under it, at the same place and with the same alpha')
+  assert.deepEqual(plain.measured, ['LOOP', '+2', 'HIDDEN', 'OUT'], 'a text that cannot be on the screen is not measured')
+  assert.equal(plain.cuts, 4, 'a curve is made for AB, CD, EF1 and EF2: not for a hidden edge, and not for AWAY, whose box is off the screen')
+  // The marks of the pairs (m, n), (o, p), (q, r) and (s, t) are the instances 0 to 3, though three pairs with no
+  // mark are before them.
+  const world = (...ids) => ids.flatMap(id => [G.x[at.get(id)], G.y[at.get(id)]])
+  assert.deepEqual(plain.buffers.get('ab'), world('m', 'n', 'o', 'p', 'q', 'r', 's', 't'))
+  assert.deepEqual(plain.buffers.get('r'), Array(8).fill(R))
+  assert.deepEqual(plain.buffers.get('col'), [9, 9, 9, 9, 6, 6, 6, 255, 7, 7, 7, 255, 9, 9, 9, 255], 'the color of the pair for two hidden edges, the color of the edge for one')
+  assert.deepEqual(plain.buffers.get('hide'), [0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0])
+  // With a selection, the text of each other item is dim. A mark is lit when one of its hidden edges is selected.
+  sameTexts(page.draw(G, v, { nodes: ['a'], edges: ['ab', 'mn2'] }).texts, want({ a: 1, rest: DIM }), 'a selection')
+  // The marks of a selection: one instance for each mark with a selected edge.
+  assert.deepEqual(page.parts({ nodes: [], edges: ['mn1', 'qr'] }).get('ticks'), [2, world('m', 'n', 'q', 'r'), [R, R, R, R], [9, 9, 9, 9, 7, 7, 7, 255]])
+  // The names show for LABELS nodes on the screen, and not for one more.
+  const crowd = n => ({ ...G, ids: Array.from({ length: n }, (_, i) => i), names: Array.from({ length: n }, (_, i) => `${i}`), x: Array(n).fill(v.x), y: Array(n).fill(v.y), radius: Array(n).fill(R), titles: [], pairs: [], curves: 0 })
+  const full = page.draw(crowd(LABELS), v, { nodes: [], edges: [] })
+  assert.deepEqual(full.result, { kind: 'drawn' })
+  assert.deepEqual(full.texts, Array.from({ length: LABELS }, (_, i) => [`${i}`, 414, 300, 1, 'start']), 'each of the LABELS names')
+  assert.deepEqual(page.draw(crowd(LABELS + 1), v, { nodes: [], edges: [] }).result, { kind: 'tooMany' })
+})
+
+test('the label pass and marks() give the same texts and marks as a plain form that makes arrays, on random views', () => {
+  const page = pageLabels(), C = page.consts
+  const { gapPx, bendStepPx, edgeHidden, loopFar } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
+  // The curve, the mark and the label pass as the page had them before #187: an array for each point, Math.hypot,
+  // and the screen test last. They share no curve math with cut, cub and markInto of the page.
+  const bez = (p, t) => { const u = 1 - t, w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t]; return [0, 1].map(j => p.reduce((sum, q, i) => sum + w[i] * q[j], 0)) }
+  const trimmed = (A, B, ra, rb, slot, n, room) => {
+    const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy), nv = len > 0 ? [-dy / len, dx / len] : [0, 1]
+    const free = Math.max(0, len - ra - rb), gap = gapPx(free), o = (slot * bendStepPx(free, n) + room) / 0.75
+    const p = [A, [A[0] + dx / 3 + nv[0] * o, A[1] + dy / 3 + nv[1] * o], [A[0] + 2 * dx / 3 + nv[0] * o, A[1] + 2 * dy / 3 + nv[1] * o], B]
+    const t0 = (ra + gap) / Math.max(3 * Math.hypot(p[1][0] - A[0], p[1][1] - A[1]), 1e-3)
+    const t1 = 1 - (rb + gap) / Math.max(3 * Math.hypot(B[0] - p[2][0], B[1] - p[2][1]), 1e-3)
+    const e0 = bez(p, t0), e1 = bez(p, t1)
+    return { p, t0, t1, hidden: t1 <= t0 || edgeHidden(Math.hypot(e1[0] - e0[0], e1[1] - e0[1])) }
+  }
+  const markAt = (A, B, ra, rb) => {
+    const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy)
+    if (!(len > 0)) return [A[0], A[1], 1, 0]
+    const s = (ra + len - rb) / 2 / len
+    return [A[0] + dx * s, A[1] + dy * s, -dy / len, dx / len]
+  }
+  const plain = (G, v, picked) => {
+    const screenOf = i => [v.w / 2 + (G.x[i] - v.x) * v.k, v.h / 2 - (G.y[i] - v.y) * v.k], on = (x, y) => x >= 0 && y >= 0 && x <= v.w && y <= v.h
+    const rim = i => G.radius[i] < 0 ? C.pointSize(v.k) / 2 : G.radius[i] * v.k, scaled = i => [G.x[i] * v.k, G.y[i] * v.k]
+    const hide = Array(G.curves).fill(0), list = []
+    for (const p of G.pairs) {
+      const hidden = p.links.filter(e => trimmed(scaled(e.a), scaled(e.b), rim(e.a), rim(e.b), e.slot, e.n, e.room * v.k).hidden)
+      for (const e of hidden) hide[e.ci] = 1
+      if (hidden.length) list.push({ p, hidden })
+    }
+    const any = picked.nodes.length + picked.edges.length > 0, nodes = new Set(picked.nodes.map(id => G.ids.indexOf(id))), edges = new Set(picked.edges.map(id => G.hit.id.indexOf(id)))
+    const texts = [], say = (text, x, y, lit, align = 'center') => { texts.push([text, x, y, any && !lit ? C.DIM : 1, align]) }
+    // The work that the page can leave out. A curve: when the box of its two ends, made larger by bendPad, is off
+    // the screen. The width of a text: when the ray from the place of a text of no width, along the direction that
+    // the width moves it, does not go through the screen.
+    let measures = 0, plainMeasures = 0, cuts = 0
+    const rayOn = (x, y, ux, uy) => {
+      let from = 0, to = Infinity
+      for (const [at, step, size] of [[x, ux, v.w], [y, uy, v.h]]) {
+        if (step === 0) { if (at < 0 || at > size) return false; continue }
+        const enter = (step > 0 ? -at : size - at) / step, leave = (step > 0 ? size - at : -at) / step
+        from = Math.max(from, enter); to = Math.min(to, leave)
+      }
+      return from <= to
+    }
+    for (let i = 0; i < G.ids.length; i++) { const [x, y] = screenOf(i); if (on(x, y)) say(G.names[i], x + Math.max(6, G.radius[i] * v.k + 4), y, nodes.has(i), 'start') }
+    for (const [a, b, slot, n, room, loop, width, text, ci, directed, i] of G.titles) {
+      if (hide[ci]) continue
+      const [ax, ay] = screenOf(a), [bx, by] = screenOf(b)
+      let px, py
+      if (loop < 0) {
+        const c = trimmed([ax, -ay], [bx, -by], rim(a), rim(b), slot, n, room * v.k), [x, y] = bez(c.p, (c.t0 + c.t1) / 2)
+        px = x; py = -y
+        // The bend of a curve is at most BEND for each slot and its room, and the inner points are 1 / 0.75 of it out.
+        const pad = (Math.abs(slot) * C.BEND + Math.abs(room * v.k)) / 0.75 + 1
+        if (Math.max(ax, bx) + pad >= 0 && Math.min(ax, bx) - pad <= v.w && Math.max(ay, by) + pad >= 0 && Math.min(ay, by) - pad <= v.h) cuts++
+      } else {
+        const reach = loopFar(rim(a), Math.max(width * v.k, 1), directed), x = ax + reach * Math.cos(loop), y = ay - reach * Math.sin(loop)
+        const len = Math.hypot(x - ax, y - ay) || 1, ux = (x - ax) / len, uy = (y - ay) / len
+        const out = width * v.k / 2 + 4 + Math.abs(ux) * 10 * text.length / 2 + Math.abs(uy) * C.LABEL_HALF
+        const base = width * v.k / 2 + 4 + Math.abs(uy) * C.LABEL_HALF
+        px = x + ux * out; py = y + uy * out; plainMeasures++
+        if (rayOn(x + ux * base, y + uy * base, ux, uy)) measures++
+      }
+      if (on(px, py)) say(text, px, py, edges.has(i))
+    }
+    for (const { p, hidden } of list) {
+      const text = hidden.length === 1 && hidden[0].look.has('title') ? hidden[0].look.get('title') : `+${hidden.length}`
+      let [x, y, ux, uy] = markAt(screenOf(p.a), screenOf(p.b), rim(p.a), rim(p.b))
+      if (G.x[p.a] === G.x[p.b] && G.y[p.a] === G.y[p.b]) { ux = 0; uy = -1 } else if (uy > 0 || (uy === 0 && ux < 0)) { ux = -ux; uy = -uy }
+      const out = C.MARK / 2 + C.HALO + 2 + Math.abs(ux) * 10 * text.length / 2 + Math.abs(uy) * C.LABEL_HALF
+      const base = C.MARK / 2 + C.HALO + 2 + Math.abs(uy) * C.LABEL_HALF
+      if (rayOn(x + ux * base, y + uy * base, ux, uy)) measures++
+      x += ux * out; y += uy * out; plainMeasures++
+      if (on(x, y)) say(text, x, y, hidden.some(e => edges.has(e.i)))
+    }
+    return { texts, hide, measures, plainMeasures, cuts, col: list.flatMap(({ p, hidden }) => hidden.length === 1 ? hidden[0].color : p.color), ab: list.flatMap(({ p }) => [G.x[p.a], G.y[p.a], G.x[p.b], G.y[p.b]].map(Math.fround)), r: list.flatMap(({ p }) => [G.radius[p.a], G.radius[p.b]].map(Math.fround)) }
+  }
+  let seed = 187
+  const rnd = () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 }
+  const pick = list => list[Math.floor(rnd() * list.length)]
+  let texts = 0, marksSeen = 0, saved = 0, curves = 0, noCurve = 0
+  for (let round = 0; round < 1500; round++) {
+    // Nodes: discs of unequal radius and points, some at one position or on one line.
+    const n = 2 + Math.floor(rnd() * 20), span = pick([5, 50, 400, 4000]), x = [], y = [], radius = []
+    for (let i = 0; i < n; i++) {
+      x.push((rnd() - 0.5) * span); y.push((rnd() - 0.5) * span); radius.push(rnd() < 0.4 ? -1 : rnd() * pick([0.5, 5, 40]))
+      if (i && rnd() < 0.15) { x[i] = x[i - 1]; y[i] = y[i - 1] } else if (i && rnd() < 0.1) x[i] = x[i - 1]; else if (i && rnd() < 0.1) y[i] = y[i - 1]
+    }
+    // Edges: groups of parallel edges in both directions with rooms and widths, and loops in each direction. Each
+    // edge has an index (i) that is not the index of its curve (ci).
+    const titles = [], pairs = new Map(), ids = []
+    let ci = 0
+    for (let g = 0; g < n; g++) {
+      const a = Math.floor(rnd() * n), b = rnd() < 0.25 ? a : Math.floor(rnd() * n), key = `${Math.min(a, b)} ${Math.max(a, b)}`
+      if (a !== b && pairs.has(key)) continue
+      const count = a === b ? 1 : 1 + Math.floor(rnd() * 5)
+      for (let q = 0; q < count; q++) {
+        const from = rnd() < 0.5 ? a : b, to = from === a ? b : a, slot = q - (count - 1) / 2, room = a === b ? 0 : pick([0, (rnd() - 0.5) * 20]), loop = a === b ? rnd() * 2 * Math.PI : -1
+        const width = rnd() < 0.5 ? 0 : rnd() * 8, i = 2 * ci + 1, look = new Map(rnd() < 0.7 ? [['title', 'T'.repeat(1 + Math.floor(rnd() * 40))]] : [])
+        ids[i - 1] = `line${ci}`; ids[i] = `e${ci}`
+        if (look.has('title')) titles.push([from, to, slot, count, room, loop, width, look.get('title'), ci, rnd() < 0.5, i])
+        if (a !== b) {
+          if (!pairs.has(key)) pairs.set(key, { a: Math.min(a, b), b: Math.max(a, b), color: [1, 2, 3, 4], links: [] })
+          pairs.get(key).links.push({ a: from, b: to, i, slot, n: count, room, color: [5, 6, 7, 8], look, ci })
+        }
+        ci++
+      }
+    }
+    const G = { ids: x.map((_, i) => `n${i}`), names: x.map((_, i) => `N${i}`), x, y, radius, titles, pairs: [...pairs.values()], curves: ci, hit: { id: ids } }
+    for (let frame = 0; frame < 4; frame++) {
+      const k = pick([0.05, 0.3, 1, 3, 10, 60]), c = Math.floor(rnd() * n), w = pick([100, 800]), h = pick([80, 600])
+      const dpr = pick([1, 2]), v = { x: x[c] + (rnd() - 0.5) * w * 1.3 / k, y: y[c] + (rnd() - 0.5) * h * 1.3 / k, k, w, h, dpr }
+      const picked = pick([{ nodes: [], edges: [] }, { nodes: [], edges: [] }, { nodes: ['n0'], edges: [] }, { nodes: [], edges: ['e0'] }, { nodes: ['n0', 'n1'], edges: ['e0', 'e2', 'line1'] }])
+      const got = page.draw(G, v, picked), exp = plain(G, v, picked), note = `round ${round}, frame ${frame}`
+      assert.deepEqual(got.result, { kind: 'drawn' })
+      sameTexts(got.texts, exp.texts, note)
+      assert.deepEqual(got.buffers.get('hide'), exp.hide, `${note}: the hide flags`)
+      assert.deepEqual(got.buffers.get('ab'), exp.ab, `${note}: the ends of the marks`)
+      assert.deepEqual(got.buffers.get('r'), exp.r, `${note}: the radii of the marks`)
+      assert.deepEqual(got.buffers.get('col'), exp.col, `${note}: the colors of the marks`)
+      assert.deepEqual(got.halos, got.texts.map(t => t.slice(0, 4)), `${note}: the halo of each text, under it and with its alpha`)
+      assert.deepEqual(got.scale, [dpr, 0, 0, dpr, 0, 0], `${note}: the texts are in CSS px`)
+      assert.equal(got.measured.length, exp.measures, `${note}: the page measures only a text whose ray goes through the screen`)
+      assert.equal(got.cuts, exp.cuts, `${note}: the page makes a curve only for a title whose box is on the screen`)
+      texts += exp.texts.length; marksSeen += exp.ab.length / 4; saved += exp.plainMeasures - exp.measures; curves += exp.cuts
+      noCurve += G.titles.filter(t => t[5] < 0 && !exp.hide[t[8]]).length - exp.cuts
+    }
+  }
+  // The views are not empty of the cases that the comparison is for.
+  assert.ok(texts > 20000 && marksSeen > 2000 && saved > 2000 && curves > 2000 && noCurve > 2000, `${texts} texts, ${marksSeen} marks, ${saved} texts not measured, ${curves} curves made and ${noCurve} not made`)
+})
+
 test('a curved edge with no color has the final alpha of a plain GL line, which dims in a large view', () => {
   const { plainEdge } = pageFns(['lineAlpha', 'plainEdge'])
   // A line: the alpha of its vertex (230 for a node with no color look) times 0.5, or 0.25 above 50000 edges.
@@ -660,7 +959,7 @@ test('a curved edge with no color has the final alpha of a plain GL line, which 
 function pageMarks() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]
-  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'bez', 'trimmed', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
+  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
   return new Function('env', `${consts}
 const devicePixelRatio = 1, gl = { ARRAY_BUFFER: 1, bindBuffer() {}, bufferData() {} }, tickAb = 0, tickR = 0, tickCol = 0, curveHide = 0
 let marked = null, G = null, calls = 0
@@ -669,6 +968,7 @@ const setTimeout = f => (env.timer = f, ++env.timers), clearTimeout = () => { en
 ${line(/^let marksMs.*$/m)}
 ${line(/^const pointSize = .*$/m)}
 ${line(/^const rim = .*$/m)}
+${line(/^const CUT = .*$/m)}
 ${fns.join('\n')}
 return { marks: fresh => marks({ k: cam.k, dpr: devicePixelRatio }, fresh), cam, set: g => { G = g }, get hide() { return [...marked.hide] } }`)
 }
