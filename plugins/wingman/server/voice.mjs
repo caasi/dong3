@@ -28,7 +28,7 @@ import { promisify } from 'node:util'
 import { pipeline } from 'node:stream'
 import zlib from 'node:zlib'
 import { encode } from 'uqr'
-import { gainProblem, openaiSpeech } from './speech.mjs'
+import { gainProblem, openaiSpeech, urlProblem } from './speech.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.dirname(HERE)
@@ -48,7 +48,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.17.1' },
+  { name: 'wingman', version: '0.17.2' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -177,12 +177,25 @@ function say(text) {
   // A text belongs to the session that said it: after a stop it is dropped, also when a new session started since.
   const post = () => new Promise(done => {
     if (running !== r) return done()
-    const req = http.request(url, { method: 'POST' }, res => { res.resume(); done() })
+    // An error line belongs to the session of the text, as the text does: broadcast() writes to the running session.
+    const lost = why => { if (running === r) broadcast({ kind: 'error', text: `TTS: ${why}` }); done() }
+    let req, answered = false
+    // http.request throws for a URL that it cannot use. The check at start and at a reload does not refuse each
+    // such URL (a % in a password that is not encoded passes it), and a daemon that starts again gives the session
+    // a config that no check has read. A throw here would reject `saying`: every later text is then skipped, and
+    // Node ends the process for the unhandled rejection.
+    try { req = http.request(url, { method: 'POST' }) } catch (e) { return lost(e.message) }
+    // The status is the whole answer, so the body is not read: a body that does not end must not hold the connection.
+    req.on('response', res => {
+      answered = true
+      req.destroy()
+      res.statusCode >= 200 && res.statusCode < 300 ? done() : lost(`/say answered ${res.statusCode}`)
+    })
     req.setTimeout(SAY_TIMEOUT_MS, () => req.destroy(new Error(`no answer to /say in ${SAY_TIMEOUT_MS / 1000} s (timeout)`)))
     req.on('error', e => {
-      if (running !== r) return done()
-      if (e.code === 'ECONNREFUSED' && Date.now() < until) return setTimeout(() => post().then(done), 1000)
-      broadcast({ kind: 'error', text: `TTS: ${e.message}` }); done()
+      if (answered) return
+      if (e.code === 'ECONNREFUSED' && running === r && Date.now() < until) return setTimeout(() => post().then(done), 1000)
+      lost(e.message)
     })
     req.end(text)
   })
@@ -864,6 +877,8 @@ function configProblem(cfg) {
   const missing = missingKeys(cfg)
   if (missing.length) return `${missing.join(', ')} missing`
   if (cfg.tts.api != null && cfg.tts.api !== 'openai') return `tts.api is "${cfg.tts.api}" (leave it out for the /say contract, or set "openai")`
+  const url = urlProblem(cfg.tts)
+  if (url) return url
   if (cfg.tts.ref_wav) {
     try { fs.accessSync(cfg.tts.ref_wav, fs.constants.R_OK) } catch (e) { return `tts.ref_wav cannot be read (${e.code})` }
     if (!fs.statSync(cfg.tts.ref_wav).isFile()) return 'tts.ref_wav is not a file'
@@ -1070,6 +1085,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     }
     if (name === 'reply') {
       const { text: full, speech, level, images = [] } = req.params.arguments
+      // The arguments come from outside: speech that is not text makes the request to the TTS server throw.
+      if (typeof full !== 'string' || typeof speech !== 'string') throw new Error('text or speech is not text: give each as a string')
       const uris = [], refused = []
       for (const f of images) {
         try { uris.push(imageUri(f)) } catch (e) { refused.push(`${f}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`) }

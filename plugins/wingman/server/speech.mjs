@@ -84,6 +84,17 @@ export function requests(text) {
 // requests would play with no pause (0.14 s or less, where one request has 0.5 to 1 s between two sentences).
 const PAUSE_S = 0.5
 
+// The one check of tts.url, for start, a reload and the client. It reads the URL as the clients request it, with a
+// path after it: a space at the end is then inside the URL. node:http throws for another protocol, and a URL with
+// no scheme ("localhost:8000") parses with the host as the protocol. The /say contract goes over node:http only.
+export function urlProblem(tts) {
+  const allowed = tts.api === 'openai' ? ['http:', 'https:'] : ['http:']
+  let protocol = ''
+  try { protocol = new URL(`${tts.url.replace(/\/$/, '')}/say`).protocol } catch { /* not a string or not a URL: no protocol to allow */ }
+  if (allowed.includes(protocol)) return null
+  return tts.api === 'openai' ? 'tts.url is not an http: or https: URL' : 'tts.url is not an http: URL (the /say contract has no TLS; a server with https needs tts.api "openai")'
+}
+
 // The one check of tts.gain_db, for start, a reload and the client. Text such as "loud" would scale each sample by
 // NaN, 1e5 dB by Infinity, -1000 dB by 0: each time the page would play silence with no error.
 export function gainProblem(gainDb) {
@@ -94,12 +105,12 @@ export function gainProblem(gainDb) {
 }
 
 export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_MS, leadS = PAGE_LEAD_S } = {}) {
+  // A daemon that starts again without a reload gives the session a config that no check has read.
+  const problem = urlProblem(tts) ?? gainProblem(tts.gain_db)
+  if (problem) throw new Error(problem)
   const url = new URL(`${tts.url.replace(/\/$/, '')}/v1/audio/speech`)
   const client = url.protocol === 'https:' ? https : http
   const rate = tts.rate || 24000
-  // A daemon that starts again without a reload gives the session a config that no check has read.
-  const problem = gainProblem(tts.gain_db)
-  if (problem) throw new Error(problem)
   const gain = 10 ** ((tts.gain_db ?? 0) / 20)
   const fields = { ...tts.request }
   // "stream": null leaves the field out: speech.cpp refuses each field that it does not know.
@@ -138,10 +149,11 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
     let finished = false, failed = false
     const done = () => { if (!finished) { finished = true; open = null; resolve(!failed) } }
     const fail = message => { failed = true; onError(message) }
-    const attempt = () => {
+    let req
+    const request = () => {
       if (stale(mine)) return done()
       let timedOut = false
-      const req = client.request(url, { agent, method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => {
+      req = client.request(url, { agent, method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => {
         if (res.statusCode !== 200) {
           let msg = ''
           res.on('data', c => { msg += c })
@@ -185,6 +197,15 @@ export function openaiSpeech(tts, { onError = () => {}, keepaliveMs = KEEPALIVE_
       })
       open = { req, mine }
       req.end(JSON.stringify({ ...fields, input: text, ...(sendStream && { stream: true }), stream_format: 'audio', response_format: 'pcm' }))
+    }
+    // node:http throws for a value that it cannot use (a URL, a timeout). A throw must not reject speak(): work()
+    // has no catch, so Node would end the process. The text fails, and the next one is tried.
+    const attempt = () => {
+      try { request() } catch (e) {
+        req?.removeAllListeners('error').on('error', () => {}).destroy()  // a destroy with no listener throws its error
+        if (!stale(mine)) fail(`TTS: ${e.message}`)
+        done()
+      }
     }
     attempt()
   })

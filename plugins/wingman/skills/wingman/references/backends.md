@@ -84,7 +84,7 @@ The configuration value `speaker.url` is the full URL of the check. Without `spe
 
 ## TTS contract
 
-The configuration value `tts.url` is the base URL. wingman adds the paths below. `<id>` is the session id: each wingman session has its own id, and the backend keeps the speech of each session apart.
+The configuration value `tts.url` is the base URL. For this contract it must be an `http:` URL: the contract has no TLS, and wingman refuses another URL at start and at a reload. (With `tts.api` `"openai"`, `http:` and `https:` are permitted.) wingman adds the paths below. `<id>` is the session id: each wingman session has its own id, and the backend keeps the speech of each session apart.
 
 | Request | Body | Response |
 |---|---|---|
@@ -100,6 +100,7 @@ The configuration value `tts.url` is the base URL. wingman adds the paths below.
 - When there is nothing to say, send silence (zero samples) at least every 15 seconds. Without data, a proxy or a browser can close the stream. The page ignores blocks of silence.
 - `POST /stop` is for barge-in: the user started to speak while the page played speech.
 - wingman sends `/say` without `speed`. The backend uses its own default rate.
+- When the answer to `/say` is not a `2xx` status, wingman takes the text as not spoken: the page shows an error line with the status.
 - `GET /voices` is for `/wingman:reload`: the agent changes the voice or the language only within this list. Without it, `/wingman:reload` uses `tts.languages` of `config.json`. The example `tts.py` answers it with `--voice-name` and `--languages`.
 
 Note: a backend that ignores `s` sends the speech of every session to every page. It works for one session at a time.
