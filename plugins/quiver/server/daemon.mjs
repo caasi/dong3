@@ -23,7 +23,7 @@ import { pipeline } from 'node:stream'
 
 // Increase this number in every change to this file. A session that brings a higher number makes
 // the running daemon exit, and the newest copy starts (rule 9). voice.mjs reads it with a regex.
-const DAEMON_VERSION = 1
+const DAEMON_VERSION = 2
 
 // The exit codes that a session reads when the daemon that it started cannot bind the port.
 const EXIT_IN_USE = 10, EXIT_NOT_AVAIL = 11
@@ -79,7 +79,9 @@ async function proxy(req, res) {
   if (!m[2]) { res.writeHead(301, { Location: `/${m[1]}/${url.search}` }).end(); return }  // relative URLs need the slash
   const sock = await route(m[1])
   if (!sock) { res.writeHead(404).end(); return }
-  const up = http.request({ socketPath: sock, path: m[2] + url.search, method: req.method, headers: req.headers }, r => {
+  // agent: false gives each request its own connection to the session. With the shared agent, a request can take a kept
+  // connection that the session closes at that moment (its keep-alive time ended): the request then fails, and the page gets 404.
+  const up = http.request({ socketPath: sock, path: m[2] + url.search, method: req.method, headers: req.headers, agent: false }, r => {
     res.writeHead(r.statusCode, r.headers)
     pipeline(r, res, () => {})  // when the session ends, its SSE and audio streams end at the page too
   })

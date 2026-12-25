@@ -1,7 +1,7 @@
 {
   "name": "quiver-dev-tools",
   "private": true,
-  "description": "Dev tests of the quiver plugin that need packages: the property-based tests of the store, and the browser test",
+  "description": "Dev tests of the quiver plugin that need packages: the property-based tests of the store, and the browser tests",
   "license": "MIT",
   "type": "module",
   "devDependencies": {

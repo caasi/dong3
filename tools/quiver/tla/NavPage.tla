@@ -21,7 +21,7 @@
 \* plugins/quiver/server/store.mjs, listen and hint in page.html (the page).
 \* A page with no name (/:<id>) follows the newest descendant of its id, not a name: tools/quiver/tla/NavParent.tla.
 \* The model has one tab, one name and no graph: a place is one id. A commit makes at most one id, and the name is not
-\* dropped. The test of the code is tools/quiver/test-daemon.mjs, tools/quiver/test-ops.mjs and tools/quiver/test-browser.mjs.
+\* dropped. The test of the code is tools/quiver/daemon/test-streams.mjs, tools/quiver/test-ops.mjs and tools/quiver/browser/test-navigation.mjs.
 EXTENDS Integers, Sequences
 
 CONSTANTS Ids,         \* the ids that can exist, 1..N: a new id is the smallest id that does not exist
