@@ -206,30 +206,57 @@ function loopFar(r, w, directed) { const reach = loopReachPx(r, w); return r + r
 // The length of the head of a directed edge, for a free span and the width of its stroke on the screen.
 function headPx(free, w) { const s = arrowPx(free); return s > 0 ? Math.max(s, w) + w : 0 }
 function edgeHidden(drawn) { return drawn < MIN_EDGE }
-// tan3 of CURVE_GLSL.
-function tan(p, t) { const u = 1 - t; return [0, 1].map(j => 3 * u * u * (p[1][j] - p[0][j]) + 6 * u * t * (p[2][j] - p[1][j]) + 3 * t * t * (p[3][j] - p[2][j])) }
-function bez(p, t) { const u = 1 - t, w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t]; return [0, 1].map(j => p.reduce((s, q, i) => s + w[i] * q[j], 0)) }
-// The curve of an edge between two nodes, as CURVE_VS draws it, in px: its points p, the cut t0 and t1 a gap off
-// each rim, and whether its drawn part is too short to show. A, B: the centers; ra, rb: the radii on the screen;
-// room: the room of the widths before it in its group, in px. The tangent at each end gives the cut.
-function trimmed(A, B, ra, rb, slot, n, room) {
-  const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy), nv = len > 0 ? [-dy / len, dx / len] : [0, 1]
+// The draw of a frame visits each node and each edge, so the functions that it calls take numbers and give numbers:
+// no array, no object and no closure for an item (#187). A function that gives more than one number writes them to a
+// Float64Array that the caller gives. tan, bez, trimmed and markAt give arrays: they are for a pointer event and for
+// the tests, not for a frame.
+// One coordinate of bez and of tan3 of CURVE_GLSL: a, b, c, d are that coordinate of the four points.
+function cub(a, b, c, d, t) { const u = 1 - t; return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d }
+function cubTan(a, b, c, d, t) { const u = 1 - t; return 3 * u * u * (b - a) + 6 * u * t * (c - b) + 3 * t * t * (d - c) }
+function tan(p, t) { return [cubTan(p[0][0], p[1][0], p[2][0], p[3][0], t), cubTan(p[0][1], p[1][1], p[2][1], p[3][1], t)] }
+function bez(p, t) { return [cub(p[0][0], p[1][0], p[2][0], p[3][0], t), cub(p[0][1], p[1][1], p[2][1], p[3][1], t)] }
+// The curve of an edge between two nodes, as CURVE_VS draws it, in px. (ax, ay), (bx, by): the centers; ra, rb: the
+// radii on the screen; room: the room of the widths before it in its group, in px. Writes the two inner points and
+// the cut a gap off each rim to out: p1x, p1y, p2x, p2y, t0, t1. The tangent at each end gives the cut. Gives
+// whether the drawn part is too short to show. A length is Math.sqrt of a sum of squares, which is faster than
+// Math.hypot. Known limit: the squares leave the range of a number when a distance on the screen is above about
+// 1e154 px or below about 1e-154 px, and the result is then wrong.
+function cut(out, ax, ay, bx, by, ra, rb, slot, n, room) {
+  const dx = bx - ax, dy = by - ay, len = Math.sqrt(dx * dx + dy * dy), nx = len > 0 ? -dy / len : 0, ny = len > 0 ? dx / len : 1
   const free = Math.max(0, len - ra - rb), gap = gapPx(free), o = (slot * bendStepPx(free, n) + room) / 0.75
-  const p = [A, [A[0] + dx / 3 + nv[0] * o, A[1] + dy / 3 + nv[1] * o], [A[0] + 2 * dx / 3 + nv[0] * o, A[1] + 2 * dy / 3 + nv[1] * o], B]
-  const t0 = (ra + gap) / Math.max(3 * Math.hypot(p[1][0] - A[0], p[1][1] - A[1]), 1e-3)
-  const t1 = 1 - (rb + gap) / Math.max(3 * Math.hypot(B[0] - p[2][0], B[1] - p[2][1]), 1e-3)
-  const e0 = bez(p, t0), e1 = bez(p, t1)
-  return { p, t0, t1, hidden: t1 <= t0 || edgeHidden(Math.hypot(e1[0] - e0[0], e1[1] - e0[1])) }
+  const p1x = ax + dx / 3 + nx * o, p1y = ay + dy / 3 + ny * o, p2x = ax + 2 * dx / 3 + nx * o, p2y = ay + 2 * dy / 3 + ny * o
+  const t0 = (ra + gap) / Math.max(3 * Math.sqrt((p1x - ax) * (p1x - ax) + (p1y - ay) * (p1y - ay)), 1e-3)
+  const t1 = 1 - (rb + gap) / Math.max(3 * Math.sqrt((bx - p2x) * (bx - p2x) + (by - p2y) * (by - p2y)), 1e-3)
+  out[0] = p1x; out[1] = p1y; out[2] = p2x; out[3] = p2y; out[4] = t0; out[5] = t1
+  if (t1 <= t0) return true
+  const ex = cub(ax, p1x, p2x, bx, t1) - cub(ax, p1x, p2x, bx, t0), ey = cub(ay, p1y, p2y, by, t1) - cub(ay, p1y, p2y, by, t0)
+  return edgeHidden(Math.sqrt(ex * ex + ey * ey))
+}
+// The curve of cut is inside the box of its two centers, made larger by this: its bend is at most BEND for each slot,
+// and its room. 1 px more, for the rounding.
+function bendPad(slot, room) { return (Math.abs(slot) * BEND + Math.abs(room)) / 0.75 + 1 }
+// cut as a record: the points p, the cut t0 and t1, and hidden.
+function trimmed(A, B, ra, rb, slot, n, room) {
+  const o = new Float64Array(6), hidden = cut(o, A[0], A[1], B[0], B[1], ra, rb, slot, n, room)
+  return { p: [A, [o[0], o[1]], [o[2], o[3]], B], t0: o[4], t1: o[5], hidden }
 }
 // The mark of a pair of nodes whose edges hide: at the contact of the two rims on the straight line between the
 // centers (the middle of the overlap, or of a short free span), across that line. Two nodes at one position: at the
-// center, horizontal. Gives [x, y, dx, dy]: the middle and the direction of the mark. markAt of TICK_VS is the same
-// math: change both.
-function markAt(A, B, ra, rb) {
-  const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy)
-  if (!(len > 0)) return [A[0], A[1], 1, 0]
+// center, horizontal. Writes x, y, dx, dy to out: the middle and the direction of the mark. markAt of TICK_VS is the
+// same math: change both.
+function markInto(out, ax, ay, bx, by, ra, rb) {
+  const dx = bx - ax, dy = by - ay, len = Math.sqrt(dx * dx + dy * dy)
+  if (!(len > 0)) { out[0] = ax; out[1] = ay; out[2] = 1; out[3] = 0; return }
   const s = (ra + len - rb) / 2 / len
-  return [A[0] + dx * s, A[1] + dy * s, -dy / len, dx / len]
+  out[0] = ax + dx * s; out[1] = ay + dy * s; out[2] = -dy / len; out[3] = dx / len
+}
+function markAt(A, B, ra, rb) { const o = new Float64Array(4); markInto(o, A[0], A[1], B[0], B[1], ra, rb); return [o[0], o[1], o[2], o[3]] }
+// Whether the ray from (x, y) in the direction (ux, uy) goes through the screen of w by h px.
+function rayHits(x, y, ux, uy, w, h) {
+  let s0 = 0, s1 = Infinity
+  if (ux === 0) { if (x < 0 || x > w) return false } else { const a = -x / ux, b = (w - x) / ux; s0 = Math.max(s0, Math.min(a, b)); s1 = Math.min(s1, Math.max(a, b)) }
+  if (uy === 0) { if (y < 0 || y > h) return false } else { const a = -y / uy, b = (h - y) / uy; s0 = Math.max(s0, Math.min(a, b)); s1 = Math.min(s1, Math.max(a, b)) }
+  return s0 <= s1
 }
 // A node with a radius is a disc: one quad for each, from instance data. A curved edge is a strip along a
 // cubic Bézier curve, also from instance data. Not a point or a line of that size: gl.lineWidth draws 1 px on
@@ -245,12 +272,12 @@ const DISC_FS = `#version 300 es
 precision mediump float; in vec4 vc; in vec2 uv; out vec4 o;
 void main(){ if (dot(uv, uv) > 1.) discard; o = vc; }`
 // The curve of an edge, in device px with y up, for CURVE_VS (the stroke) and ARROW_VS (the head of a directed edge).
-// curveAt in this file is the same curve, for the titles: change both.
+// cut in this file is the same curve, for the titles and the marks: change both.
 // shape.x: the slot of the edge in its group of parallel edges, from -(n - 1) / 2 to (n - 1) / 2. shape.y: n.
 // shape.z: the room of the widths before it in the group, in world units. shape.w: the direction of a loop, in
 // radians (-1: not a loop). rr: the radius of the node at each end, in world units (-1: a point, of radius pr in
 // device px). An edge between two nodes ends a gap off the rim of each: t0 and t1 cut the curve there, from its
-// speed at each end. trimmed in this file is the same math: change both.
+// speed at each end.
 // A loop grows with the node and with the width of its stroke: its middle is loopReachPx past the rim, in the
 // direction shape.w. It starts and ends a gap off the rim, at -spread and +spread from that direction (loopSpreads),
 // and each end is on a line through the center of the node: the stroke leaves the node straight out, and the head
@@ -1077,7 +1104,7 @@ function fillParts() {
   ])
   parts.curveHeads.count = curves.length
   const ab = [], rr = [], col = [], has = new Set(curves)
-  for (const { p, hidden } of marked.list) if (hidden.some(e => has.has(e.i))) pushTick(p, hidden, ab, rr, col)
+  for (const { p, hidden } of marked.list) if (hidden.some(e => has.has(e.i))) pushTick(p, hidden, rr.length / 2, ab, rr, col)
   fillPart(parts.ticks, rr.length / 2, [f32(ab), f32(rr), u8(col)])
 }
 // The selected items, in the order of paint.
@@ -1268,17 +1295,22 @@ function past() {
 
 // The pairs of nodes that have hidden edges, each with those edges, in marked.list, their marks in the tick buffers,
 // and the hide flag of each curve in curveHide. Only this pass decides whether an edge hides, so at every moment an
-// edge is drawn or marked. It depends on the zoom and on the data, not on a pan (trimmed gets the centers in world
+// edge is drawn or marked. It depends on the zoom and on the data, not on a pan (cut gets the centers in world
 // units times the zoom), so it runs again only when the zoom, the dpr or the data changes. It runs for each curved
 // edge, so its cost grows with the view: when the last pass took more than MARKS_FRAME_MS, a zoom keeps the last
 // result, and the pass runs again when the zoom has stopped for ZOOM_REST_MS. Until then, an edge can show short or a
 // mark can stay (plan 024, known limits).
 const MARKS_FRAME_MS = 4, ZOOM_REST_MS = 150
 // The instance of the mark of the pair p, for the buffers of TICK_VS.
-function pushTick(p, hidden, ab, rr, col) {
-  ab.push(G.x[p.a], G.y[p.a], G.x[p.b], G.y[p.b]); rr.push(G.radius[p.a], G.radius[p.b])
-  col.push(...(hidden.length === 1 ? hidden[0].color : p.color))
+function pushTick(p, hidden, m, ab, rr, col) {
+  ab[4 * m] = G.x[p.a]; ab[4 * m + 1] = G.y[p.a]; ab[4 * m + 2] = G.x[p.b]; ab[4 * m + 3] = G.y[p.b]
+  rr[2 * m] = G.radius[p.a]; rr[2 * m + 1] = G.radius[p.b]
+  const c = hidden.length === 1 ? hidden[0].color : p.color
+  col[4 * m] = c[0]; col[4 * m + 1] = c[1]; col[4 * m + 2] = c[2]; col[4 * m + 3] = c[3]
 }
+// The numbers that cut and markInto give to the draw of a frame. A frame is one task, so no two readers use them at
+// the same time.
+const CUT = new Float64Array(6), MARK_AT = new Float64Array(4)
 let marksMs = 0, restK = null, restTimer = null, rested = false
 function marks(v, fresh) {
   const { dpr } = v
@@ -1293,17 +1325,27 @@ function marks(v, fresh) {
   }
   clearTimeout(restTimer); restK = null; rested = false
   const t0 = performance.now()
-  const list = [], ab = [], rr = [], col = [], hide = new Float32Array(G.curves), at = i => [G.x[i] * v.k, G.y[i] * v.k]
-  for (const p of G.pairs) {
-    const hidden = p.links.filter(e => trimmed(at(e.a), at(e.b), rim(v, e.a), rim(v, e.b), e.slot, e.n, e.room * v.k).hidden)
-    if (!hidden.length) continue
-    for (const e of hidden) hide[e.ci] = 1
+  // The buffers have room for a mark of each pair. A pair with a hidden edge gets a record and a list of those edges:
+  // marked keeps them, so they are data of the pass, not waste of a frame.
+  const { k } = v, pairs = G.pairs, list = [], hide = new Float32Array(G.curves)
+  const ab = new Float32Array(4 * pairs.length), rr = new Float32Array(2 * pairs.length), col = new Uint8Array(4 * pairs.length)
+  for (let j = 0; j < pairs.length; j++) {
+    const p = pairs[j], links = p.links
+    let hidden = null
+    for (let l = 0; l < links.length; l++) {
+      const e = links[l]
+      if (!cut(CUT, G.x[e.a] * k, G.y[e.a] * k, G.x[e.b] * k, G.y[e.b] * k, rim(v, e.a), rim(v, e.b), e.slot, e.n, e.room * k)) continue
+      hide[e.ci] = 1
+      if (hidden) hidden.push(e); else hidden = [e]
+    }
+    if (!hidden) continue
+    pushTick(p, hidden, list.length, ab, rr, col)
     list.push({ p, hidden })
-    pushTick(p, hidden, ab, rr, col)
   }
-  gl.bindBuffer(gl.ARRAY_BUFFER, tickAb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ab), gl.DYNAMIC_DRAW)
-  gl.bindBuffer(gl.ARRAY_BUFFER, tickR); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rr), gl.DYNAMIC_DRAW)
-  gl.bindBuffer(gl.ARRAY_BUFFER, tickCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(col), gl.DYNAMIC_DRAW)
+  const m = list.length
+  gl.bindBuffer(gl.ARRAY_BUFFER, tickAb); gl.bufferData(gl.ARRAY_BUFFER, ab.subarray(0, 4 * m), gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, tickR); gl.bufferData(gl.ARRAY_BUFFER, rr.subarray(0, 2 * m), gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, tickCol); gl.bufferData(gl.ARRAY_BUFFER, col.subarray(0, 4 * m), gl.DYNAMIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, curveHide); gl.bufferData(gl.ARRAY_BUFFER, hide, gl.DYNAMIC_DRAW)
   marked = { G, k: v.k, dpr, list, hide }
   marksMs = performance.now() - t0
@@ -1319,77 +1361,98 @@ function litOf(picked) {
   if (lit.picked !== picked || lit.G !== G) lit = { picked, G, nodes: new Set(picked.nodes.map(id => indexOf('node', id))), edges: new Set(picked.edges.map(id => indexOf('edge', id))) }
   return lit
 }
+// The nodes on the screen of one frame, three numbers for each: its index, x and y.
+const SEEN = new Float64Array(3 * LABELS + 3)
+function say(text, x, y, dim) { ctx.globalAlpha = dim ? DIM : 1; ctx.strokeText(text, x, y); ctx.fillText(text, x, y) }
+function anyLit(hidden, edges) { for (let j = 0; j < hidden.length; j++) if (edges.has(hidden[j].i)) return true; return false }
+// A frame of a pan runs this for each node, each title and each mark of the view. So for each of them it first
+// decides, with a few numbers, whether its text can be on the screen, and only then makes the curve, the text or the
+// width of the text (#187). Known limit: it still visits each one, with no index of positions. CLAUDE.md gives the
+// measured time of a frame.
 // The result says whether the names show: { kind: 'drawn' }, { kind: 'tooMany' } (more than LABELS nodes on the
 // screen: the count stops there) or { kind: 'tooLarge' } (the view has too many nodes to count).
 // While picked has items, the text of each other item is dim, as its item is (DIM).
 function drawLabels(v, picked) {
-  const { dpr, w, h } = v
+  const { dpr, w, h, k } = v, cx = w / 2, cy = h / 2
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h)
   if (G.ids.length > 300000) return { kind: 'tooLarge' }
   // Names only when the view holds few nodes: a crowded view of names is noise.
-  const visible = []
-  for (let i = 0; i < G.ids.length && visible.length <= 3 * LABELS; i++) {
-    const [px, py] = screenOf(v, G.x[i], G.y[i])
-    if (px >= 0 && py >= 0 && px <= w && py <= h) visible.push(i, px, py)
+  let seen = 0
+  for (let i = 0; i < G.ids.length && seen <= 3 * LABELS; i++) {
+    const px = cx + (G.x[i] - v.x) * k, py = cy - (G.y[i] - v.y) * k
+    if (px >= 0 && py >= 0 && px <= w && py <= h) { SEEN[seen] = i; SEEN[seen + 1] = px; SEEN[seen + 2] = py; seen += 3 }
   }
-  if (visible.length > 3 * LABELS) return { kind: 'tooMany' }
+  if (seen > 3 * LABELS) return { kind: 'tooMany' }
   ctx.font = `${LABEL_PX}px system-ui, sans-serif`; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
   // Each label has a halo: a stroke in the background color under the text, so a light node or an edge under it
   // does not hide it.
   ctx.strokeStyle = BG; ctx.lineWidth = HALO; ctx.lineJoin = 'round'
   const any = sizeOf(picked) > 0, { nodes, edges } = litOf(picked)
-  const say = (text, x, y, lit) => { ctx.globalAlpha = any && !lit ? DIM : 1; ctx.strokeText(text, x, y); ctx.fillText(text, x, y) }
   // A name goes right of its disc. The title of a node replaces its id.
-  for (let k = 0; k < visible.length; k += 3) {
-    const i = visible[k]
-    say(G.names[i], visible[k + 1] + Math.max(6, G.radius[i] * v.k + 4), visible[k + 2], nodes.has(i))
+  for (let j = 0; j < seen; j += 3) {
+    const i = SEEN[j]
+    say(G.names[i], SEEN[j + 1] + Math.max(6, G.radius[i] * k + 4), SEEN[j + 2], any && !nodes.has(i))
   }
   // The title of an edge between two nodes: its center is at the middle of the curve from rim to rim, the head
   // included, so the titles of a directed and an undirected edge of one group are at the same part of the way
   // between the two nodes, each on its own curve. The stroke, or the head on a short edge with a wide stroke, goes
   // through the middle of the text. The title of a loop goes outside the loop (below). A hidden edge (the flag of marks) has no curve: its title goes with the mark of its pair (below).
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-  for (const [a, b, slot, n, room, loop, width, text, ci, directed, i] of G.titles) {
-    if (marked?.hide[ci]) continue
-    let [px, py] = curveAt(v, a, b, slot, n, room, loop, width, directed)
-    if (loop >= 0) {
-      // The middle of a loop is on its far side: the box of the title goes out past the stroke, by its own size
-      // along the direction of the loop.
-      const [nx, ny] = screenOf(v, G.x[a], G.y[a]), dx = px - nx, dy = py - ny, len = Math.hypot(dx, dy) || 1
-      const ux = dx / len, uy = dy / len, out = width * v.k / 2 + 4 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
+  const titles = G.titles, hide = marked?.hide
+  for (let j = 0; j < titles.length; j++) {
+    // [a, b, slot, n, room, loop, width, text, ci, directed, i]
+    const t = titles[j], a = t[0], loop = t[5]
+    if (hide && hide[t[8]]) continue
+    const ax = cx + (G.x[a] - v.x) * k, ay = cy - (G.y[a] - v.y) * k
+    let px, py
+    if (loop < 0) {
+      // The anchor: the middle of the curve of CURVE_GLSL from t0 to t1 (cut), the head of a directed edge included,
+      // not the middle of its stroke (t0 to tb). The curve is inside the box of its two ends and bendPad, so when
+      // that box is off the screen, the anchor is too. Known limit: this is not true for an edge that the next pass
+      // of marks() hides (t1 <= t0, so the middle can be outside 0 to 1). While a zoom keeps the flags of an older
+      // zoom, the title of such an edge can be absent near the border of the screen, until the zoom rests. The
+      // distance from the border grows with the change of the zoom since the last pass.
+      const b = t[1], bx = cx + (G.x[b] - v.x) * k, by = cy - (G.y[b] - v.y) * k, room = t[4] * k
+      const pad = bendPad(t[2], room)
+      if (Math.max(ax, bx) + pad < 0 || Math.min(ax, bx) - pad > w || Math.max(ay, by) + pad < 0 || Math.min(ay, by) - pad > h) continue
+      // CURVE_VS has y up: the same math on -y, then back.
+      cut(CUT, ax, -ay, bx, -by, rim(v, a), rim(v, b), t[2], t[3], room)
+      const mid = (CUT[4] + CUT[5]) / 2
+      px = cub(ax, CUT[0], CUT[2], bx, mid); py = -cub(-ay, CUT[1], CUT[3], -by, mid)
+    } else {
+      // The anchor of a loop: the point on the line of the direction of the loop, as far from the center as the
+      // middle of the loop (loopFar). The middle of a loop is on its far side: the box of the title goes out past the
+      // stroke, by its own size along the direction of the loop. The width of the text moves the title only along
+      // that direction, so a title whose ray does not go through the screen needs no width.
+      const width = t[6] * k, far = loopFar(rim(v, a), Math.max(width, 1), t[9])
+      px = ax + far * Math.cos(loop); py = -(-ay + far * Math.sin(loop))
+      const dx = px - ax, dy = py - ay, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len
+      const base = width / 2 + 4 + Math.abs(uy) * LABEL_HALF
+      if (!rayHits(px + ux * base, py + uy * base, ux, uy, w, h)) continue
+      const out = width / 2 + 4 + Math.abs(ux) * ctx.measureText(t[7]).width / 2 + Math.abs(uy) * LABEL_HALF
       px += ux * out; py += uy * out
     }
-    if (px >= 0 && py >= 0 && px <= w && py <= h) say(text, px, py, edges.has(i))
+    if (px >= 0 && py >= 0 && px <= w && py <= h) say(t[7], px, py, any && !edges.has(t[10]))
   }
   // Next to each mark: +N, the number of hidden edges between its two nodes in both directions, or the title of
   // the edge when one edge hides and it has a title. The text goes past the upper end of the mark; for two nodes at
-  // one position, where the mark is horizontal, above it.
-  for (const { p, hidden } of marked?.list ?? []) {
-    const text = hidden.length === 1 && hidden[0].look.has('title') ? hidden[0].look.get('title') : `+${hidden.length}`
-    let [x, y, ux, uy] = markAt(screenOf(v, G.x[p.a], G.y[p.a]), screenOf(v, G.x[p.b], G.y[p.b]), rim(v, p.a), rim(v, p.b))
+  // one position, where the mark is horizontal, above it. As for a loop, the width of the text moves it only along
+  // the direction of the mark.
+  const list = marked?.list
+  for (let j = 0; list && j < list.length; j++) {
+    const p = list[j].p, hidden = list[j].hidden
+    markInto(MARK_AT, cx + (G.x[p.a] - v.x) * k, cy - (G.y[p.a] - v.y) * k, cx + (G.x[p.b] - v.x) * k, cy - (G.y[p.b] - v.y) * k, rim(v, p.a), rim(v, p.b))
+    let x = MARK_AT[0], y = MARK_AT[1], ux = MARK_AT[2], uy = MARK_AT[3]
     if (G.x[p.a] === G.x[p.b] && G.y[p.a] === G.y[p.b]) { ux = 0; uy = -1 } else if (uy > 0 || (uy === 0 && ux < 0)) { ux = -ux; uy = -uy }
+    const base = MARK / 2 + HALO + 2 + Math.abs(uy) * LABEL_HALF
+    if (!rayHits(x + ux * base, y + uy * base, ux, uy, w, h)) continue
+    const text = hidden.length === 1 && hidden[0].look.has('title') ? hidden[0].look.get('title') : `+${hidden.length}`
     const out = MARK / 2 + HALO + 2 + Math.abs(ux) * ctx.measureText(text).width / 2 + Math.abs(uy) * LABEL_HALF
     x += ux * out; y += uy * out
-    if (x >= 0 && y >= 0 && x <= w && y <= h) say(text, x, y, hidden.some(e => edges.has(e.i)))
+    if (x >= 0 && y >= 0 && x <= w && y <= h) say(text, x, y, any && !anyLit(hidden, edges))
   }
   ctx.globalAlpha = 1; ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic'
   return { kind: 'drawn' }
-}
-// The anchor of the title of an edge, in CSS px of the screen. For an edge between two nodes: the middle of the curve
-// of CURVE_GLSL from t0 to t1 (trimmed), the head of a directed edge included, not the middle of its stroke (t0 to
-// tb). For a loop: the point on the line of the direction of the loop, as far from the center as the middle of the
-// loop (loopFar).
-function curveAt(v, a, b, slot, n, room, loop, width, directed) {
-  const [ax, ay] = screenOf(v, G.x[a], G.y[a]), [bx, by] = screenOf(v, G.x[b], G.y[b])
-  // CURVE_VS has y up: the same math on -y, then back.
-  const A = [ax, -ay], B = [bx, -by]
-  if (loop < 0) {
-    const { p, t0, t1 } = trimmed(A, B, rim(v, a), rim(v, b), slot, n, room * v.k)
-    const [x, y] = bez(p, (t0 + t1) / 2)
-    return [x, -y]
-  }
-  const far = loopFar(rim(v, a), Math.max(width * v.k, 1), directed)
-  return [A[0] + far * Math.cos(loop), -(A[1] + far * Math.sin(loop))]
 }
 
 // --- cam.snapshot: a picture of a box of the view, for the agent (#193). box: { x, y, width, height } in world units,

@@ -514,7 +514,7 @@ function glslMarkAt(glsl) {
 
 test('the mark of TICK_VS is markAt of the page: the same middle and the same direction', () => {
   const { TICK_VS } = pageShaders({})
-  const { markAt } = pageFns(['markAt'])
+  const { markAt } = pageFns(['markInto', 'markAt'])
   const gl = glslMarkAt(TICK_VS)
   assert.ok(/vec4 m = markAt\(a, b, ra, rb\);/.test(TICK_VS), 'main() of TICK_VS uses markAt')
   for (const [A, B, ra, rb] of [[[0, 0], [20, 0], 10, 10], [[0, 0], [10, 0], 10, 6], [[5, 5], [5, 5], 4, 4], [[-3, 7], [40, -12], 2.5, 9], [[1, 1], [1, 30], 0, 3]]) {
@@ -576,10 +576,10 @@ test('the title of a loop is as far from its node as the middle of the loop that
   }
   assert.ok(loopFar(20, 6, true) > loopFar(20, 6, false), 'a directed loop reaches more, for its head')
   // The data of each curve has the spread of its loop. The anchor of the title of an edge is at the middle of the
-  // height of the text (the baseline 'middle'), not at its baseline. Where the anchor is: curveAt, and for a loop
+  // height of the text (the baseline 'middle'), not at its baseline. Where the anchor is: drawLabels, and for a loop
   // the page then moves the title outside the loop.
   assert.ok(html.includes('curveA.push(directed ? 1 : 0, spreads ? spreads[i] : 0)'), 'the spread of loopSpreads goes to the shader')
-  assert.ok(html.includes('const far = loopFar(rim(v, a), Math.max(width * v.k, 1), directed)'), 'the title of a loop uses the radius, the width and the sort of its loop')
+  assert.ok(html.includes('const width = t[6] * k, far = loopFar(rim(v, a), Math.max(width, 1), t[9])'), 'the title of a loop uses the radius, the width and the sort of its loop')
   assert.ok(html.includes("ctx.textAlign = 'center'; ctx.textBaseline = 'middle'") && !html.includes("'alphabetic' : "), 'the anchor of the title of an edge is at the middle of the height of its text')
 })
 
@@ -634,7 +634,7 @@ function pageFns(fnNames, vals) {
 }
 
 test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and marks the pair at the contact of the rims', () => {
-  const { trimmed, markAt } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'bez', 'trimmed', 'markAt'])
+  const { trimmed, markAt } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'trimmed', 'markInto', 'markAt'])
   // Two discs of radius 10 on the screen, centers d px apart, one edge alone.
   const at = d => trimmed([0, 0], [d, 0], 10, 10, 0, 1, 0)
   assert.equal(at(20).hidden, true, 'the discs touch')
@@ -649,6 +649,39 @@ test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and mark
   assert.deepEqual(markAt([5, 5], [5, 5], 4, 4), [5, 5, 1, 0], 'one position: the center, and the mark is horizontal')
 })
 
+test('the label pass leaves out only a title or a mark that cannot be on the screen', () => {
+  const { cub, cut, bendPad, rayHits } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'bendPad', 'rayHits'])
+  // The box of the two centers, made larger by bendPad, holds each point of the curve: so a title whose box is off
+  // the screen has its anchor off the screen. A random generator with a seed, so a failure repeats.
+  let seed = 187
+  const r = () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296 }
+  const o = new Float64Array(6)
+  for (let i = 0; i < 20000; i++) {
+    const ax = (r() - 0.5) * 4000, ay = (r() - 0.5) * 4000, far = r() < 0.5 ? 60 : 3000, bx = ax + (r() - 0.5) * far, by = ay + (r() - 0.5) * far
+    const n = 1 + Math.floor(r() * 8), slot = Math.floor(r() * n) - (n - 1) / 2, room = r() < 0.5 ? 0 : (r() - 0.5) * 200
+    cut(o, ax, ay, bx, by, r() * 40, r() * 40, slot, n, room)
+    const pad = bendPad(slot, room)
+    for (const t of [0, o[4], (o[4] + o[5]) / 2, o[5], 1].filter(t => t >= 0 && t <= 1)) {
+      const x = cub(ax, o[0], o[2], bx, t), y = cub(ay, o[1], o[3], by, t)
+      assert.ok(x >= Math.min(ax, bx) - pad && x <= Math.max(ax, bx) + pad && y >= Math.min(ay, by) - pad && y <= Math.max(ay, by) + pad,
+        `the point at ${t} of the curve ${JSON.stringify([ax, ay, bx, by, slot, n, room])} is in its box`)
+    }
+  }
+  // The text of a loop or of a mark moves along one direction by its width: a ray. rayHits is true for each point
+  // of the ray that is on the screen.
+  for (let i = 0; i < 20000; i++) {
+    const x = (r() - 0.5) * 3000, y = (r() - 0.5) * 3000, a = r() * 2 * Math.PI, ux = r() < 0.1 ? 0 : Math.cos(a), uy = r() < 0.1 ? 0 : Math.sin(a), s = r() * 2000
+    const px = x + ux * s, py = y + uy * s
+    if (px >= 0 && py >= 0 && px <= 800 && py <= 600) assert.equal(rayHits(x, y, ux, uy, 800, 600), true, `the ray ${JSON.stringify([x, y, ux, uy])} has ${s} on the screen`)
+  }
+  assert.equal(rayHits(-10, 300, 1, 0, 800, 600), true, 'from the left, to the right')
+  assert.equal(rayHits(-10, 300, -1, 0, 800, 600), false, 'from the left, away')
+  assert.equal(rayHits(400, 700, 0, -1, 800, 600), true, 'from below, up')
+  assert.equal(rayHits(900, 700, 0, -1, 800, 600), false, 'up, but right of the screen')
+  assert.equal(rayHits(400, 300, 0, 0, 800, 600), true, 'a point on the screen that does not move')
+  assert.equal(rayHits(-1, 300, 0, 0, 800, 600), false, 'a point off the screen that does not move')
+})
+
 test('a curved edge with no color has the final alpha of a plain GL line, which dims in a large view', () => {
   const { plainEdge } = pageFns(['lineAlpha', 'plainEdge'])
   // A line: the alpha of its vertex (230 for a node with no color look) times 0.5, or 0.25 above 50000 edges.
@@ -660,7 +693,7 @@ test('a curved edge with no color has the final alpha of a plain GL line, which 
 function pageMarks() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]
-  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'bez', 'trimmed', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
+  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
   return new Function('env', `${consts}
 const devicePixelRatio = 1, gl = { ARRAY_BUFFER: 1, bindBuffer() {}, bufferData() {} }, tickAb = 0, tickR = 0, tickCol = 0, curveHide = 0
 let marked = null, G = null, calls = 0
@@ -669,6 +702,7 @@ const setTimeout = f => (env.timer = f, ++env.timers), clearTimeout = () => { en
 ${line(/^let marksMs.*$/m)}
 ${line(/^const pointSize = .*$/m)}
 ${line(/^const rim = .*$/m)}
+${line(/^const CUT = .*$/m)}
 ${fns.join('\n')}
 return { marks: fresh => marks({ k: cam.k, dpr: devicePixelRatio }, fresh), cam, set: g => { G = g }, get hide() { return [...marked.hide] } }`)
 }
