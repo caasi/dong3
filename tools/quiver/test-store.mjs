@@ -651,6 +651,47 @@ test('a read checks its id before it runs the kept writes', () => {
   done()
 })
 
+// #229: an agent reads the items of a selection. The selection comes from a view, which is pinned to a version, and it
+// can hold an id that a later version removed.
+test('a read with ids gives the rows that have one of the ids, in the order of the store', () => {
+  const { s, done } = fresh()
+  sample(s)
+  assert.deepEqual(s.nodes('G', { ids: ['b', 'a'] }), [{ id: 'a', labels: ['Person'], props: { name: 'Ann' } }, { id: 'b', labels: [], props: {} }], 'the rows have labels and props, in the order of the ids of the store')
+  assert.deepEqual(ids(s.nodes('G', { ids: ['b', 'none', 'b'] })), ['b'], 'an id that the graph does not have gives no row, and an id twice gives one row')
+  assert.deepEqual(s.nodes('G', { ids: [] }), [], 'no ids: no rows, not all the rows')
+  assert.deepEqual(ids(s.edges('G', { ids: ['e3', 'e1', 'a'] })), ['e1', 'e3'], 'the same for edges: the id of a node is not the id of an edge')
+  assert.deepEqual(ids(s.nodes('T', { ids: ['a', 'N'] })), ['N'], 'only the rows of the graph')
+  // ids works together with label, where, limit and offset: each one must match.
+  assert.deepEqual(ids(s.nodes('G', { ids: ['a', 'b'], label: 'Person' })), ['a'])
+  assert.deepEqual(ids(s.nodes('G', { ids: ['a', 'b'], where: { name: 'Bob' } })), [])
+  assert.deepEqual(ids(s.nodes('G', { ids: ['a', 'b'], where: { name: 'Ann' } })), ['a'])
+  s.task('since', () => s.setEdgeProps('G', [['e1', { since: 2020 }], ['e3', { since: 2020 }]]))
+  assert.deepEqual(ids(s.edges('G', { ids: ['e1', 'e2'], where: { since: 2020 } })), ['e1'])
+  assert.deepEqual(ids(s.edges('G', { ids: ['e1', 'e2', 'e3'], label: 'knows' })), ['e1', 'e2'])
+  assert.deepEqual(ids(s.edges('G', { ids: ['e1', 'e2', 'e3'], limit: 1, offset: 1 })), ['e2'], 'limit and offset count the rows that match')
+  // With a version, the read gives the items as that version has them: a view shows a version that can be older.
+  const before = s.history('G').at(-1).version
+  s.task('change', () => { s.removeNodes('G', ['a']); s.setNodeProps('G', [['b', { name: 'Bea' }]]) })
+  assert.deepEqual(s.nodes('G', { ids: ['a', 'b'] }), [{ id: 'b', labels: [], props: { name: 'Bea' } }], 'the newest version: the removed node gives no row')
+  assert.deepEqual(s.nodes('G', { ids: ['a', 'b'], version: before }), [{ id: 'a', labels: ['Person'], props: { name: 'Ann' } }, { id: 'b', labels: [], props: {} }], 'the older version has both, with the props of that version')
+  assert.deepEqual(ids(s.edges('G', { ids: ['e1', 'e3'] })), ['e3'], 'the edges of a removed node are removed')
+  assert.deepEqual(ids(s.edges('G', { ids: ['e1', 'e3'], version: before })), ['e1', 'e3'])
+  // Inside a task, the read sees the writes of the task, and an older version does not.
+  s.task('in a task', () => {
+    s.addNodes('G', [{ id: 'c' }]); s.setNodeProps('G', [['b', { name: 'Bo' }]])
+    assert.deepEqual(s.nodes('G', { ids: ['b', 'c'] }), [{ id: 'b', labels: [], props: { name: 'Bo' } }, { id: 'c', labels: [], props: {} }])
+    assert.deepEqual(s.nodes('G', { ids: ['b', 'c'], version: before }), [{ id: 'b', labels: [], props: {} }])
+  })
+  // An id is any string: it goes to SQLite as JSON, and each one matches only the same string.
+  const odd = ['a"b', "a'b", 'a\\b', 'a\nb', 'a\u0000b', '1', '1.0', 'null', '["a"]', '節點', '😀']
+  s.task('odd', () => s.addNodes('G', odd.map(id => ({ id }))))
+  for (const id of odd) assert.deepEqual(ids(s.nodes('G', { ids: [id] })), [id], JSON.stringify(id))
+  assert.deepEqual(ids(s.nodes('G', { ids: odd })).sort(), [...odd].sort())
+  for (const [k, bad] of Object.entries({ string: 'a', object: { a: 1 }, number: [1], nested: [['a']], null: [null] }))
+    assert.throws(() => s.nodes('G', { ids: bad }), /^Error: ids must be a list of strings$/, k)
+  done()
+})
+
 test('an option of a read with the wrong type gives the error of quiver, not of SQLite', () => {
   const { s, done } = fresh()
   sample(s)
@@ -900,6 +941,8 @@ test('the plans read a whole graph only as an outer loop, a list by its ids, and
     s.inView(w, { nodes: ['a'], edges: ['e1'] })
     s.nodeAt(w, 'a')
     s.edgeAt(w, 'e1')
+    // The reads by ids, at the head and at a version: each runs for a call of an agent, with up to 10000 ids.
+    for (const o of [{}, { version: 1 }, { label: 'knows' }, { where: { n: 1 } }]) { s.nodes('G', { ids: ['a'], ...o }); s.edges('G', { ids: ['e1'], ...o }) }
   } finally { DatabaseSync.prototype.prepare = prepare }
   assert.ok(db)
   assert.ok(neighbors.size > 0)

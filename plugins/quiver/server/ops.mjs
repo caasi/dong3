@@ -346,7 +346,12 @@ const keysAre = (v, ks) => { const own = Object.keys(v).sort(); return own.lengt
 const isOption = v => isPlain(v) && (v.tag === 'none' && keysAre(v, ['tag']) || v.tag === 'some' && keysAre(v, ['tag', 'value']))
 const props = Object.assign(mapOf(want('is an Option: for some(v) give v, and for none leave the key out (in a patch, remove the key)', v => !isOption(v))), { ts: 'Props' })
 const page = { 'limit?': num, 'offset?': num }
-const read = obj({ 'label?': str, 'where?': mapOf(scalar), 'version?': num, ...page })
+// The most ids of one read: what a selection can hold, so that each result of cam.selection is a legal argument.
+const idList = Object.assign((v, p) => {
+  listOf(str)(v, p)
+  if (v.length > SELECTION_MAX) throw new Bad(p, `must be a list of at most ${SELECTION_MAX} ids: read the rest with one more op`)
+}, { item: str })
+const read = obj({ 'label?': str, 'where?': mapOf(scalar), 'version?': num, 'ids?': idList, ...page })
 const patch = tuple(str, obj({ 'set?': props, 'remove?': listOf(str) }))
 // The type of a check, from its parts. A union gives each object the keys of the others as never, as
 // edsl/ does, so the type of a union comes from its checks and not from a copy of the d.ts text.
