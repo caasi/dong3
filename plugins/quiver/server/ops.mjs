@@ -291,7 +291,94 @@ export function forceLayout(ids, edges, { rounds = 200, seed = 1, fixed = new Ma
     }
   }
   // A fixed node keeps the position that the caller gave, with each digit.
-  return ids.map((id, i) => free[i] ? [id, Math.round(x[i] * 100) / 100, Math.round(y[i] * 100) / 100] : [id, x[i], y[i]])
+  return ids.map((id, i) => free[i] ? [id, hundredth(x[i]), hundredth(y[i])] : [id, x[i], y[i]])
+}
+
+const hundredth = v => Math.round(v * 100) / 100
+const middle = points => [points.reduce((sum, p) => sum + p[0], 0) / points.length, points.reduce((sum, p) => sum + p[1], 0) / points.length]
+const cross = (ax, ay, bx, by) => ax * by - ay * bx
+
+// The convex hull of points [x, y], counterclockwise from the point with the smallest x (and of these, the smallest
+// y). One corner for points at one position, and two for points on a line.
+function hull(points) {
+  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]).filter((p, i, all) => !i || p[0] !== all[i - 1][0] || p[1] !== all[i - 1][1])
+  if (sorted.length < 3) return sorted
+  const half = list => {
+    const out = []
+    for (const p of list) {
+      while (out.length > 1) {
+        const a = out.at(-2), b = out.at(-1)
+        if (cross(b[0] - a[0], b[1] - a[1], p[0] - a[0], p[1] - a[1]) > 0) break
+        out.pop()
+      }
+      out.push(p)
+    }
+    return out.slice(0, -1)
+  }
+  return [...half(sorted), ...half(sorted.reverse())]
+}
+// Two corners give two opposite sides, so that a segment has an outer normal on each side of it.
+const sidesOf = corners => corners.length < 2 ? [] : corners.map(([x, y], i) => { const [nx, ny] = corners[(i + 1) % corners.length]; return [nx - x, ny - y] })
+// Not below 0: the rounding of the sum can give a small negative area for points almost on a line, and the caller
+// takes the square root.
+const areaOf = corners => Math.max(0, corners.reduce((sum, [x, y], i) => { const [nx, ny] = corners[(i + 1) % corners.length]; return sum + cross(x, y, nx, ny) }, 0) / 2)
+// The Minkowski sum of two hulls: its sides are the sides of both, in the order of their directions. The sum starts at
+// the sum of the two first corners, so the order must be the order of hull: from just after straight down, the sides
+// that go to the right, then the ones that go back, and straight down last.
+const direction = ([x, y]) => x > 0 || x === 0 && y > 0 ? Math.atan2(y, x) : Math.atan2(-y, -x) + Math.PI
+function minkowskiSum(a, b) {
+  let x = a[0][0] + b[0][0], y = a[0][1] + b[0][1]
+  const sides = [...sidesOf(a), ...sidesOf(b)].sort((s, t) => direction(s) - direction(t))
+  return [[x, y], ...sides.slice(0, -1).map(([dx, dy]) => [x += dx, y += dy])]
+}
+
+// The point nearest to want that is gap outside a convex polygon. want must be in the polygon or on its boundary: then
+// the nearest side is the one whose line is nearest. The polygon can have no area, or one corner: a corner has no side,
+// and each direction is an outer normal of it.
+function nearestOutside(corners, want, gap) {
+  const sides = sidesOf(corners).map(([dx, dy], i) => {
+    const length = Math.hypot(dx, dy)
+    return { depth: cross(dx, dy, want[0] - corners[i][0], want[1] - corners[i][1]) / length, normal: [dy / length, -dx / length] }
+  })
+  const { depth, normal } = sides.reduce((a, b) => (b.depth < a.depth ? b : a), sides[0] ?? { depth: 0, normal: [1, 0] })
+  return [want[0] + normal[0] * (depth + gap), want[1] + normal[1] * (depth + gap)]
+}
+
+// The gap between the new nodes and the placed nodes in layoutBeside. GAP_MIN: a little more than the 7 to 10 units
+// at which nodes with no edge come to rest in forceLayout. GAP_RATIO: a part of the square root of the area of the hull
+// of the placed nodes, so that the gap shows also when the page shows all of a large view. It is a first value, to be
+// tuned in a field test. Known limit: placed nodes on one line have a hull with no area, so their gap is GAP_MIN.
+const GAP_MIN = 10, GAP_RATIO = 0.05
+
+// The layout of the nodes that are not in fixed, moved as one body to the nearest free place beside the fixed nodes. The
+// place is free when the two convex hulls are at least the gap apart. The wanted place gives the smallest sum of the
+// squared lengths of the edges between the two groups; with no such edge, it puts one centroid on the other.
+// Known limits: the group does not use a hole or a hollow in the fixed nodes, and it does not turn.
+export function layoutBeside(ids, edges, { fixed = new Map(), ...opts } = {}) {
+  // forceLayout drops an edge with an end that is not in its ids.
+  const alone = forceLayout(ids.filter(id => !fixed.has(id)), edges, opts)
+  if (!fixed.size) return alone
+  if (!alone.length) return ids.map(id => [id, ...fixed.get(id)])
+  const group = new Map(alone.map(([id, x, y]) => [id, [x, y]]))
+  // The geometry uses the fixed nodes in hundredths around their middle. Near the origin, the products of the area
+  // and of the sides keep their digits also for a view that is far from the origin. In hundredths, two fixed nodes
+  // are at one position or at least 0.01 apart: a shorter side of the hull has no direction that survives the sums.
+  const [ox, oy] = middle([...fixed.values()])
+  const near = new Map([...fixed].map(([id, [x, y]]) => [id, [hundredth(x - ox), hundredth(y - oy)]]))
+  const offsets = edges.flatMap(([a, b]) => {
+    const p = near.get(a) ?? near.get(b), n = group.get(a) ?? group.get(b)
+    return p && n ? [[p[0] - n[0], p[1] - n[1]]] : []
+  })
+  const [px, py] = middle([...near.values()]), [nx, ny] = middle([...group.values()])
+  const want = offsets.length ? middle(offsets) : [px - nx, py - ny]
+  // The offsets that put a point of the group on a point of the hull of the fixed nodes are the Minkowski sum of that
+  // hull and the group mirrored in the origin. The distance of an offset from it is the distance between the two hulls.
+  // want is always in it: want is a mean of such offsets, and the sum is convex. So the group always moves to the gap.
+  const held = hull([...near.values()]), taken = minkowskiSum(held, hull([...group.values()].map(([x, y]) => [-x, -y])))
+  const free = nearestOutside(taken, want, Math.max(GAP_MIN, GAP_RATIO * Math.sqrt(areaOf(held))))
+  // Round the offset too, so that the distances between the new nodes stay exact.
+  const dx = hundredth(free[0] + ox), dy = hundredth(free[1] + oy)
+  return ids.map(id => { const n = group.get(id); return n ? [id, hundredth(n[0] + dx), hundredth(n[1] + dy)] : [id, ...fixed.get(id)] })
 }
 
 const ALL = { limit: 1e9 }
@@ -425,6 +512,7 @@ const viewPath = Object.assign(want(viewAt.want, v => typeof v === 'string'), { 
 const bool = Object.assign(want('must be a boolean', v => typeof v === 'boolean'), { ts: 'boolean' })
 const scalar = Object.assign(want('must be a string, a number or a boolean', v => ['string', 'number', 'boolean'].includes(typeof v)), { ts: 'Scalar' })
 const words = ks => ks.length < 2 ? ks.join('') : `${ks.slice(0, -1).join(', ')} or ${ks.at(-1)}`
+const oneOf = (...values) => { const quoted = values.map(v => `'${v}'`); return Object.assign(want(`must be ${words(quoted)}`, v => values.includes(v)), { ts: quoted.join(' | ') }) }
 // item, items, fields and ts (the type of a leaf in edsl/): test-ops.mjs reads them to compare SHAPES with edsl/.
 const listOf = item => Object.assign(want('must be a list', (v, p) => Array.isArray(v) && (v.forEach((x, i) => item(x, [...p, i])), true)), { item })
 const tuple = (...items) => Object.assign(want(`must be a list of ${items.length}`, (v, p) => Array.isArray(v) && v.length === items.length && (items.forEach((f, i) => f(v[i], [...p, i])), true)), { items })
@@ -517,7 +605,7 @@ export const SHAPES = {
   'view.look': [['at', viewAt], ['o', obj({ 'nodes?': listOf(nodeLook), 'edges?': listOf(edgeLook) })]],
   'view.remove': [['at', viewAt], ['ids', listOf(str)]],
   'view.place': [['at', viewAt], ['rows', listOf(position)]],
-  'view.layout': [['at', viewAt], ['o?', obj({ 'rounds?': num, 'keep?': bool, 'seed?': num })]],
+  'view.layout': [['at', viewAt], ['o?', obj({ 'rounds?': num, 'keep?': oneOf('none', 'among', 'beside'), 'seed?': num })]],
   'view.refresh': [['at', viewAt]],
   'view.name': [['at', nameAtView]],
   'view.drop': [['name', nameAt]],
@@ -713,11 +801,11 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
       for (const id of placed.keys()) if (!inView.has(id)) throw new Error(`position of node ${JSON.stringify(id)}, which is not in the view`)
       return old.map(row => placed.get(row[0]) ?? row)
     }),
-    'view.layout': (p, opts = {}) => rewrite(p, (rows, version) => {
+    'view.layout': (p, { rounds, seed, keep = 'none' } = {}) => rewrite(p, (rows, version) => {
       const ids = rows.map(row => row[0])
       const edges = s.edgesAmong(p.graph, ids, { version })
-      const fixed = new Map(opts.keep ? rows.filter(row => row[1] != null).map(row => [row[0], [row[1], row[2]]]) : [])
-      const pos = forceLayout(ids, edges, { rounds: opts.rounds, seed: opts.seed, fixed, until })
+      const fixed = new Map(keep === 'none' ? [] : rows.filter(row => row[1] != null).map(row => [row[0], [row[1], row[2]]]))
+      const pos = (keep === 'beside' ? layoutBeside : forceLayout)(ids, edges, { rounds, seed, fixed, until })
       late(until, 'the layout (use fewer rounds)')
       return pos
     }),
