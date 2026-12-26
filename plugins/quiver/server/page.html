@@ -152,20 +152,25 @@ precision mediump float; in vec4 vc; uniform bool round; uniform float alpha; ou
 void main(){ if (round) { vec2 d = gl_PointCoord - .5; if (dot(d, d) > .25) discard; } o = vec4(vc.rgb, vc.a * alpha); }`
 // World or screen. A size that describes the graph is in world units and grows with the zoom: a position, the
 // radius of a node, the width of an edge, and what follows from them (a rim, the room of a width in a group of
-// parallel edges). A size that only helps the eye is a screen effect in CSS px, the same at any zoom: the gap
+// parallel edges). A size that only helps the eye is a screen effect in CSS px: the gap
 // before a rim, the step between parallel edges, the smallest loop, the smallest stroke (1 CSS px wide) and disc (a
 // radius of 1 CSS px, 2 CSS px across), the shortest edge that shows, the mark of a hidden edge, the head of the
 // arrow of a directed edge, the halo and the offsets of the names. A drawn length is a world term plus a screen term. A screen term is added at draw time and
 // never stored: the functions below (gapPx, bendStepPx, loopReachPx, arrowPx, edgeHidden) take screen lengths only,
 // and the caller adds the world term. A screen term must not change how the graph looks when the view is far: a gap,
-// a step and the head of an arrow are capped by the free span between the two rims of the edge. A smallest size, which keeps a thing
-// visible, has no cap. The points are a world diameter between two px bounds: see pointSize.
+// a step and the head of an arrow are capped by the free span between the two rims of the edge. A gap and the head of
+// an arrow also follow the drawn size of the node at that end (endPx), for every edge: they are small at a small node,
+// and so at a point in a far view. The other screen effects are the same at any zoom.
+// A smallest size, which keeps a thing visible, has no cap. The points are a world diameter between two px bounds: see pointSize.
 const BEND = 14, LOOP = 24, GAP = 5, STEPS = 32
 // The head of the arrow of a directed edge, at its tgt end: a triangle whose tip is where the edge ends. Past the
-// width of the stroke, it is ARROW long, and ARROW_WIDE times that wide. On a stroke wider than ARROW, the width of
-// the stroke takes the place of ARROW, so the head of a wide stroke is about twice as long and as wide as the stroke.
-// An undirected edge has no head (#167).
+// width of the stroke, it is ARROW long at a node as large as the largest point, and ARROW_WIDE times that wide. It follows
+// the drawn size of the node at its tip (endPx): at a fixed size, the heads of the edges of a node with many edges made a ring
+// around its point in a far view. On a stroke wider than that length, the width of the stroke takes its place, so
+// the head of a wide stroke is about twice as long and as wide as the stroke. An undirected edge has no head (#167).
 const ARROW = 10, ARROW_WIDE = 0.8
+// The two bounds, in CSS px, of the size of a point (pointSize) and of the size of the end of an edge (endPx).
+const POINT_MIN = 2, POINT_MAX = 14
 // The shortest drawn part of a curved edge: a shorter edge hides, and its pair of nodes gets a mark of length MARK
 // and width MARK_W across the line between them. HALO: the width of the line in the background color around a
 // label, and what it adds to the mark.
@@ -193,18 +198,21 @@ const ARROW_CAP = 0.35
 const LOOP_SIZE = 0.8, LOOP_WIDE = 3, LOOP_SPREAD = 0.6, LOOP_HEAD = 0.6, LOOP_FILL = 0.4
 // The screen terms, in CSS px. CURVE_GLSL has the same functions in device px, except edgeHidden: change both. Only the
 // CPU decides whether an edge hides (marks), and the curve pass reads that as instance data.
-function gapPx(free) { return Math.min(GAP, GAP_CAP * free) }
+// Known limit of endPx: a disc is drawn at least DISC_MIN in radius, but the end of an edge is measured from the radius
+// of its look. At a disc with a radius under about 0.3 px on the screen, the end of the edge is under the drawn disc.
+function endPx(r) { return Math.max(POINT_MIN, Math.min(POINT_MAX, 2 * r)) }
+function gapPx(free, point) { return Math.min(GAP * point / POINT_MAX, GAP_CAP * free) }
 function bendStepPx(free, n) { return n > 1 ? Math.min(BEND, BEND_CAP * free / (n - 1)) : 0 }
 function loopReachPx(r, w) { return Math.max(Math.max(LOOP, LOOP_SIZE * r), LOOP_WIDE * w) }
-function arrowPx(free) { return Math.min(ARROW, ARROW_CAP * free) }
+function arrowPx(free, point) { return Math.min(ARROW * point / POINT_MAX, ARROW_CAP * free) }
 // The distance from the center of a node to the middle of its loop, measured along the direction of the loop: the
 // radius r of the node on the screen, the reach of the loop, and for a directed loop LOOP_HEAD times the length of
 // its head. The loop of CURVE_GLSL has its middle at that distance (arm): change both. The middle of a directed
 // loop is also 0.125 × the length of its head × sin(spread) to the side of that direction, because the curve ends
 // at the base of the head: the title does not follow that.
-function loopFar(r, w, directed) { const reach = loopReachPx(r, w); return r + reach + (directed ? LOOP_HEAD * headPx(2 * reach, w) : 0) }
+function loopFar(r, w, directed) { const reach = loopReachPx(r, w); return r + reach + (directed ? LOOP_HEAD * headPx(2 * reach, w, endPx(r)) : 0) }
 // The length of the head of a directed edge, for a free span and the width of its stroke on the screen.
-function headPx(free, w) { const s = arrowPx(free); return s > 0 ? Math.max(s, w) + w : 0 }
+function headPx(free, w, point) { const s = arrowPx(free, point); return s > 0 ? Math.max(s, w) + w : 0 }
 function edgeHidden(drawn) { return drawn < MIN_EDGE }
 // The draw of a frame visits each node and each edge, so the functions that it calls take numbers and give numbers:
 // no array, no object and no closure for an item (#187). A function that gives more than one number writes them to a
@@ -223,10 +231,10 @@ function bez(p, t) { return [cub(p[0][0], p[1][0], p[2][0], p[3][0], t), cub(p[0
 // 1e154 px or below about 1e-154 px, and the result is then wrong.
 function cut(out, ax, ay, bx, by, ra, rb, slot, n, room) {
   const dx = bx - ax, dy = by - ay, len = Math.sqrt(dx * dx + dy * dy), nx = len > 0 ? -dy / len : 0, ny = len > 0 ? dx / len : 1
-  const free = Math.max(0, len - ra - rb), gap = gapPx(free), o = (slot * bendStepPx(free, n) + room) / 0.75
+  const free = Math.max(0, len - ra - rb), o = (slot * bendStepPx(free, n) + room) / 0.75
   const p1x = ax + dx / 3 + nx * o, p1y = ay + dy / 3 + ny * o, p2x = ax + 2 * dx / 3 + nx * o, p2y = ay + 2 * dy / 3 + ny * o
-  const t0 = (ra + gap) / Math.max(3 * Math.sqrt((p1x - ax) * (p1x - ax) + (p1y - ay) * (p1y - ay)), 1e-3)
-  const t1 = 1 - (rb + gap) / Math.max(3 * Math.sqrt((bx - p2x) * (bx - p2x) + (by - p2y) * (by - p2y)), 1e-3)
+  const t0 = (ra + gapPx(free, endPx(ra))) / Math.max(3 * Math.sqrt((p1x - ax) * (p1x - ax) + (p1y - ay) * (p1y - ay)), 1e-3)
+  const t1 = 1 - (rb + gapPx(free, endPx(rb))) / Math.max(3 * Math.sqrt((bx - p2x) * (bx - p2x) + (by - p2y) * (by - p2y)), 1e-3)
   out[0] = p1x; out[1] = p1y; out[2] = p2x; out[3] = p2y; out[4] = t0; out[5] = t1
   if (t1 <= t0) return true
   const ex = cub(ax, p1x, p2x, bx, t1) - cub(ax, p1x, p2x, bx, t0), ey = cub(ay, p1y, p2y, by, t1) - cub(ay, p1y, p2y, by, t0)
@@ -291,21 +299,22 @@ void main(){ if (dot(uv, uv) > 1.) discard; o = vc; }`
 // The tip of the head is at tip, and the stroke ends at tb, where the head starts (t1 with no head). For an edge
 // between two nodes, the tip is at t1 and tb comes from the speed at t1. The free span of a loop, for the cap of its
 // head, is twice its reach; with LOOP_WIDE a loop with the whole spread has room for the whole head.
-// Known limits of a head between two nodes: (1) the head of a stroke wider than ARROW, of width w, is 2 w long, so an edge whose drawn
+// Known limits of a head between two nodes: (1) the head of a stroke wider than its arrowPx, of width w, is 2 w long, so an edge whose drawn
 // part is shorter than that is the head only, a triangle with no stroke; (2) the tip is on the curve and the base is
 // across the curve at tb, so on a short, wide edge that bends much (a wide group of parallel edges between two near
 // nodes) the head leans to one side.
 const CURVE_GLSL = `
 uniform vec2 scale, off, px; uniform float k, dpr, pr;
-float gapPx(float free) { return min(${GAP.toFixed(2)} * dpr, ${GAP_CAP.toFixed(2)} * free); }
+float endPx(float r) { return min(max(2. * r, ${POINT_MIN.toFixed(2)} * dpr), ${POINT_MAX.toFixed(2)} * dpr); }
+float gapPx(float free, float point) { return min(${GAP.toFixed(2)} * point / ${POINT_MAX.toFixed(2)}, ${GAP_CAP.toFixed(2)} * free); }
 float bendStepPx(float free, float n) { return n > 1. ? min(${BEND.toFixed(2)} * dpr, ${BEND_CAP.toFixed(2)} * free / (n - 1.)) : 0.; }
 float loopReachPx(float r, float w) { return max(max(${LOOP.toFixed(2)} * dpr, ${LOOP_SIZE.toFixed(2)} * r), ${LOOP_WIDE.toFixed(2)} * w); }
-float arrowPx(float free) { return min(${ARROW.toFixed(2)} * dpr, ${ARROW_CAP.toFixed(2)} * free); }
+float arrowPx(float free, float point) { return min(${ARROW.toFixed(2)} * point / ${POINT_MAX.toFixed(2)}, ${ARROW_CAP.toFixed(2)} * free); }
 vec2 bez(vec2 p0, vec2 p1, vec2 p2, vec2 p3, float t) { float u = 1. - t; return u*u*u*p0 + 3.*u*u*t*p1 + 3.*u*t*t*p2 + t*t*t*p3; }
 vec2 tan3(vec2 p0, vec2 p1, vec2 p2, vec2 p3, float t) { float u = 1. - t; return 3.*u*u*(p1 - p0) + 6.*u*t*(p2 - p1) + 3.*t*t*(p3 - p2); }
 struct Curve { vec2 a; vec2 b; vec2 p1; vec2 p2; float t0; float t1; float tb; vec2 head; vec2 tip; };
-vec2 headOf(float arrow, float free, float wpx) {
-  float s = arrow > .5 ? arrowPx(free) : 0.; if (s > 0.) s = max(s, wpx);
+vec2 headOf(float arrow, float free, float wpx, float r) {
+  float s = arrow > .5 ? arrowPx(free, endPx(r)) : 0.; if (s > 0.) s = max(s, wpx);
   return s > 0. ? vec2(s + wpx, (${ARROW_WIDE.toFixed(2)} * s + wpx) * .5) : vec2(0.);
 }
 Curve curveOf(vec4 ab, vec4 shape, vec2 rr, float w, float arrow, float spread) {
@@ -313,16 +322,16 @@ Curve curveOf(vec4 ab, vec4 shape, vec2 rr, float w, float arrow, float spread) 
   float ra = rr.x < 0. ? pr : rr.x * k, rb = rr.y < 0. ? pr : rr.y * k, wpx = max(w * k, dpr);
   if (shape.w < 0.) {
     vec2 d = c.b - c.a; float len = length(d); vec2 n = len > 0. ? vec2(-d.y, d.x) / len : vec2(0., 1.);
-    float free = max(0., len - ra - rb), gap = gapPx(free);
+    float free = max(0., len - ra - rb);
     vec2 o = n * (shape.x * bendStepPx(free, shape.y) + shape.z * k) / .75;
     c.p1 = mix(c.a, c.b, 1. / 3.) + o; c.p2 = mix(c.a, c.b, 2. / 3.) + o;
-    c.t0 = (ra + gap) / max(3. * length(c.p1 - c.a), 1e-3); c.t1 = 1. - (rb + gap) / max(3. * length(c.b - c.p2), 1e-3);
-    c.head = headOf(arrow, free, wpx); c.tip = bez(c.a, c.p1, c.p2, c.b, c.t1);
+    c.t0 = (ra + gapPx(free, endPx(ra))) / max(3. * length(c.p1 - c.a), 1e-3); c.t1 = 1. - (rb + gapPx(free, endPx(rb))) / max(3. * length(c.b - c.p2), 1e-3);
+    c.head = headOf(arrow, free, wpx, rb); c.tip = bez(c.a, c.p1, c.p2, c.b, c.t1);
     c.tb = max(c.t0, c.t1 - c.head.x / max(length(tan3(c.a, c.p1, c.p2, c.b, c.t1)), 1e-3));
   } else {
-    float cut = ra + ${GAP.toFixed(2)} * dpr, reach = loopReachPx(ra, wpx);
+    float cut = ra + ${GAP.toFixed(2)} * endPx(ra) / ${POINT_MAX.toFixed(2)}, reach = loopReachPx(ra, wpx);
     vec2 out0 = vec2(cos(shape.w - spread), sin(shape.w - spread)), out1 = vec2(cos(shape.w + spread), sin(shape.w + spread)), center = c.a;
-    c.head = headOf(arrow, 2. * reach, wpx);
+    c.head = headOf(arrow, 2. * reach, wpx, ra);
     float arm = ((ra + reach + ${LOOP_HEAD.toFixed(2)} * c.head.x) / cos(spread) - .25 * cut - .125 * c.head.x) / .75;
     c.a = center + cut * out0; c.p1 = center + arm * out0; c.tip = center + cut * out1; c.b = c.tip + c.head.x * out1; c.p2 = center + arm * out1;
     c.t0 = 0.; c.t1 = 1.; c.tb = 1.;
@@ -344,13 +353,23 @@ void main(){
   vec2 p = bez(c.a, c.p1, c.p2, c.b, t), tg = tan3(c.a, c.p1, c.p2, c.b, t);
   float tl = length(tg); vec2 n = tl > 0. ? vec2(-tg.y, tg.x) / tl : vec2(0., 1.);
   gl_Position = vec4((p + n * max(w * k, dpr) * .5 * ts.y) * px, 0., 1.); vc = col; }`
+// A plain line of the scene: a GL line, 1 device px wide, from the color of its src to the color of its tgt. It starts
+// a gap off the rim of its src, and ends a gap off the rim of its tgt, or at the base of its head when it is directed.
+const PLAIN_VS = `#version 300 es
+layout(location=0) in vec2 ts; layout(location=1) in vec4 ab; layout(location=2) in vec4 shape; layout(location=3) in vec2 rr; layout(location=4) in float w; layout(location=5) in vec4 col; layout(location=7) in vec2 arrow; layout(location=8) in vec4 colA;
+out vec4 vc;
+${CURVE_GLSL}
+void main(){
+  Curve c = curveOf(ab, shape, rr, w, arrow.x, arrow.y);
+  if (c.t1 <= c.t0) { gl_Position = vec4(2., 2., 2., 1.); return; }
+  vec2 p = bez(c.a, c.p1, c.p2, c.b, ts.x < .5 ? c.t0 : c.tb);
+  gl_Position = vec4(p * px, 0., 1.); vc = ts.x < .5 ? colA : col; }`
 // The head of the arrow of a directed edge: one triangle, from the two corners of its base at tb to its tip (c.tip:
 // at t1 for an edge between two nodes, past the end of the curve for a loop).
 // The base is across the curve at tb, as the end of the stroke is, so the two meet flush on a curve too.
 // corner: (0, -1) and (0, 1) are the base, (1, 0) is the tip. The instance data is that of CURVE_VS, so a curved edge
-// gives its buffers to both passes, and the head of a hidden edge hides with it. A plain GL line has no curve
-// instance: its head has ab and col, and the other attributes are constants (setupGL). Its line goes on under the
-// head to the center of the point.
+// gives its buffers to both passes, and the head of a hidden edge hides with it. A plain line has no curve
+// instance: its head reads the instance data of PLAIN_VS, and the other attributes are constants (setupGL).
 const ARROW_VS = `#version 300 es
 layout(location=0) in vec2 corner; layout(location=1) in vec4 ab; layout(location=2) in vec4 shape; layout(location=3) in vec2 rr; layout(location=4) in float w; layout(location=5) in vec4 col; layout(location=6) in float hide; layout(location=7) in vec2 arrow;
 out vec4 vc;
@@ -384,11 +403,11 @@ void main(){
 const CURVE_FS = `#version 300 es
 precision mediump float; in vec4 vc; out vec4 o;
 void main(){ o = vc; }`
-// A selected plain line: from rim to rim, and to the base of its head when it is directed, 1 CSS px wide, from the color
-// of its src to the color of its tgt. It is not the GL line of the scene: that line goes from center to center, and the
-// selection is above the nodes, so it would cross the discs of the two ends. When less than 1 CSS px is left from rim to
+// A selected plain line: the part that PLAIN_VS draws, a gap off each rim and to the base of its head when it is
+// directed, 1 CSS px wide, from the color of its src to the color of its tgt. When less than 1 CSS px is left from rim to
 // rim, the mask can miss that part, and the edge has no band: the line then goes from center to center.
-// Known limit: two nodes at one position give a line of no length, and it has no drawing and no band.
+// Known limits: (1) two nodes at one position give a line of no length, and it has no drawing and no band. (2) The
+// line from center to center crosses the two points, the gaps and the head, which the line of the scene does not.
 const LINE_VS = `#version 300 es
 layout(location=0) in vec2 ts; layout(location=1) in vec4 ab; layout(location=2) in vec4 colA; layout(location=5) in vec4 colB; layout(location=7) in vec2 arrow;
 out vec4 vc;
@@ -398,7 +417,7 @@ void main(){
   vec2 d = c.b - c.a; float len = length(d);
   if (len <= 0.) { gl_Position = vec4(2., 2., 2., 1.); return; }
   bool tiny = len <= 2. * pr + dpr;
-  vec2 u = d / len, from = tiny ? c.a : c.a + u * pr, to = tiny ? c.b : c.head.x > 0. ? bez(c.a, c.p1, c.p2, c.b, c.tb) : c.b - u * pr;
+  vec2 u = d / len, from = tiny ? c.a : bez(c.a, c.p1, c.p2, c.b, c.t0), to = tiny ? c.b : bez(c.a, c.p1, c.p2, c.b, c.tb);
   gl_Position = vec4((mix(from, to, ts.x) + vec2(-u.y, u.x) * dpr * .5 * ts.y) * px, 0., 1.); vc = mix(colA, colB, ts.x); }`
 // A selected node, a disc or a point (radius -1), as a polygon: NODE_FAN. DISC_FS and FS cut a circle out of a quad at the
 // center of each pixel, so the rim has steps of 1 px, and a band made from it would have the same steps. The edge of a
@@ -464,10 +483,9 @@ function shader(type, src) {
 }
 // The browser can drop the WebGL context (iOS Safari does it to a page in the background). Every GL
 // object dies with it, so setupGL makes them again when the context comes back, and show() fills the buffers.
-let P, U, posBuf, colBuf, idxBuf, ptBuf, vao, DP, DU, discBuf, discCol, discVao, CP, CU, curveBuf, curveShape, curveR, curveW, curveCol, curveHide, curveArrow, curveVao, TP, TU, tickAb, tickR, tickCol, tickVao
+let P, U, posBuf, colBuf, ptBuf, vao, DP, DU, discBuf, discCol, discVao, CP, CU, curveBuf, curveShape, curveR, curveW, curveCol, curveHide, curveArrow, curveVao, TP, TU, tickAb, tickR, tickCol, tickVao
 // AP: the heads of the arrows. arrowVao: the heads of the curved edges, on the instance buffers of the curves.
-// headVao: the heads of the plain GL lines, on headAb and headCol.
-let AP, AU, arrowVao, headAb, headCol, headVao
+let AP, AU, arrowVao, headVao, SP, SU, plainVao, lineAb, lineColA, lineColB, lineArrow
 // The marks that the tick buffers hold, the hide flag of each curve, and the zoom, the dpr and the graph that they were
 // made for (see marks).
 let marked = null
@@ -535,12 +553,12 @@ function setupGL() {
   ;[CP, CU] = program(CURVE_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr'])
   ;[TP, TU] = program(TICK_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr', 'grow', 'over'])
   ;[AP, AU] = program(ARROW_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr'])
+  ;[SP, SU] = program(PLAIN_VS, CURVE_FS, ['scale', 'off', 'px', 'k', 'dpr', 'pr'])
   gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
-  posBuf = gl.createBuffer(); colBuf = gl.createBuffer(); idxBuf = gl.createBuffer(); ptBuf = gl.createBuffer(); vao = gl.createVertexArray()
+  posBuf = gl.createBuffer(); colBuf = gl.createBuffer(); ptBuf = gl.createBuffer(); vao = gl.createVertexArray()
   gl.bindVertexArray(vao)
   gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
   gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0)
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
   gl.bindVertexArray(null)
   // The corners of a quad as a strip, (-1, -1) to (1, 1), for a disc; for a curve, [t, side] at STEPS + 1 points along it.
   const corners = [-1, -1, 1, -1, -1, 1, 1, 1]
@@ -553,13 +571,13 @@ function setupGL() {
   // The corners of a head: the two ends of its base, then its tip.
   const head = [0, -1, 0, 1, 1, 0]
   arrowVao = gl.createVertexArray(); gl.bindVertexArray(arrowVao); quad(head); curves()
-  headAb = gl.createBuffer(); headCol = gl.createBuffer(); headVao = gl.createVertexArray()
-  gl.bindVertexArray(headVao); quad(head); perInstance(1, headAb, 4); perInstance(5, headCol, 4, gl.UNSIGNED_BYTE)
-  // The head of a plain GL line: an edge alone (slot 0 of 1, no room, not a loop) between two points (rr -1), with no
-  // width, not hidden, directed. headVao and lineHeads have no array for these attributes (lineHeads has one for arrow),
-  // so they read these constants. The values belong to the context, not to a vertex array: each other vertex array has an
-  // array for each attribute that its program reads.
-  gl.vertexAttrib4f(2, 0, 1, 0, -1); gl.vertexAttrib2f(3, -1, -1); gl.vertexAttrib1f(4, 0); gl.vertexAttrib1f(6, 0); gl.vertexAttrib2f(7, 1, 0)
+  lineAb = gl.createBuffer(); lineColA = gl.createBuffer(); lineColB = gl.createBuffer(); lineArrow = gl.createBuffer(); headVao = gl.createVertexArray(); plainVao = gl.createVertexArray()
+  gl.bindVertexArray(headVao); quad(head); perInstance(1, lineAb, 4); perInstance(5, lineColB, 4, gl.UNSIGNED_BYTE); perInstance(7, lineArrow, 2)
+  gl.bindVertexArray(plainVao); quad([0, 0, 1, 0]); perInstance(1, lineAb, 4); perInstance(5, lineColB, 4, gl.UNSIGNED_BYTE); perInstance(7, lineArrow, 2); perInstance(8, lineColA, 4, gl.UNSIGNED_BYTE)
+  // A plain line and its head: an edge alone (slot 0 of 1, no room, not a loop) between two points (rr -1), with no
+  // width, not hidden. plainVao, headVao and lineHeads have no array for these attributes, so they read these constants. The values belong
+  // to the context, not to a vertex array: each other vertex array has an array for each attribute that its program reads.
+  gl.vertexAttrib4f(2, 0, 1, 0, -1); gl.vertexAttrib2f(3, -1, -1); gl.vertexAttrib1f(4, 0); gl.vertexAttrib1f(6, 0)
   tickAb = gl.createBuffer(); tickR = gl.createBuffer(); tickCol = gl.createBuffer(); tickVao = gl.createVertexArray()
   gl.bindVertexArray(tickVao); quad(corners); perInstance(1, tickAb, 4); perInstance(2, tickR, 2); perInstance(3, tickCol, 4, gl.UNSIGNED_BYTE)
   gl.bindVertexArray(null)
@@ -584,7 +602,7 @@ cv.addEventListener('webglcontextlost', e => e.preventDefault())
 cv.addEventListener('webglcontextrestored', () => { setupGL(); drawnAt = null; show() })
 
 // --- the graph
-let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, heads: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
+let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
 // The shape of each edge, from its two ends and its width in world units [[a, b, width]] (node indexes, below
 // nodes): [slot, room of the widths before it in world units, the number of edges that share its two ends]. The
 // edges between two nodes, in both directions, are one group, side by side: each takes its width and one step
@@ -648,7 +666,7 @@ function loopSpreads(ends, x, y, angles) {
   })
   return out
 }
-// The alpha of a plain GL line, which multiplies the alpha of its vertices: a large view dims its lines.
+// The alpha of a plain GL line: a large view dims its lines.
 function lineAlpha(edges) { return edges > 50000 ? 0.25 : 0.5 }
 // The color of an edge with no color look, from the color of its node: a curve gets the final alpha of a line.
 function plainEdge(color, edges) { return [color[0], color[1], color[2], Math.round(color[3] * lineAlpha(edges))] }
@@ -751,11 +769,10 @@ function draw(d, fit) {
     names[i] = l.has('title') ? l.get('title') : id
     if (l.has('radius')) { radius[i] = l.get('radius'); disc.push(px, py, radius[i]); discC.push(...c) } else pts[np++] = i
   }
-  // A plain edge alone between two points is a line in the colors of its two ends: a large view stays fast, and
-  // the points cover the ends of the line. An edge with a look, an edge that shares its two ends with another, a
-  // loop, and an edge to a disc are curves, which end off the rim of each node.
+  // A plain edge alone between two points is a line in the colors of its two ends (PLAIN_VS): a large view stays
+  // fast.
   // An edge of the server is [a, b, label, id, look, sort]. A directed edge goes from a to b, and has the head of an
-  // arrow at b: for a line, one head instance in the color of b; for a curve, the arrow flag of its instance.
+  // arrow at b.
   const ends = d.edges.filter(([a, b]) => a != null && b != null)
   const looks = ends.map(e => e[4]?.length ? lookMap(e[4]) : NO_LOOK)
   const shape = bends(ends.map(([a, b], i) => [a, b, Math.max(0, looks[i].get('width') ?? 0)]), n)
@@ -767,16 +784,17 @@ function draw(d, fit) {
     ci: new Int32Array(ends.length).fill(-1), width: looks.map(l => Math.max(0, l.get('width') ?? 0)), directed: ends.map(e => e[5] === 'directed'),
     id: ends.map(e => e[3]), title: ends.map((e, i) => looks[i].get('title') ?? e[2] ?? e[3]),
   }
-  const idx = new Uint32Array(ends.length * 2), curve = [], curveS = [], curveRs = [], curveWs = [], curveC = [], curveA = [], titles = []; let m = 0
-  // The heads of the lines, in typed arrays as idx: a large view has one for each directed line.
-  const headAbs = new Float32Array(ends.length * 4), headC = new Uint8Array(ends.length * 4); let heads = 0
+  const curve = [], curveS = [], curveRs = [], curveWs = [], curveC = [], curveA = [], titles = []
+  // The plain lines, in typed arrays: a large view has many.
+  const lineAbs = new Float32Array(ends.length * 4), lineA = new Uint8Array(ends.length * 4), lineB = new Uint8Array(ends.length * 4), lineArrows = new Float32Array(ends.length * 2); let lines = 0
   // The pairs of nodes with a curved edge between them, in both directions, for the marks of hidden edges (marks).
   const pairs = new Map(), plain = v => plainEdge(colors[v], ends.length)
   ends.forEach(([a, b, , , look, sort], i) => {
     const l = looks[i], [slot, room, n] = shape[i], loop = loops ? loops[i] : -1, directed = sort === 'directed'
     if (!look?.length && n === 1 && a !== b && radius[a] < 0 && radius[b] < 0) {
-      idx[m++] = a; idx[m++] = b
-      if (directed) { headAbs.set([x[a], y[a], x[b], y[b]], 4 * heads); headC.set(plain(b), 4 * heads); heads++ }
+      lineAbs.set([x[a], y[a], x[b], y[b]], 4 * lines); lineA.set(plain(a), 4 * lines); lineB.set(plain(b), 4 * lines)
+      if (directed) lineArrows[2 * lines] = 1
+      lines++
       return
     }
     // GPU buffers hold numbers only: loop (shape.w) is -1 for an edge that is not a loop, rr is -1 for a point, and
@@ -795,7 +813,6 @@ function draw(d, fit) {
   })
   gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW)
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx.subarray(0, m), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ptBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, pts.subarray(0, np), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, discBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(disc), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, discCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(discC), gl.STATIC_DRAW)
@@ -805,8 +822,10 @@ function draw(d, fit) {
   gl.bindBuffer(gl.ARRAY_BUFFER, curveW); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(curveWs), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, curveCol); gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(curveC), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, curveArrow); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(curveA), gl.STATIC_DRAW)
-  gl.bindBuffer(gl.ARRAY_BUFFER, headAb); gl.bufferData(gl.ARRAY_BUFFER, headAbs.subarray(0, 4 * heads), gl.STATIC_DRAW)
-  gl.bindBuffer(gl.ARRAY_BUFFER, headCol); gl.bufferData(gl.ARRAY_BUFFER, headC.subarray(0, 4 * heads), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineAb); gl.bufferData(gl.ARRAY_BUFFER, lineAbs.subarray(0, 4 * lines), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineColA); gl.bufferData(gl.ARRAY_BUFFER, lineA.subarray(0, 4 * lines), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineColB); gl.bufferData(gl.ARRAY_BUFFER, lineB.subarray(0, 4 * lines), gl.STATIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineArrow); gl.bufferData(gl.ARRAY_BUFFER, lineArrows.subarray(0, 2 * lines), gl.STATIC_DRAW)
   let b = [Infinity, Infinity, -Infinity, -Infinity]
   // The bounds hold each disc whole, so a fit shows it.
   for (let i = 0; i < n; i++) {
@@ -814,7 +833,7 @@ function draw(d, fit) {
     b[0] = Math.min(b[0], x[i] - r); b[1] = Math.min(b[1], y[i] - r); b[2] = Math.max(b[2], x[i] + r); b[3] = Math.max(b[3], y[i] + r)
   }
   if (!n) b = [-1, -1, 1, 1]
-  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: m / 2 + curveWs.length, lines: m / 2, heads, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, placed, hit }
+  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: lines + curveWs.length, lines, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, placed, hit }
   resetMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
@@ -847,7 +866,7 @@ function human() { stopFlies(); moved() }
 const live = () => ({ x: cam.x, y: cam.y, k: cam.k, w: innerWidth, h: innerHeight, dpr: devicePixelRatio })
 const screenOf = (v, wx, wy) => [v.w / 2 + (wx - v.x) * v.k, v.h / 2 - (wy - v.y) * v.k]
 // The size of a point in CSS px: it grows with the zoom, from 2 to 14.
-const pointSize = k => Math.max(2, Math.min(14, 0.6 * k))
+const pointSize = k => Math.max(POINT_MIN, Math.min(POINT_MAX, 0.6 * k))
 // The radius of node i on the screen, in CSS px: a point has half its size.
 const rim = (v, i) => G.radius[i] < 0 ? pointSize(v.k) / 2 : G.radius[i] * v.k
 let pending = false, frames = 0, fpsT = performance.now(), fps = 0
@@ -896,16 +915,12 @@ function paint(v, fresh, picked) {
   // In order: lines, curves, the heads of the arrows, discs, points, marks. A disc can be large, so a point on top of
   // it stays visible, and a mark goes on top of the discs that overlap.
   const size = pointSize(v.k) * dpr
-  useCamera(v, P, U)
-  gl.bindVertexArray(vao)
-  gl.uniform1i(U.round, 0); gl.uniform1f(U.alpha, lineAlpha(G.edges)); gl.uniform1f(U.size, 1)
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.drawElements(gl.LINES, G.lines * 2, gl.UNSIGNED_INT, 0)
+  if (G.lines) { useCamera(v, SP, SU); gl.bindVertexArray(plainVao); gl.drawArraysInstanced(gl.LINES, 0, 2, G.lines) }
   // marks() fills the hide flags that the curve pass reads, so it runs first.
   const ticks = marks(v, fresh)
   drawInstances(v, CP, CU, curveVao, 2 * (STEPS + 1), G.curves)
-  // A strip of 3 vertices is one triangle: the head of each curved edge, then the head of each directed line.
   drawInstances(v, AP, AU, arrowVao, 3, G.curves)
-  drawInstances(v, AP, AU, headVao, 3, G.heads)
+  drawInstances(v, AP, AU, headVao, 3, G.lines)
   drawInstances(v, DP, DU, discVao, 4, G.discs)
   useCamera(v, P, U); gl.bindVertexArray(vao)
   gl.uniform1i(U.round, size > ROUND_PX ? 1 : 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.size, size)
@@ -927,20 +942,25 @@ function paintWindow() {
 // A scene is G.hit: the edges of
 // the view as draw() got them, and what draw() computed for each.
 // The control points of edge i in CSS px with y up (curveOf of CURVE_GLSL: change both), and the part t0 to t1 of
-// the curve that shows. A plain line has two points. tip: the tip of the head of a directed loop, past the curve.
+// the curve that shows. A plain line has two points, the two centers, and t0 to t1 is the part of that chord. tip: the tip of the head of a directed loop, past the curve.
 function edgeCurve(scene, v, i) {
   const [a, b] = scene.ends[i], ci = scene.ci[i]
   const up = j => { const [x, y] = screenOf(v, scene.x[j], scene.y[j]); return [x, -y] }
   const A = up(a), B = up(b)
-  if (ci < 0) return { p: [A, B], t0: 0, t1: 1, tip: [] }
   const rimAt = j => scene.radius[j] < 0 ? pointSize(v.k) / 2 : scene.radius[j] * v.k
   const [slot, room, n] = scene.shape[i], ra = rimAt(a), loop = scene.loops[i]
+  if (ci < 0) {
+    // A plain line is straight, so the part of the chord is the part of the curve of cut. The hit test reads each
+    // edge, and a large view has mostly plain lines: no curve for them.
+    const rb = rimAt(b), len = Math.hypot(B[0] - A[0], B[1] - A[1]), free = Math.max(0, len - ra - rb)
+    return { p: [A, B], t0: (ra + gapPx(free, endPx(ra))) / Math.max(len, 1e-3), t1: 1 - (rb + gapPx(free, endPx(rb))) / Math.max(len, 1e-3), tip: [] }
+  }
   if (loop < 0) {
     const { p, t0, t1 } = trimmed(A, B, ra, rimAt(b), slot, n, room * v.k)
     return { p, t0, t1, tip: [] }
   }
-  const wpx = Math.max(scene.width[i] * v.k, 1), spread = scene.spreads[i], cut = ra + GAP, reach = loopReachPx(ra, wpx)
-  const head = scene.directed[i] ? headPx(2 * reach, wpx) : 0
+  const wpx = Math.max(scene.width[i] * v.k, 1), spread = scene.spreads[i], cut = ra + GAP * endPx(ra) / POINT_MAX, reach = loopReachPx(ra, wpx)
+  const head = scene.directed[i] ? headPx(2 * reach, wpx, endPx(ra)) : 0
   const arm = ((ra + reach + LOOP_HEAD * head) / Math.cos(spread) - 0.25 * cut - 0.125 * head) / 0.75
   const at = (d, angle) => [A[0] + d * Math.cos(angle), A[1] + d * Math.sin(angle)]
   const tip = at(cut, loop + spread), end = at(cut + head, loop + spread)
@@ -957,9 +977,9 @@ function edgeHead(scene, v, i, curve) {
     return long > 0 ? headCorners(curve.p, 1, tip, long, wpx) : []
   }
   const rimAt = j => scene.radius[j] < 0 ? pointSize(v.k) / 2 : scene.radius[j] * v.k
-  const ra = rimAt(a), rb = rimAt(b), long = headPx(Math.max(0, Math.hypot(B[0] - A[0], B[1] - A[1]) - ra - rb), wpx)
+  const ra = rimAt(a), rb = rimAt(b), long = headPx(Math.max(0, Math.hypot(B[0] - A[0], B[1] - A[1]) - ra - rb), wpx, endPx(rb))
   if (!(long > 0)) return []
-  // A plain line goes from center to center, but its head comes from the same math as that of a curve.
+  // A plain line has no curve instance, but its head comes from the same math as that of a curve.
   const [slot, room, n] = scene.shape[i], { p, t0, t1 } = trimmed(A, B, ra, rb, slot, n, room * v.k)
   return headCorners(p, Math.max(t0, t1 - long / Math.max(Math.hypot(...tan(p, t1)), 1e-3)), bez(p, t1), long, wpx)
 }
@@ -976,7 +996,7 @@ function inTriangle(x, y, [a, b, c]) {
 // y down, unlike edgeCurve.
 function edgeLine(curve) {
   const { p, t0, t1, tip } = curve, pts = []
-  if (p.length === 2) pts.push(p[0], p[1])
+  if (p.length === 2) for (const t of [t0, t1]) pts.push([p[0][0] + (p[1][0] - p[0][0]) * t, p[0][1] + (p[1][1] - p[0][1]) * t])
   else for (let s = 0; s <= STEPS; s++) pts.push(bez(p, t0 + (t1 - t0) * s / STEPS))
   return pts.concat(tip).map(([x, y]) => [x, -y])
 }
@@ -987,6 +1007,10 @@ function segDist(x, y, [ax, ay], [bx, by]) {
 }
 // The hit area of an item is max(its size as shown, a minimum), in CSS px. A node takes a point up to NODE_HIT from
 // its center (a target of 44 px), an edge up to EDGE_HIT from its curve (a band of 24 px).
+// Known limit: the band of an edge, and the round end of a stroke (half its width, so 0.5 px for a line), go over the
+// gap at each end. A click in a gap
+// is not in the drawn shape of the edge, but where the gap goes past NODE_HIT from the center of the node (a disc with
+// a radius over NODE_HIT - GAP), the minimum area of the edge takes it.
 const NODE_HIT = 22, EDGE_HIT = 12
 // The item at the point (x, y) of the screen. An item whose drawn shape holds the point wins over an item that holds
 // it only in its minimum area: else a small node takes clicks that are inside a large disc. At each of the two levels a
@@ -1014,7 +1038,10 @@ function hitTest(scene, v, hide, x, y, list = []) {
   }
   for (let i = 0; i < scene.ends.length; i++) {
     if (scene.ci[i] >= 0 && hide[scene.ci[i]]) continue
-    const curve = edgeCurve(scene, v, i), wpx = Math.max(scene.width[i] * v.k, 1), half = wpx / 2, reach = Math.max(half, EDGE_HIT)
+    const curve = edgeCurve(scene, v, i)
+    // A plain line between two points that touch has no drawn part (PLAIN_VS), and no mark: no click.
+    if (scene.ci[i] < 0 && curve.t1 <= curve.t0) continue
+    const wpx = Math.max(scene.width[i] * v.k, 1), half = wpx / 2, reach = Math.max(half, EDGE_HIT)
     // A cubic is inside the box of its control points, and a corner of a head is no farther from the curve than half
     // the width of the head: most edges end here.
     const margin = scene.directed[i] ? Math.max(reach, (ARROW_WIDE * Math.max(ARROW, wpx) + wpx) / 2) : reach
