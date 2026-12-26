@@ -106,6 +106,8 @@ Version 0.17 lets the agent read nodes and edges by their ids. Before, the agent
 
 Version 0.18 lets the agent put new data beside the data that a view already shows. `view.layout` with `keep: 'beside'` holds the placed nodes, gives the new nodes a layout of their own, and moves them as one group to the nearest free place beside the placed nodes. `keep` now has three values: `'none'` (the default) is the `false` of before, and `'among'` is the `true` of before. A boolean is refused, so code that you wrote for 0.17 and that gives `keep` must change.
 
+Version 0.18.1 keeps an edge a plain line when its look has only a color, so a color alone adds no marks in a far view, and its reference tells the agent how to show a hom with colors.
+
 The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
 
 ## Install

@@ -22,6 +22,35 @@ before(async () => {
 })
 after(end)
 
+test('an edge whose look has only a color stays a plain line in that color: it has no mark in a far view', async () => {
+  // Four pairs of points, 20 apart: e0 has no look, e1 only a color, e2 a color and a width, e3 only a title.
+  await run(`yield* task('colors', function* () {
+    yield* g.addGraph('/g/colors')
+    yield* g.addNodes('/g/colors', [0, 1, 2, 3].flatMap(i => [{ id: 'l' + i }, { id: 'r' + i }]))
+    yield* g.addEdges('/g/colors', [0, 1, 2, 3].map(i => ({ id: 'e' + i, ends: ['l' + i, 'r' + i] })))
+    yield* view.show('/g/colors/main', [0, 1, 2, 3].flatMap(i => ['l' + i, 'r' + i]), { edges: [{ id: 'e1', color: '#ff0000' }, { id: 'e2', color: '#ff0000', width: 0.1 }, { id: 'e3', title: 't' }] })
+    yield* view.place('/g/colors/main', [0, 1, 2, 3].flatMap(i => [['l' + i, 0, 6 * i], ['r' + i, 20, 6 * i]]))
+  })`)
+  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/colors/main?'))
+  assert.deepEqual(await page.evaluate(() => { const { lines, curves } = window.__quiver.G; return { lines, curves } }), { lines: 2, curves: 2 }, 'e0 and e1 are plain lines')
+  // The middle of e1 on the screen is red, with no dim value of a large view: the color of the look as it is.
+  const mid = await page.evaluate(() => { const { cam } = window.__quiver; return [innerWidth / 2 + (10 - cam.x) * cam.k, innerHeight / 2 - (6 - cam.y) * cam.k] })
+  // A line of 1 device px can cover a part of a pixel, so its red is not full.
+  const red = ([r, g, b]) => r > 150 && g < 40 && b < 40
+  const at = await page.evaluate(([x, y]) => [-1, 0, 1].map(d => window.__quiver.pixel(x, y + d)), mid)
+  assert.ok(at.some(red), `the line of e1 is red: ${JSON.stringify(at)}`)
+  // At a zoom where each edge is shorter than 6 px, only the two curves hide and get a mark.
+  const far = await run(`return yield cam.snapshot('/g/colors/main', { box: { x: 0, y: 0, width: 8000, height: 8000 }, px: 400 })`)
+  assert.equal(far.marks, 2, `a mark for e2 and for e3, none for e1: ${JSON.stringify(far)}`)
+  // A click on the line of e1 selects it, and its lit part keeps the color of the look.
+  await page.mouse.click(mid[0], mid[1])
+  await sleep(500)
+  assert.deepEqual(await page.evaluate(() => window.__quiver.selection.edges), ['e1'])
+  const lit = await page.evaluate(([x, y]) => [-1, 0, 1].map(d => window.__quiver.pixel(x, y + d)), mid)
+  assert.ok(lit.some(red), `the selected line of e1 is red: ${JSON.stringify(lit)}`)
+  await closed(ctx)
+})
+
 test('a directed edge has the head of an arrow at its tgt end, as a line and as a curve; an undirected edge has none', async () => {
   // Four edges from left (x 0) to right (x 20): rows 0 and 1 are plain GL lines, rows 2 and 3 are curves (a width look).
   await run(`yield* task('arrows', function* () {

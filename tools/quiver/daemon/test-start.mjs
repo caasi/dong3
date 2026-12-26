@@ -22,7 +22,7 @@ test('the text of the server fits the limits of Claude Code, and the tool refere
   const tools = await a.tools()
   assert.deepEqual(['run', 'reference', 'view'].filter(n => !tools.some(t => t.name === n)), [])
   for (const t of tools) assert.ok(t.description.length <= 4096, `${t.name}: ${t.description.length}`)
-  const paragraphs = { g: ['Paths', 'Graphs', 'Edges', 'Words', 'Homomorphisms', 'Undo', 'Stored data'], view: ['Views', 'Pages of a view', 'Looks', 'Warnings'], io: ['Files'], cam: ['Pages', 'Places', 'Camera', 'Selection'] }
+  const paragraphs = { g: ['Paths', 'Graphs', 'Edges', 'Words', 'Homomorphisms', 'Showing a hom', 'Undo', 'Stored data'], view: ['Views', 'Pages of a view', 'Looks', 'Warnings'], io: ['Files'], cam: ['Pages', 'Places', 'Camera', 'Selection'] }
   for (const topic of NAMESPACES) {
     const r = await a.call('reference', { topic })
     assert.ok(!r.isError && r.content[0].text.includes(`declare namespace ${topic}`), topic)
