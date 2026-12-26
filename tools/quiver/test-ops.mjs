@@ -70,6 +70,175 @@ test('layout: two clusters joined by one edge end up apart, and each node gets a
   assert.ok(gap > spread(0) && gap > spread(1), `the clusters overlap: gap ${gap}, spreads ${spread(0)} ${spread(1)}`)
 })
 
+// The numbers of a layout: the distance from each node to its nearest node, and the nodes near the lines of a grid.
+function layoutNumbers(pos, cell = 20) {
+  const near = new Map(), key = (a, b) => a * 1e6 + b, c = 4
+  pos.forEach(([, x, y], i) => { const k = key(Math.floor(x / c), Math.floor(y / c)); (near.get(k) ?? near.set(k, []).get(k)).push(i) })
+  const nearest = pos.map(([, x, y], i) => {
+    let best = Infinity
+    for (let ring = 0; best > (ring - 1) * c; ring++) for (let ox = -ring; ox <= ring; ox++) for (let oy = -ring; oy <= ring; oy++) {
+      if (Math.max(Math.abs(ox), Math.abs(oy)) !== ring) continue
+      for (const j of near.get(key(Math.floor(x / c) + ox, Math.floor(y / c) + oy)) ?? []) if (j !== i) best = Math.min(best, Math.hypot(x - pos[j][1], y - pos[j][2]))
+    }
+    return best
+  }).sort((a, b) => a - b)
+  const mod = v => ((v % cell) + cell) % cell, onLine = v => mod(v) < 2 || mod(v) > cell - 2
+  return {
+    at: p => nearest[Math.floor(nearest.length * p)],
+    onLinesX: pos.filter(([, x]) => onLine(x)).length, onLinesY: pos.filter(([, , y]) => onLine(y)).length,
+    radius: Math.max(...pos.map(([, x, y]) => Math.hypot(x, y))),
+  }
+}
+// A seeded generator for the test graphs.
+function seeded(seed) { let s = seed; return () => { s = (s + 0x6D2B79F5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296 } }
+
+test('layout: a graph of hubs and leaves has no nodes in a pile and no nodes on the lines of a grid (#214)', () => {
+  // The layout of 0.17 gave repulsion only to 20 units, and one mass for a cell of 20 units with more than 16
+  // nodes. On this graph, two fifths of its nodes were within 2 units of a line of that grid (a fifth for an even
+  // spread), and a tenth of them had a node nearer than 0.4 units.
+  const rnd = seeded(7), ids = [], edges = []
+  for (let h = 0; h < 120; h++) ids.push(`h${h}`)
+  for (let l = 0; l < 2000; l++) { ids.push(`l${l}`); edges.push([`l${l}`, `h${Math.floor(rnd() * 120)}`]); if (rnd() < 0.3) edges.push([`l${l}`, `h${Math.floor(rnd() * 120)}`]) }
+  const n = layoutNumbers(forceLayout(ids, edges)), even = ids.length / 5
+  assert.ok(n.at(0.1) > 2, `a tenth of the nodes have a node nearer than ${n.at(0.1)}`)
+  assert.ok(Math.abs(n.onLinesX - even) < even * 0.2 && Math.abs(n.onLinesY - even) < even * 0.2, `${n.onLinesX} and ${n.onLinesY} nodes near the lines, and ${even} for an even spread`)
+})
+
+test('layout: nodes with no edge spread to about one node for each 10 by 10 units, around the origin', () => {
+  const ids = Array.from({ length: 1000 }, (_, i) => `n${i}`)
+  const n = layoutNumbers(forceLayout(ids, []))
+  // An even disc of 1000 nodes, each on 100 units of area, has a radius of 178, and a square grid has 10 between nodes.
+  assert.ok(n.at(0.02) > 6 && n.at(0.5) > 8 && n.at(0.98) < 13, `the nearest node: ${n.at(0.02)}, ${n.at(0.5)}, ${n.at(0.98)}`)
+  assert.ok(n.radius > 160 && n.radius < 200, `the radius is ${n.radius}`)
+})
+
+test('layout: the same seed gives the same positions, another seed gives other positions, and each number is finite', () => {
+  const rnd = seeded(3), ids = Array.from({ length: 300 }, (_, i) => `n${i}`), edges = ids.map(id => [id, `n${Math.floor(rnd() * 300)}`])
+  const a = forceLayout(ids, edges, { seed: 5 })
+  assert.deepEqual(forceLayout(ids, edges, { seed: 5 }), a)
+  assert.notDeepEqual(forceLayout(ids, edges, { seed: 6 }), a)
+  assert.ok(a.every(([, x, y]) => Number.isFinite(x) && Number.isFinite(y)))
+  assert.deepEqual(forceLayout([], []), [])
+  const [[id, x, y], ...rest] = forceLayout(['a'], [['a', 'a'], ['a', 'gone']])
+  // An edge to a node that is not in the list, and an edge from a node to itself, change nothing.
+  const few = ['a', 'b', 'c', 'd']
+  assert.deepEqual(forceLayout(few, [['a', 'b'], ['c', 'gone'], ['gone', 'd'], ['c', 'c']]), forceLayout(few, [['a', 'b']]))
+  assert.ok(id === 'a' && Number.isFinite(x) && Number.isFinite(y) && rest.length === 0)
+})
+
+test('layout: fixed nodes stay, also many at one position, and the free nodes come to rest around their middle', () => {
+  const fixed = new Map(), ids = []
+  for (let i = 0; i < 50; i++) { ids.push(`f${i}`); fixed.set(`f${i}`, [5000, -3000]) }
+  for (let i = 0; i < 40; i++) ids.push(`n${i}`)
+  const edges = [['n0', 'f0'], ['n1', 'f1'], ['n1', 'n2']]
+  const pos = forceLayout(ids, edges, { fixed })
+  assert.ok(pos.slice(0, 50).every(([, x, y]) => x === 5000 && y === -3000))
+  const freed = pos.slice(50)
+  assert.ok(freed.every(([, x, y]) => Number.isFinite(x) && Math.hypot(x - 5000, y + 3000) < 400), 'a free node is far from the fixed nodes')
+  assert.equal(new Set(freed.map(([, x, y]) => `${x},${y}`)).size, 40, 'two free nodes are at one position')
+  const n = layoutNumbers(freed)
+  assert.ok(n.at(0) > 2, `two free nodes are ${n.at(0)} apart`)
+})
+
+test('layout: the tree has room for pairs of fixed nodes that are very close, and the free nodes among them still part', () => {
+  // Each pair makes a cell for each level down to the level that parts its two nodes, so this tree has more cells
+  // than the arrays start with (2 for each node). A write after the end of a typed array does nothing and throws
+  // nothing: with arrays that cannot grow, the tree loses cells and the free nodes come to rest on each other.
+  const fixed = new Map(), ids = []
+  for (let i = 0; i < 200; i++) { ids.push(`a${i}`, `b${i}`); fixed.set(`a${i}`, [(i % 20) * 20, Math.floor(i / 20) * 20]); fixed.set(`b${i}`, [(i % 20) * 20 + 1e-6, Math.floor(i / 20) * 20]) }
+  for (let i = 0; i < 50; i++) ids.push(`n${i}`)
+  const pos = forceLayout(ids, [], { fixed })
+  assert.deepEqual(pos[1], ['b0', 1e-6, 0])
+  const at = new Map(pos.map(([id, x, y]) => [id, [x, y]]))
+  const nearest = pos.slice(400).map(([id, x, y]) => Math.min(...pos.filter(row => row[0] !== id).map(row => Math.hypot(x - row[1], y - row[2]))))
+  assert.ok(Math.min(...nearest) > 2, `a free node has a node at ${Math.min(...nearest)}`)
+  assert.equal(at.size, 450)
+})
+
+test('layout: with fixed nodes that are far apart, a free node comes to rest beside the fixed node of its edge', () => {
+  // A gravity for one node on each 10 by 10 units is larger than the pull of an edge here, and it held each free
+  // node some tens of units from its fixed node, beside a node that it has no edge to.
+  const rnd = seeded(5), fixed = new Map(), ids = [], edges = []
+  for (let i = 0; i < 100; i++) { ids.push(`f${i}`); fixed.set(`f${i}`, [1000 + (i % 10) * 100, -500 + Math.floor(i / 10) * 100]) }
+  for (let l = 0; l < 20; l++) { ids.push(`l${l}`); const f = `f${Math.floor(rnd() * 100)}`; edges.push(l % 2 ? [`l${l}`, f] : [f, `l${l}`]) }
+  for (let z = 0; z < 20; z++) ids.push(`z${z}`)
+  const at = new Map(forceLayout(ids, edges, { fixed }).map(([id, x, y]) => [id, [x, y]]))
+  const far = (a, b) => Math.hypot(at.get(a)[0] - at.get(b)[0], at.get(a)[1] - at.get(b)[1])
+  for (const [a, b] of edges) assert.ok(far(a, b) < 20, `the edge ${a} ${b} is ${far(a, b)} long`)
+  // The layout takes the fixed node at (1400, -100) as the middle.
+  for (let z = 0; z < 20; z++) { const [x, y] = at.get(`z${z}`); assert.ok(Math.hypot(x - 1400, y + 100) < 150, `the free node z${z} with no edge is at ${x}, ${y}`) }
+})
+
+test('layout: free nodes with no edge around a dense block of fixed nodes do not come to rest on each other', () => {
+  // A cell of the tree acted as one mass for a node just outside it, when most of its mass was at its far side.
+  // Two free nodes on the two sides of the border of a cell then did not push each other: with each of these
+  // seeds, two of the 20 were less than 2 units apart.
+  const fixed = new Map(), ids = []
+  for (let i = 0; i < 300; i++) { ids.push(`f${i}`); fixed.set(`f${i}`, [(i % 18) * 3, Math.floor(i / 18) * 3]) }
+  for (let z = 0; z < 20; z++) ids.push(`z${z}`)
+  for (const seed of [13, 18, 19, 24]) {
+    const n = layoutNumbers(forceLayout(ids, [], { fixed, seed }).slice(300))
+    assert.ok(n.at(0) > 10, `seed ${seed}: two free nodes are ${n.at(0)} apart`)
+  }
+})
+
+test('layout: a fixed node far from the others keeps the nodes of its edges, and the nodes with no edge stay with the others', () => {
+  const fixed = new Map(), ids = [], edges = []
+  for (let i = 0; i < 100; i++) { ids.push(`f${i}`); fixed.set(`f${i}`, [(i % 10) * 30, Math.floor(i / 10) * 30]) }
+  ids.push('alone'); fixed.set('alone', [20000, 5000])
+  // A chain of 3 nodes and 4 leaves on the node that is alone: a free node starts beside the node before it.
+  edges.push(['a', 'alone'], ['b', 'a'], ['c', 'b'])
+  for (let l = 0; l < 4; l++) edges.push([`l${l}`, 'alone'])
+  ids.push('a', 'b', 'c', 'l0', 'l1', 'l2', 'l3')
+  // 200 leaves on the 100 nodes: a size from the mean of the fixed nodes gives them edges of more than 30 units.
+  for (let g = 0; g < 200; g++) { ids.push(`g${g}`); edges.push([`g${g}`, `f${g % 100}`]) }
+  for (let z = 0; z < 20; z++) ids.push(`z${z}`)
+  const at = new Map(forceLayout(ids, edges, { fixed }).map(([id, x, y]) => [id, [x, y]]))
+  const far = (a, b) => Math.hypot(at.get(a)[0] - at.get(b)[0], at.get(a)[1] - at.get(b)[1])
+  for (const [a, b] of edges) assert.ok(far(a, b) > 4 && far(a, b) < 30, `the edge ${a} ${b} is ${far(a, b)} long`)
+  // The layout takes the fixed node at (150, 150) as the middle. A node with no path to a fixed node has the full gravity.
+  const out = Array.from({ length: 20 }, (_, z) => Math.hypot(at.get(`z${z}`)[0] - 150, at.get(`z${z}`)[1] - 150)).sort((a, b) => a - b)
+  assert.ok(out[19] < 60, `a free node with no edge is ${out[19]} from the middle of the 100 fixed nodes`)
+  const apart = layoutNumbers([...at].filter(([id]) => !fixed.has(id)).map(([id, [x, y]]) => [id, x, y]))
+  assert.ok(apart.at(0) > 4, `two free nodes are ${apart.at(0)} apart`)
+})
+
+test('layout: with two fixed nodes, a free node with no edge is near one of them, and a free node with an edge to each is between them', () => {
+  const fixed = new Map([['a', [0, 10000]], ['b', [10000, 0]]])
+  const at = new Map(forceLayout(['a', 'b', 'both', 'z0', 'z1', 'z2'], [['both', 'a'], ['b', 'both']], { fixed }).map(([id, x, y]) => [id, [x, y]]))
+  const far = (id, [x, y]) => Math.hypot(at.get(id)[0] - x, at.get(id)[1] - y)
+  for (const z of ['z0', 'z1', 'z2']) assert.ok(Math.min(far(z, [0, 10000]), far(z, [10000, 0])) < 40, `${z} is at ${at.get(z)}`)
+  assert.ok(far('both', [5000, 5000]) < 20, `the node between is at ${at.get('both')}`)
+})
+
+test('layout: two free nodes with an edge between them start beside their own fixed nodes, in each order of the nodes', () => {
+  for (const ids of [['A', 'B', 'a', 'b'], ['B', 'A', 'a', 'b'], ['A', 'B', 'b', 'a']]) {
+    const fixed = new Map([['A', [0.001, 0]], ['B', [10000, 1 / 3]]])
+    const at = new Map(forceLayout(ids, [['a', 'A'], ['b', 'B'], ['a', 'b']], { fixed, rounds: 0 }).map(([id, x, y]) => [id, [x, y]]))
+    assert.ok(Math.hypot(at.get('a')[0], at.get('a')[1]) < 8 && Math.hypot(at.get('b')[0] - 10000, at.get('b')[1]) < 8, `${ids}: a at ${at.get('a')}, b at ${at.get('b')}`)
+    assert.deepEqual([at.get('A'), at.get('B')], [[0.001, 0], [10000, 1 / 3]], 'a fixed node keeps each digit of its position')
+  }
+})
+
+test('layout: the attraction of an edge grows with the square of its length', () => {
+  // 300 leaves on one node. With an attraction that grows with the length, the leaves come to rest farther out.
+  const ids = ['hub'], edges = []
+  for (let l = 0; l < 300; l++) { ids.push(`l${l}`); edges.push([`l${l}`, 'hub']) }
+  const pos = forceLayout(ids, edges), [, hx, hy] = pos[0]
+  const long = pos.slice(1).map(([, x, y]) => Math.hypot(x - hx, y - hy)).sort((a, b) => a - b)
+  assert.ok(long[150] > 38 && long[150] < 52, `half of the edges are shorter than ${long[150]}`)
+})
+
+test('layout: a free node at the position of a fixed node leaves it, and the same seed moves it the same way', () => {
+  // At 2 ** 53 the numbers are 2 apart. With this seed the start of the free node rounds to the position of the
+  // fixed node.
+  const p = 2 ** 53, fixed = new Map([['fixed', [p, p]]])
+  const a = forceLayout(['free', 'fixed'], [], { fixed, seed: 11 })
+  assert.deepEqual(a[1], ['fixed', p, p])
+  assert.ok(a[0][1] !== p || a[0][2] !== p, 'the free node is still on the fixed node')
+  assert.deepEqual(forceLayout(['free', 'fixed'], [], { fixed, seed: 11 }), a)
+})
+
 // G: a -> b, and c alone.
 function abc(s) { s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }]); s.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b' }]) }) }
 
