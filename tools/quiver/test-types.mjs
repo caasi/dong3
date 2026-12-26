@@ -116,6 +116,9 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   for (const r of yield* g.graphs()) yield* g.count(r.path)
   for (const r of yield* g.homs()) yield* g.mapOf(r.path)
   for (const r of yield* view.names()) { yield* view.layout(r.path); yield* view.of(r.path) }
+  yield* view.layout('/g/G/main', { keep: 'none' }); yield* view.layout('/g/G/main', { keep: 'among' }); yield* view.layout('/g/G/main', { keep: 'beside' })
+  // @ts-expect-error the keep of 0.17
+  yield* view.layout('/g/G/main', { keep: true })
   for (const r of yield* view.pages('/g/G')) {
     yield* view.get(r.path); yield* cam.viewport(r.path)
     // @ts-expect-error the path of a page has a view id: view.of takes a name

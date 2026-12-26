@@ -10,7 +10,7 @@ declare namespace view {
   function look<P extends Path>(at: View<P>, o: { nodes?: NodeLook[]; edges?: EdgeLook[] }): Op<ViewId>
   function remove<P extends Path>(at: View<P>, ids: string[]): Op<ViewId>
   function place<P extends Path>(at: View<P>, rows: Position[]): Op<ViewId>
-  function layout<P extends Path>(at: View<P>, o?: { rounds?: number; keep?: boolean; seed?: number }): Op<ViewId>  // rounds: 200
+  function layout<P extends Path>(at: View<P>, o?: { rounds?: number; keep?: 'none' | 'among' | 'beside'; seed?: number }): Op<ViewId>  // rounds: 200; keep: 'none'
   function refresh<P extends Path>(at: View<P>): Op<ViewId>
   function name<P extends Path>(at: NameAt<P>): Op<void>  // '/g/G/main/:12' moves the name main to view 12, or makes the name, and makes no view, as git branch -f
   function drop<P extends Path>(name: Name<P>): Op<void>

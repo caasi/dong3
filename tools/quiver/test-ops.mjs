@@ -7,11 +7,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import fc from 'fast-check'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const { openStore } = await import(path.join(REPO, 'plugins/quiver/server/store.mjs'))
 const ops_module = await import(path.join(REPO, 'plugins/quiver/server/ops.mjs'))
-const { makeOps, parseCsv, forceLayout, some, none, SELECTION_MAX } = ops_module
+const { makeOps, parseCsv, forceLayout, layoutBeside, some, none, SELECTION_MAX } = ops_module
 const { DatabaseSync } = await import('node:sqlite')
 
 function fresh() {
@@ -242,17 +243,177 @@ test('layout: a free node at the position of a fixed node leaves it, and the sam
 // G: a -> b, and c alone.
 function abc(s) { s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }, { id: 'b' }, { id: 'c' }]); s.addEdges('G', [{ id: 'e', src: 'a', tgt: 'b' }]) }) }
 
-test('view.layout makes a new view with positions, and keep holds placed nodes', () => {
+test('view.layout makes a new view with positions, and keep: among holds placed nodes', () => {
   const { s, ops, done } = fresh()
   abc(s)
   const v1 = s.task('v', () => ops['view.make']('/g/G', { ids: ['a', 'b'], positions: [['a', 5, 5]] }))
-  const v2 = s.task('layout', () => ops['view.layout'](`/g/G/:${v1}`, { keep: true }))
+  const v2 = s.task('layout', () => ops['view.layout'](`/g/G/:${v1}`, { keep: 'among' }))
   assert.notEqual(v2, v1)
   const pos = s.viewNodes(v2)
   assert.deepEqual(pos[0], ['a', 5, 5])
   assert.ok(pos[1][1] != null && pos[1][2] != null)
   assert.deepEqual(s.viewNodes(v1), [['a', 5, 5], ['b', null, null]], 'the old view stays')
   assert.equal(s.view(v2).version, s.view(v1).version, 'the same version of the graph')
+  done()
+})
+
+// The geometry of the tests of keep: 'beside', with no code of ops.mjs. Points are [x, y].
+const turnOf = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+/** The convex hull (gift wrapping), counterclockwise. */
+function wrap(points) {
+  // In hundredths, so that the sign of a turn is exact.
+  const all = [...new Map(points.map(p => p.map(v => Math.round(v * 100))).map(p => [`${p}`, p])).values()]
+  const first = all.reduce((a, b) => (b[0] < a[0] || b[0] === a[0] && b[1] < a[1] ? b : a)), out = [first]
+  for (;;) {
+    const at = out.at(-1), rest = all.filter(p => p !== at)
+    if (!rest.length) break
+    const far = p => Math.hypot(p[0] - at[0], p[1] - at[1])
+    const next = rest.reduce((a, b) => { const t = turnOf(at, a, b); return t < 0 || t === 0 && far(b) > far(a) ? b : a })
+    if (next === first) break
+    out.push(next)
+  }
+  return out.map(p => p.map(v => v / 100))
+}
+const areaOf = h => Math.abs(h.reduce((sum, p, i) => { const q = h[(i + 1) % h.length]; return sum + p[0] * q[1] - p[1] * q[0] }, 0)) / 2
+/** The distance from a point to a hull, 0 for a point in it. */
+function distanceTo(h, p) {
+  if (h.length > 2 && h.every((a, i) => turnOf(a, h[(i + 1) % h.length], p) >= 0)) return 0
+  return Math.min(...h.map((a, i) => {
+    const b = h[(i + 1) % h.length], ux = b[0] - a[0], uy = b[1] - a[1]
+    const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / (ux * ux + uy * uy || 1)))
+    return Math.hypot(p[0] - a[0] - t * ux, p[1] - a[1] - t * uy)
+  }))
+}
+/** The distance between two hulls that do not overlap: one of its two ends is a corner. */
+const between = (a, b) => Math.min(...a.map(p => distanceTo(b, p)), ...b.map(p => distanceTo(a, p)))
+const sidesOf = h => h.length < 2 ? [] : h.map((a, i) => [a, h[(i + 1) % h.length]])
+/** Two hulls can cross with each corner of one outside the other: then a side of one crosses a side of the other. */
+const crossing = (a, b) => sidesOf(a).some(([p, q]) => sidesOf(b).some(([u, v]) => turnOf(p, q, u) * turnOf(p, q, v) < 0 && turnOf(u, v, p) * turnOf(u, v, q) < 0))
+const gapOf = h => Math.max(10, 0.05 * Math.sqrt(areaOf(h)))
+// Each coordinate of a new node is a multiple of 0.01, and the layout uses the placed nodes in hundredths, so the
+// group can be this far from its exact place.
+const ROUNDING = 0.02
+/** keep: 'beside' with the checks that hold for each input. Gives the positions, the hull of the placed nodes and the gap. */
+function beside(fixed, fresh, edges, opts = {}) {
+  const ids = [...fixed.keys(), ...fresh], rows = layoutBeside(ids, edges, { rounds: 30, ...opts, fixed })
+  assert.deepEqual(rows.map(r => r[0]), ids, 'the order of the nodes')
+  const at = new Map(rows.map(([id, x, y]) => [id, [x, y]]))
+  for (const [id, p] of fixed) assert.deepEqual(at.get(id), p, `${id} does not move`)
+  const alone = forceLayout(fresh, edges.filter(e => e.every(id => fresh.includes(id))), { rounds: 30, ...opts })
+  const [, aloneX, aloneY] = alone[0], [movedX, movedY] = at.get(fresh[0])
+  for (const [id, x, y] of alone) {
+    const [X, Y] = at.get(id)
+    assert.ok(Math.hypot(X - movedX - (x - aloneX), Y - movedY - (y - aloneY)) < 1e-6, `${id}: the group moves as one body`)
+  }
+  const held = wrap([...fixed.values()]), moved = wrap(fresh.map(id => at.get(id))), gap = gapOf(held)
+  for (const id of fresh) assert.ok(distanceTo(held, at.get(id)) >= gap - ROUNDING, `${id} is outside the hull of the placed nodes, with the gap`)
+  assert.ok(!crossing(held, moved), 'the two hulls do not cross')
+  assert.ok(Math.abs(between(held, moved) - gap) <= ROUNDING, `the two hulls are the gap apart: ${between(held, moved)}, not ${gap}`)
+  return { at, held, gap }
+}
+const named = (prefix, points) => new Map(points.map((p, i) => [`${prefix}${i}`, p]))
+
+test('keep beside: for any placed nodes, new nodes and edges, the group moves as one body to a free place', () => {
+  const point = fc.tuple(fc.integer({ min: -400, max: 400 }), fc.integer({ min: -400, max: 400 }))
+  // A copy of a point that differs in its last digits, as two ways to calculate one position give: the hull of the
+  // placed nodes must not get a side from it.
+  const noise = fc.integer({ min: -5, max: 5 }).map(k => k * 1e-14)
+  const twins = fc.array(fc.tuple(point, noise, noise), { minLength: 1, maxLength: 6 }).map(rows => rows.flatMap(([[x, y], dx, dy]) => [[x + 0.3, y + 0.7], [x + 0.3 + dx, y + 0.7 + dy]]))
+  // Points on a line and points at one position too: their hull has no area.
+  const line = fc.tuple(point, point).chain(([a, d]) => fc.array(fc.integer({ min: -3, max: 3 }), { minLength: 1, maxLength: 6 }).map(ks => ks.map(k => [a[0] + k * d[0], a[1] + k * d[1]])))
+  const placed = fc.oneof(fc.array(point, { minLength: 1, maxLength: 12 }), line, twins)
+  const input = placed.chain(points => fc.integer({ min: 1, max: 8 }).chain(n => {
+    const node = fc.oneof(fc.nat(points.length - 1).map(i => `p${i}`), fc.nat(n - 1).map(i => `n${i}`))
+    return fc.record({ points: fc.constant(points), n: fc.constant(n), edges: fc.array(fc.tuple(node, node), { maxLength: 10 }), seed: fc.nat(1000) })
+  }))
+  fc.assert(fc.property(input, ({ points, n, edges, seed }) => {
+    const fresh = Array.from({ length: n }, (_, i) => `n${i}`), fixed = named('p', points)
+    beside(fixed, fresh, edges, { seed })
+  }), { numRuns: 500 })
+})
+
+test('keep beside: the group moves to the nearest free place of the offset with the shortest edges', () => {
+  const fixed = named('p', [[0, 0], [300, 0], [300, 200], [0, 200], [150, 100]]), fresh = ['n0', 'n1', 'n2', 'n3']
+  for (const to of ['p0', 'p1', 'p2', 'p4']) {
+    const edges = [['n0', 'n1'], ['n1', 'n2'], ['n2', 'n3'], ['n0', to], ['p4', 'n3']]
+    const { at, held, gap } = beside(fixed, fresh, edges)
+    const alone = new Map(forceLayout(fresh, edges.slice(0, 3), { rounds: 30 }).map(([id, x, y]) => [id, [x, y]]))
+    const joined = [['n0', to], ['n3', 'p4']].map(([n, p]) => [0, 1].map(k => fixed.get(p)[k] - alone.get(n)[k]))
+    const wanted = [0, 1].map(k => (joined[0][k] + joined[1][k]) / 2)
+    const got = [0, 1].map(k => at.get('n0')[k] - alone.get('n0')[k]), far = Math.hypot(got[0] - wanted[0], got[1] - wanted[1])
+    assert.ok(far > 1, 'the wanted place is not free in this sample')
+    for (let k = 0; k < 720; k++) {
+      const a = k * Math.PI / 360, r = far - 0.5
+      const moved = wrap([...alone.values()].map(([x, y]) => [x + wanted[0] + r * Math.cos(a), y + wanted[1] + r * Math.sin(a)]))
+      const apart = !moved.some(p => distanceTo(held, p) === 0) && !held.some(p => distanceTo(moved, p) === 0)
+      assert.ok(!apart || between(held, moved) < gap, `a free place is nearer, at ${k / 2} degrees (${to})`)
+    }
+  }
+})
+
+test('keep beside: the group lands on the side of the placed nodes that its edges go to', () => {
+  const grid = Array.from({ length: 100 }, (_, i) => [(i % 10) * 50, Math.floor(i / 10) * 50]), fixed = named('p', grid)
+  const fresh = Array.from({ length: 8 }, (_, i) => `n${i}`)
+  const sides = { left: [p => p[0] === 0, p => p[0] < 0], right: [p => p[0] === 450, p => p[0] > 450], low: [p => p[1] === 0, p => p[1] < 0], high: [p => p[1] === 450, p => p[1] > 450] }
+  for (const [side, [at0, beyond]] of Object.entries(sides)) {
+    const ends = [...fixed].filter(([, p]) => at0(p)).map(([id]) => id)
+    const { at, gap } = beside(fixed, fresh, [['n0', 'n1'], ...ends.map((id, i) => i % 2 ? [id, fresh[i % 8]] : [fresh[i % 8], id])])
+    assert.equal(gap, 22.5, 'the gap grows with the placed nodes')
+    for (const id of fresh) assert.ok(beyond(at.get(id)), `${side}: ${id} at ${at.get(id)}`)
+  }
+})
+
+test('keep beside: with no edge to a placed node, the group goes to the free place nearest to the middle of the placed nodes', () => {
+  // p0 is at the left side, and the middle of the placed nodes is the middle of the box: the long sides are nearest.
+  const fixed = named('p', [[5, 50], [0, 0], [300, 0], [300, 100], [0, 100], [295, 50]]), fresh = ['n0', 'n1', 'n2']
+  const { at } = beside(fixed, fresh, [['n0', 'n1'], ['p0', 'p1']])
+  const x = fresh.reduce((sum, id) => sum + at.get(id)[0], 0) / 3, y = fresh.reduce((sum, id) => sum + at.get(id)[1], 0) / 3
+  assert.ok(Math.abs(x - 150) < 1 && Math.abs(y - 50) > 50, `the middle of the group is at ${x}, ${y}`)
+})
+
+test('keep beside: placed nodes that differ in their last digits, and placed nodes far from the origin', () => {
+  const pairs = [[-174.0345004825082, -197.84960951555968], [-174.03450048250824, -197.8496095155597], [-123.44440572124181, 69.87304308911462], [-123.44440572124182, 69.87304308911463], [69.28397597246055, 55.78416914482793], [69.28397597246054, 55.78416914482789], [135.09942271518491, -184.00242588669175], [135.0994227151849, -184.00242588669173], [-197.21745177973875, 166.28793793091916], [-197.21745177973875, 166.28793793091913]]
+  beside(named('p', pairs), ['n0', 'n1', 'n2'], [['n0', 'p0']], { rounds: 5 })
+  beside(named('p', [[836.2499999999998, 452.9200000000004], [836.2499999999997, 452.92000000000013], [1003.9500000000003, 672.1000000000005], [862.0500000000002, 486.6399999999999], [1042.65, 722.6800000000003]]), ['n'], [], { rounds: 1, seed: 2 })
+  // The same square at each place: the group has the same place beside it. The area of the hull must not lose its digits.
+  const square = o => named('q', [[o + 0.25, o + 0.25], [o + 1000.5, o + 0.25], [o + 1000.5, o + 1000.5], [o + 0.25, o + 1000.5]])
+  const beside0 = layoutBeside(['q0', 'q1', 'q2', 'q3', 'n0', 'n1'], [['n0', 'n1']], { fixed: square(0) }).slice(4)
+  for (const o of [1e6, 1e10, 1e12]) {
+    const far = layoutBeside(['q0', 'q1', 'q2', 'q3', 'n0', 'n1'], [['n0', 'n1']], { fixed: square(o) }).slice(4)
+    far.forEach(([id, x, y], i) => assert.ok(Math.hypot(x - o - beside0[i][1], y - o - beside0[i][2]) < 0.02, `${id} at an origin of ${o}: ${x - o}, ${y - o}, not ${beside0[i].slice(1)}`))
+  }
+})
+
+test('keep beside: one placed node, two, a line, one new node, and nodes at one position', () => {
+  // slope: the rounding of its area gives a value below 0, whose square root is not a number.
+  const cases = { one: [[5, 7]], two: [[0, 0], [30, 40]], row: [[0, 0], [10, 0], [500, 0]], column: [[3, -50], [3, 0], [3, 80]], diagonal: [[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]], slope: [[17.84, 12.74], [35.68, 25.48], [8.92, 6.37]], same: [[4, 4], [4, 4], [4, 4]] }
+  for (const [name, points] of Object.entries(cases)) for (const fresh of [['n0'], ['n0', 'n1'], ['n0', 'n1', 'n2', 'n3', 'n4']]) for (const edges of [[], [['n0', 'p0']]]) {
+    assert.equal(beside(named('p', points), fresh, edges).gap, 10, name)
+  }
+  const fixed = named('p', [[0, 0], [100, 0], [0, 100]])
+  assert.deepEqual(layoutBeside(['p0', 'p1', 'p2'], [], { fixed }), [['p0', 0, 0], ['p1', 100, 0], ['p2', 0, 100]], 'no new node')
+  assert.deepEqual(layoutBeside(['a', 'b', 'c'], [['a', 'b']], { seed: 4 }), forceLayout(['a', 'b', 'c'], [['a', 'b']], { seed: 4 }), 'no placed node')
+})
+
+test('view.layout: keep has three values, and each write is a new view', () => {
+  const { s, ops, done } = fresh()
+  const ids = Array.from({ length: 12 }, (_, i) => `v${i}`).sort(), placed = [['v0', 0.123, 0], ['v1', 200, 0], ['v2', 200, 200], ['v3', 0, 200]]
+  const edges = [['v0', 'v1'], ['v4', 'v5'], ['v5', 'v6'], ['v1', 'v7'], ['v8', 'v2']]
+  s.task('g', () => { s.addGraph('G'); s.addNodes('G', ids.map(id => ({ id }))); s.addEdges('G', edges.map(([src, tgt], i) => ({ id: `e${i}`, src, tgt }))) })
+  const v = s.task('v', () => ops['view.make']('/g/G', { ids, positions: placed }))
+  const layout = o => s.viewNodes(s.task('layout', () => ops['view.layout'](`/g/G/:${v}`, o)))
+  const byId = rows => new Map(rows.map(([id, ...p]) => [id, p])), same = (a, b) => assert.deepEqual(byId(a), byId(b))
+  const fixed = byId(placed), opts = { rounds: 40, seed: 3 }
+  same(layout({ ...opts, keep: 'none' }), forceLayout(ids, edges, opts))
+  same(layout(opts), forceLayout(ids, edges, opts))
+  same(layout({ ...opts, keep: 'among' }), forceLayout(ids, edges, { ...opts, fixed }))
+  const one = layout({ ...opts, keep: 'beside' })
+  same(one, layoutBeside(ids, edges, { ...opts, fixed }))
+  assert.deepEqual(layout({ ...opts, keep: 'beside' }), one, 'the same seed gives the same result')
+  assert.notDeepEqual(layout({ ...opts, seed: 4, keep: 'beside' }), one)
+  for (const [id, x, y] of placed) assert.deepEqual(byId(one).get(id), [x, y])
+  for (const keep of [true, false, 'yes', null])
+    assert.throws(() => ops['view.layout'](`/g/G/:${v}`, { keep }), /^Error: argument 2 of view\.layout at \.keep must be 'none', 'among' or 'beside'$/)
   done()
 })
 
@@ -1119,7 +1280,7 @@ test('looks: a write on a view keeps the looks of the items that stay, and an ed
   s.task('v', () => {
     ops['view.show']('/g/G/main', [{ id: 'a', title: 'A' }, 'b', 'c'], { edges: [{ id: 'ab', color: '#00ff00' }, { id: 'bc', width: 2 }] })
     ops['view.place']('/g/G/main', [['a', 1, 1]])
-    ops['view.layout']('/g/G/main', { rounds: 1, keep: true })
+    ops['view.layout']('/g/G/main', { rounds: 1, keep: 'among' })
     ops['view.add']('/g/G/main', ['a'])
     ops['view.remove']('/g/G/main', ['c'])
   })
