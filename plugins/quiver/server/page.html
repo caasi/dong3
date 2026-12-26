@@ -353,7 +353,8 @@ void main(){
   vec2 p = bez(c.a, c.p1, c.p2, c.b, t), tg = tan3(c.a, c.p1, c.p2, c.b, t);
   float tl = length(tg); vec2 n = tl > 0. ? vec2(-tg.y, tg.x) / tl : vec2(0., 1.);
   gl_Position = vec4((p + n * max(w * k, dpr) * .5 * ts.y) * px, 0., 1.); vc = col; }`
-// A plain line of the scene: a GL line, 1 device px wide, from the color of its src to the color of its tgt. It starts
+// A plain line of the scene: a GL line, 1 device px wide, from the color of its src to the color of its tgt, or in
+// the color of its look. It starts
 // a gap off the rim of its src, and ends a gap off the rim of its tgt, or at the base of its head when it is directed.
 const PLAIN_VS = `#version 300 es
 layout(location=0) in vec2 ts; layout(location=1) in vec4 ab; layout(location=2) in vec4 shape; layout(location=3) in vec2 rr; layout(location=4) in float w; layout(location=5) in vec4 col; layout(location=7) in vec2 arrow; layout(location=8) in vec4 colA;
@@ -404,7 +405,7 @@ const CURVE_FS = `#version 300 es
 precision mediump float; in vec4 vc; out vec4 o;
 void main(){ o = vc; }`
 // A selected plain line: the part that PLAIN_VS draws, a gap off each rim and to the base of its head when it is
-// directed, 1 CSS px wide, from the color of its src to the color of its tgt. When less than 1 CSS px is left from rim to
+// directed, 1 CSS px wide, from the color of its src to the color of its tgt, or in the color of its look. When less than 1 CSS px is left from rim to
 // rim, the mask can miss that part, and the edge has no band: the line then goes from center to center.
 // Known limits: (1) two nodes at one position give a line of no length, and it has no drawing and no band. (2) The
 // line from center to center crosses the two points, the gaps and the head, which the line of the scene does not.
@@ -674,6 +675,9 @@ function plainEdge(color, edges) { return [color[0], color[1], color[2], Math.ro
 const lookMap = pairs => new Map(pairs ?? [])
 // The look of an item with no look: one empty map for all of them, so a large view builds no map for each.
 const NO_LOOK = new Map()
+// A look that keeps an edge a plain line: no field, or only a color. A width and a title need a curve. An agent
+// colors each edge of a large view, and a short curve hides behind a mark, so a color must not make a curve.
+function plainLook(l) { return l.size === 0 || (l.size === 1 && l.has('color')) }
 // A color of a look: #rgb, #rrggbb or #rrggbbaa (the host checked it), as 4 bytes.
 function hex(c) {
   let h = c.slice(1)
@@ -769,8 +773,8 @@ function draw(d, fit) {
     names[i] = l.has('title') ? l.get('title') : id
     if (l.has('radius')) { radius[i] = l.get('radius'); disc.push(px, py, radius[i]); discC.push(...c) } else pts[np++] = i
   }
-  // A plain edge alone between two points is a line in the colors of its two ends (PLAIN_VS): a large view stays
-  // fast.
+  // A plain edge alone between two points is a line in the colors of its two ends (PLAIN_VS), or in the color of
+  // its look, as the look gives it: a large view stays fast.
   // An edge of the server is [a, b, label, id, look, sort]. A directed edge goes from a to b, and has the head of an
   // arrow at b.
   const ends = d.edges.filter(([a, b]) => a != null && b != null)
@@ -778,10 +782,11 @@ function draw(d, fit) {
   const shape = bends(ends.map(([a, b], i) => [a, b, Math.max(0, looks[i].get('width') ?? 0)]), n)
   // The free angles of the loops need all edges of each node: skip that work in a view with no loop.
   const loops = ends.some(([a, b]) => a === b) ? loopAngles(ends, x, y) : null, spreads = loops ? loopSpreads(ends, x, y, loops) : null
-  // ci: the index of its curve, or -1 for a plain line.
+  // ci: the index of its curve, or -1 for a plain line. lineColor: the color of the look of a plain line that has
+  // one, by the index of the edge.
   const hit = {
     ends: ends.map(([a, b]) => [a, b]), shape, x, y, radius, loops: loops ?? new Array(ends.length).fill(-1), spreads: spreads ?? new Array(ends.length).fill(0),
-    ci: new Int32Array(ends.length).fill(-1), width: looks.map(l => Math.max(0, l.get('width') ?? 0)), directed: ends.map(e => e[5] === 'directed'),
+    ci: new Int32Array(ends.length).fill(-1), lineColor: new Map(), width: looks.map(l => Math.max(0, l.get('width') ?? 0)), directed: ends.map(e => e[5] === 'directed'),
     id: ends.map(e => e[3]), title: ends.map((e, i) => looks[i].get('title') ?? e[2] ?? e[3]),
   }
   const curve = [], curveS = [], curveRs = [], curveWs = [], curveC = [], curveA = [], titles = []
@@ -789,10 +794,12 @@ function draw(d, fit) {
   const lineAbs = new Float32Array(ends.length * 4), lineA = new Uint8Array(ends.length * 4), lineB = new Uint8Array(ends.length * 4), lineArrows = new Float32Array(ends.length * 2); let lines = 0
   // The pairs of nodes with a curved edge between them, in both directions, for the marks of hidden edges (marks).
   const pairs = new Map(), plain = v => plainEdge(colors[v], ends.length)
-  ends.forEach(([a, b, , , look, sort], i) => {
+  ends.forEach(([a, b, , , , sort], i) => {
     const l = looks[i], [slot, room, n] = shape[i], loop = loops ? loops[i] : -1, directed = sort === 'directed'
-    if (!look?.length && n === 1 && a !== b && radius[a] < 0 && radius[b] < 0) {
-      lineAbs.set([x[a], y[a], x[b], y[b]], 4 * lines); lineA.set(plain(a), 4 * lines); lineB.set(plain(b), 4 * lines)
+    if (plainLook(l) && n === 1 && a !== b && radius[a] < 0 && radius[b] < 0) {
+      lineAbs.set([x[a], y[a], x[b], y[b]], 4 * lines)
+      if (l.has('color')) { const c = hex(l.get('color')); hit.lineColor.set(i, c); lineA.set(c, 4 * lines); lineB.set(c, 4 * lines) }
+      else { lineA.set(plain(a), 4 * lines); lineB.set(plain(b), 4 * lines) }
       if (directed) lineArrows[2 * lines] = 1
       lines++
       return
@@ -1122,7 +1129,8 @@ function fillParts() {
   const { hit } = G, edges = at('edge'), lines = edges.filter(i => hit.ci[i] < 0), curves = edges.filter(i => hit.ci[i] >= 0)
   const ends = i => { const [a, b] = hit.ends[i]; return [G.x[a], G.y[a], G.x[b], G.y[b]] }
   const arrow = i => [hit.directed[i] ? 1 : 0, hit.spreads[i]]
-  fillPart(parts.lines, lines.length, [f32(lines.flatMap(ends)), u8(lines.flatMap(i => G.colors[hit.ends[i][1]])), f32(lines.flatMap(arrow)), u8(lines.flatMap(i => G.colors[hit.ends[i][0]]))])
+  const lineColor = (i, end) => hit.lineColor.has(i) ? hit.lineColor.get(i) : G.colors[hit.ends[i][end]]
+  fillPart(parts.lines, lines.length, [f32(lines.flatMap(ends)), u8(lines.flatMap(i => lineColor(i, 1))), f32(lines.flatMap(arrow)), u8(lines.flatMap(i => lineColor(i, 0)))])
   parts.lineHeads.count = lines.length
   fillPart(parts.curves, curves.length, [
     f32(curves.flatMap(ends)), f32(curves.flatMap(i => { const [slot, room, n] = hit.shape[i]; return [slot, n, room, hit.loops[i]] })),

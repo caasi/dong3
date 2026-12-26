@@ -962,6 +962,13 @@ test('the label pass and marks() give the same texts and marks as a plain form t
   assert.ok(texts > 20000 && marksSeen > 2000 && saved > 2000 && curves > 2000 && noCurve > 2000, `${texts} texts, ${marksSeen} marks, ${saved} texts not measured, ${curves} curves made and ${noCurve} not made`)
 })
 
+test('a look with no field or with only a color keeps an edge a plain line; a width or a title makes a curve', () => {
+  const { plainLook } = pageFns(['plainLook'])
+  const look = (...pairs) => new Map(pairs)
+  assert.deepEqual([look(), look(['color', '#f00'])].map(plainLook), [true, true])
+  assert.deepEqual([look(['width', 0]), look(['title', 't']), look(['color', '#f00'], ['width', 2]), look(['color', '#f00'], ['title', 't'])].map(plainLook), [false, false, false, false])
+})
+
 test('a curved edge with no color has the final alpha of a plain GL line, which dims in a large view', () => {
   const { plainEdge } = pageFns(['lineAlpha', 'plainEdge'])
   // A line: the alpha of its vertex (230 for a node with no color look) times 0.5, or 0.25 above 50000 edges.
