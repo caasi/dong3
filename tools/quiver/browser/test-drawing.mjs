@@ -32,7 +32,7 @@ test('a directed edge has the head of an arrow at its tgt end, as a line and as 
     yield* view.place('/g/arrows/main', [0, 1, 2, 3].flatMap(i => [['l' + i, 0, 6 * i], ['r' + i, 20, 6 * i]]))
   })`)
   const { ctx, page } = await open(url.replace('/g/g/a?', '/g/arrows/main?'))
-  assert.deepEqual(await page.evaluate(() => { const { lines, heads, curves } = window.__quiver.G; return { lines, heads, curves } }), { lines: 2, heads: 1, curves: 2 })
+  assert.deepEqual(await page.evaluate(() => { const { lines, curves } = window.__quiver.G; return { lines, curves } }), { lines: 2, curves: 2 })
   // Only the WebGL canvas: the names of the nodes are on another canvas, beside the left ends.
   await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
   // How wide the drawing is near each end of each edge: the most pixels that are not the background in one column

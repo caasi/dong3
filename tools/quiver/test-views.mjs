@@ -427,15 +427,18 @@ test('the page puts the edges that share two nodes side by side, in both directi
   assert.deepEqual(bends([[1, 2, 0], [0, big - 1, 0]], big), [[0, 0, 1], [0, 0, 1]], 'two pairs of a large view are two groups')
 })
 
-test('the screen terms of the page are px at any zoom, and give way to a short free span', () => {
-  const { GAP, BEND, LOOP, GAP_CAP, BEND_CAP, LOOP_SIZE, LOOP_WIDE, ARROW, ARROW_CAP } = pageConsts()
-  const { gapPx, bendStepPx, loopReachPx, arrowPx } = pageFns(['gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx'])
-  assert.equal(arrowPx(500), ARROW, 'a long edge has the whole head')
-  assert.equal(arrowPx(10), ARROW_CAP * 10, 'a short edge: the head is a part of the free span')
-  assert.equal(arrowPx(0), 0, 'no free span: no head')
-  assert.equal(gapPx(500), GAP, 'a long edge keeps the whole gap')
-  assert.equal(gapPx(5), GAP_CAP * 5, 'a short edge: the gap is a part of the free span, so the edge stays')
-  assert.equal(gapPx(0), 0)
+test('the screen terms of the page are px, a gap and a head follow the size of the node, and each gives way to a short free span', () => {
+  const { GAP, BEND, LOOP, GAP_CAP, BEND_CAP, LOOP_SIZE, LOOP_WIDE, ARROW, ARROW_CAP, POINT_MIN, POINT_MAX } = pageConsts()
+  const { endPx, gapPx, bendStepPx, loopReachPx, arrowPx } = pageFns(['endPx', 'gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx'])
+  assert.deepEqual([0, 0.5, 1, 4, 7, 300].map(endPx), [POINT_MIN, POINT_MIN, 2, 8, POINT_MAX, POINT_MAX], 'the end of an edge has the diameter of its node, between the bounds of a point')
+  assert.equal(arrowPx(500, POINT_MAX), ARROW, 'a long edge at the largest point has the whole head')
+  assert.equal(arrowPx(500, POINT_MIN), ARROW * POINT_MIN / POINT_MAX, 'the head is smaller with the point, so a far view is not full of heads')
+  assert.equal(arrowPx(10, POINT_MAX), ARROW_CAP * 10, 'a short edge: the head is a part of the free span')
+  assert.equal(arrowPx(0, POINT_MAX), 0, 'no free span: no head')
+  assert.equal(gapPx(500, POINT_MAX), GAP, 'a long edge at the largest point keeps the whole gap')
+  assert.equal(gapPx(500, POINT_MIN), GAP * POINT_MIN / POINT_MAX, 'the gap is smaller with the point')
+  assert.equal(gapPx(5, POINT_MAX), GAP_CAP * 5, 'a short edge: the gap is a part of the free span, so the edge stays')
+  assert.equal(gapPx(0, POINT_MAX), 0)
   assert.equal(bendStepPx(500, 3), BEND)
   assert.equal(bendStepPx(20, 3), BEND_CAP * 20 / 2, 'the whole spread of a group is a part of the free span')
   assert.equal(bendStepPx(500, 1), 0, 'an edge alone does not bend')
@@ -466,36 +469,47 @@ test('the GLSL copies of the screen terms are built from the constants of the pa
   assert.ok(!/edgeHidden|MIN_EDGE|t1 <= t0/.test(pageShaders({}).CURVE_VS), 'CURVE_VS does not decide whether an edge hides')
   // With the constants of the page, and with other values: a copy that has a number in place of a constant fails
   // with the other values.
-  const other = { GAP: 3.5, GAP_CAP: 0.15, BEND: 11, BEND_CAP: 0.35, LOOP: 13, LOOP_SIZE: 0.75, LOOP_WIDE: 2.5, LOOP_SPREAD: 0.45, LOOP_HEAD: 0.8, MARK: 5.5, MARK_W: 1.25, ARROW: 7.5, ARROW_CAP: 0.45, ARROW_WIDE: 0.65 }
-  const fns = ['gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx']
+  const other = { GAP: 3.5, GAP_CAP: 0.15, BEND: 11, BEND_CAP: 0.35, LOOP: 13, LOOP_SIZE: 0.75, LOOP_WIDE: 2.5, LOOP_SPREAD: 0.45, LOOP_HEAD: 0.8, MARK: 5.5, MARK_W: 1.25, ARROW: 7.5, ARROW_CAP: 0.45, ARROW_WIDE: 0.65, POINT_MIN: 3, POINT_MAX: 11 }
+  const fns = ['endPx', 'gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx']
   for (const vals of [{}, other]) {
     const { CURVE_VS, ARROW_VS, TICK_VS } = pageShaders(vals), page = pageFns(fns, vals), c = { ...pageConsts(), ...vals }
     const gl = Object.fromEntries(fns.map(f => [f, glslFn(CURVE_VS, f)]))
     for (const dpr of [1, 2, 3]) for (const v of [0, 1, 4, 9.5, 20, 31, 80, 500]) {
       const close = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-9, `${what}(${v}) at dpr ${dpr} with ${JSON.stringify(vals)}: GLSL ${a}, page ${b}`)
-      close(gl.gapPx(v * dpr, dpr), dpr * page.gapPx(v), 'gapPx')
+      close(gl.endPx(v * dpr, dpr), dpr * page.endPx(v), 'endPx')
+      for (const point of [2, 6.5, 14]) close(gl.gapPx(v * dpr, point * dpr, dpr), dpr * page.gapPx(v, point), `gapPx point ${point}`)
       for (const w of [1, 6, 40]) close(gl.loopReachPx(v * dpr, w * dpr, dpr), dpr * page.loopReachPx(v, w), `loopReachPx w ${w}`)
-      close(gl.arrowPx(v * dpr, dpr), dpr * page.arrowPx(v), 'arrowPx')
+      for (const point of [2, 6.5, 14]) close(gl.arrowPx(v * dpr, point * dpr, dpr), dpr * page.arrowPx(v, point), `arrowPx point ${point}`)
       for (const n of [1, 2, 5]) close(gl.bendStepPx(v * dpr, n, dpr), dpr * page.bendStepPx(v, n), `bendStepPx n ${n}`)
     }
-    // A loop cuts at the rim and a gap of GAP, with no cap. A mark is MARK long and MARK_W wide.
+    // A loop cuts at the rim and a gap of GAP for the size of its node, with no cap. A mark is MARK long and MARK_W wide.
     const shared = CURVE_VS.slice(CURVE_VS.indexOf('uniform vec2 scale'), CURVE_VS.indexOf('void main'))
-    assert.ok(CURVE_VS.includes(`float cut = ra + ${c.GAP.toFixed(2)} * dpr, reach = loopReachPx(ra, wpx);`), `the loop of CURVE_VS uses GAP and the width of the stroke, with ${JSON.stringify(vals)}`)
+    assert.ok(CURVE_VS.includes(`float cut = ra + ${c.GAP.toFixed(2)} * endPx(ra) / ${c.POINT_MAX.toFixed(2)}, reach = loopReachPx(ra, wpx);`), `the loop of CURVE_VS uses GAP and the width of the stroke, with ${JSON.stringify(vals)}`)
     assert.ok(CURVE_VS.includes('Curve c = curveOf(ab, shape, rr, w, arrow.x, arrow.y);') && ARROW_VS.includes('Curve c = curveOf(ab, shape, rr, w, arrow.x, arrow.y);'), 'the spread of a loop comes from the instance data')
     assert.ok(CURVE_VS.includes(`float arm = ((ra + reach + ${c.LOOP_HEAD.toFixed(2)} * c.head.x) / cos(spread) - .25 * cut - .125 * c.head.x) / .75;`), `a directed loop reaches LOOP_HEAD times its head more, with ${JSON.stringify(vals)}`)
     // Each end of a loop is on a line through the center of its node, and the head is on that line past the curve.
     assert.ok(shared.includes('c.a = center + cut * out0; c.p1 = center + arm * out0; c.tip = center + cut * out1; c.b = c.tip + c.head.x * out1; c.p2 = center + arm * out1;'), 'the ends of a loop point at the center of its node')
     // The length of the head in the page (headPx, for the title of a loop) and in the shader (headOf).
-    for (const [free, w] of [[0, 3], [10, 1], [500, 1], [500, 40]]) {
-      const s = page.arrowPx(free), len = s > 0 ? Math.max(s, w) + w : 0
-      assert.equal(pageFns(['arrowPx', 'headPx'], vals).headPx(free, w), len, `headPx(${free}, ${w})`)
+    for (const [free, w] of [[0, 3], [10, 1], [500, 1], [500, 40]]) for (const point of [2, 14]) {
+      const s = page.arrowPx(free, point), len = s > 0 ? Math.max(s, w) + w : 0
+      assert.equal(pageFns(['arrowPx', 'headPx'], vals).headPx(free, w, point), len, `headPx(${free}, ${w}, ${point})`)
     }
-    assert.ok(shared.includes('float s = arrow > .5 ? arrowPx(free) : 0.; if (s > 0.) s = max(s, wpx);\n  return s > 0. ? vec2(s + wpx,'), 'headOf has the length that headPx has')
+    assert.ok(shared.includes('float s = arrow > .5 ? arrowPx(free, endPx(r)) : 0.; if (s > 0.) s = max(s, wpx);\n  return s > 0. ? vec2(s + wpx,'), 'headOf has the length that headPx has, for the size of the node at the head')
+    // Each end follows its own node: the gap at the src follows ra, and the gap and the head at the tgt follow rb.
+    assert.ok(shared.includes('c.t0 = (ra + gapPx(free, endPx(ra))) / max(3. * length(c.p1 - c.a), 1e-3); c.t1 = 1. - (rb + gapPx(free, endPx(rb))) / max(3. * length(c.b - c.p2), 1e-3);'), 'curveOf: each gap follows the node at its end')
+    assert.ok(shared.includes('c.head = headOf(arrow, free, wpx, rb);'), 'curveOf: the head follows the node at the tgt end')
+    assert.ok(fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8').includes('long = headPx(Math.max(0, Math.hypot(B[0] - A[0], B[1] - A[1]) - ra - rb), wpx, endPx(rb))'), 'edgeHead: the head of the hit test follows the node at the tgt end')
+    const source = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8')
+    assert.ok(source.includes('cut = ra + GAP * endPx(ra) / POINT_MAX, reach = loopReachPx(ra, wpx)') && source.includes('headPx(2 * reach, wpx, endPx(ra)) : 0'), 'edgeCurve: the hit shape of a loop follows the size of its node')
+    assert.ok(source.includes('t0: (ra + gapPx(free, endPx(ra))) / Math.max(len, 1e-3), t1: 1 - (rb + gapPx(free, endPx(rb))) / Math.max(len, 1e-3)'), 'edgeCurve: the hit part of a plain line has the gaps of cut')
+    const ends = new Float64Array(6); pageFns(['endPx', 'gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut'], vals).cut(ends, 0, 0, 300, 0, 30, 1, 0, 1, 0)
+    assert.ok(Math.abs(ends[4] - (30 + c.GAP) / 300) < 1e-9, `cut: the gap at a large disc is the whole GAP: ${ends[4]}`)
+    assert.ok(Math.abs(ends[5] - (1 - (1 + c.GAP * c.POINT_MIN / c.POINT_MAX) / 300)) < 1e-9, `cut: the gap at a small point is small: ${ends[5]}`)
     // The stroke and the head use one copy of the curve. The head is arrowPx and the width of the stroke long, and
     // ARROW_WIDE times arrowPx and that width wide; with no arrowPx (an undirected edge, or no free span) there is no head.
     // On a stroke wider than arrowPx, the width takes the place of arrowPx. The base of the head is across the curve at tb.
     assert.ok(shared.includes('Curve curveOf(') && ARROW_VS.includes(shared), 'ARROW_VS has the curve of CURVE_VS')
-    assert.ok(shared.includes('float s = arrow > .5 ? arrowPx(free) : 0.; if (s > 0.) s = max(s, wpx);'), 'only a directed edge has a head, and the head grows with a wide stroke')
+    assert.ok(shared.includes('float s = arrow > .5 ? arrowPx(free, endPx(r)) : 0.; if (s > 0.) s = max(s, wpx);'), 'only a directed edge has a head, and the head grows with a wide stroke')
     assert.ok(shared.includes(`return s > 0. ? vec2(s + wpx, (${c.ARROW_WIDE.toFixed(2)} * s + wpx) * .5) : vec2(0.);`), `the head uses ARROW_WIDE, with ${JSON.stringify(vals)}`)
     assert.ok(ARROW_VS.includes('d = tan3(c.a, c.p1, c.p2, c.b, c.tb);'), 'the base of the head is across the curve where the stroke ends')
     assert.ok(CURVE_VS.includes('float t = mix(c.t0, c.tb, ts.x);'), 'the stroke ends where the head starts')
@@ -559,18 +573,18 @@ test('a loop is narrower when another loop or an edge of its node is near', () =
 
 test('the title of a loop is as far from its node as the middle of the loop that the shader draws, and the page gives each loop its spread', () => {
   const c = pageConsts(), html = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8')
-  const { loopFar, loopReachPx, headPx } = pageFns(['loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
+  const { endPx, loopFar, loopReachPx, headPx } = pageFns(['endPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
   // The curve of CURVE_GLSL at dpr 1: two ends on lines through the center, at -spread and +spread, and its arm.
   // middle: the distance of its middle from the center along the direction of the loop. The part to the side of
   // that direction is not compared: the title is on the line of the direction.
   const middle = (ra, w, directed, spread) => {
-    const cut = ra + c.GAP, reach = loopReachPx(ra, w), head = directed ? headPx(2 * reach, w) : 0
+    const cut = ra + c.GAP * endPx(ra) / c.POINT_MAX, reach = loopReachPx(ra, w), head = directed ? headPx(2 * reach, w, endPx(ra)) : 0
     const arm = ((ra + reach + c.LOOP_HEAD * head) / Math.cos(spread) - 0.25 * cut - 0.125 * head) / 0.75
     // The part of each point along the direction of the loop is its distance from the center times cos(spread).
     const along = [cut, arm, arm, cut + head].map(d => d * Math.cos(spread))
     return 0.125 * along[0] + 0.375 * along[1] + 0.375 * along[2] + 0.125 * along[3]
   }
-  for (const ra of [3, 20, 90]) for (const w of [1, 6, 40]) for (const directed of [false, true]) for (const spread of [c.LOOP_SPREAD, 0.2]) {
+  for (const ra of [0.5, 3, 20, 90]) for (const w of [1, 6, 40]) for (const directed of [false, true]) for (const spread of [c.LOOP_SPREAD, 0.2]) {
     const far = loopFar(ra, w, directed), mid = middle(ra, w, directed, spread)
     assert.ok(Math.abs(far - mid) < 1e-6, `r ${ra}, w ${w}, directed ${directed}, spread ${spread}: loopFar ${far}, the curve ${mid}`)
   }
@@ -634,7 +648,7 @@ function pageFns(fnNames, vals) {
 }
 
 test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and marks the pair at the contact of the rims', () => {
-  const { trimmed, markAt } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'trimmed', 'markInto', 'markAt'])
+  const { trimmed, markAt } = pageFns(['endPx', 'gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'trimmed', 'markInto', 'markAt'])
   // Two discs of radius 10 on the screen, centers d px apart, one edge alone.
   const at = d => trimmed([0, 0], [d, 0], 10, 10, 0, 1, 0)
   assert.equal(at(20).hidden, true, 'the discs touch')
@@ -650,7 +664,7 @@ test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and mark
 })
 
 test('the label pass leaves out only a title or a mark that cannot be on the screen', () => {
-  const { cub, cut, bendPad, rayHits } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'bendPad', 'rayHits'])
+  const { cub, cut, bendPad, rayHits } = pageFns(['endPx', 'gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'bendPad', 'rayHits'])
   // The box of the two centers, made larger by bendPad, holds each point of the curve: so a title whose box is off
   // the screen has its anchor off the screen. A random generator with a seed, so a failure repeats.
   let seed = 187
@@ -691,7 +705,7 @@ test('the label pass leaves out only a title or a mark that cannot be on the scr
 function pageLabels() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]
-  const names = ['gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar', 'edgeHidden', 'cub', 'cut', 'bendPad', 'markInto', 'rayHits', 'pushTick', 'marks', 'indexOf', 'litOf', 'say', 'anyLit', 'drawLabels', 'fillParts']
+  const names = ['endPx', 'gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar', 'edgeHidden', 'cub', 'cut', 'bendPad', 'markInto', 'rayHits', 'pushTick', 'marks', 'indexOf', 'litOf', 'say', 'anyLit', 'drawLabels', 'fillParts']
   const fns = names.map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
   return new Function(`${consts}
 const texts = [], halos = [], measured = [], buffers = new Map(), filled = new Map()
@@ -736,7 +750,7 @@ const sameTexts = (got, exp, note) => {
 
 test('the label pass draws each name, title and mark text of the screen at its place, and each mark goes to its own instance', () => {
   const page = pageLabels(), { DIM, MARK, HALO, LABEL_HALF, LABELS, BEND } = page.consts
-  const { loopFar } = pageFns(['loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
+  const { loopFar } = pageFns(['endPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
   // A screen of 800 by 600 px at a zoom of 2, with its center at (30, -20). Each node is given by its place on the
   // screen; its radius of 5 units is 10 px.
   const v = { x: 30, y: -20, k: 2, w: 800, h: 600, dpr: 1 }, R = 5, rim = R * v.k
@@ -817,16 +831,16 @@ test('the label pass draws each name, title and mark text of the screen at its p
 
 test('the label pass and marks() give the same texts and marks as a plain form that makes arrays, on random views', () => {
   const page = pageLabels(), C = page.consts
-  const { gapPx, bendStepPx, edgeHidden, loopFar } = pageFns(['gapPx', 'bendStepPx', 'edgeHidden', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
+  const { endPx, gapPx, bendStepPx, edgeHidden, loopFar } = pageFns(['endPx', 'gapPx', 'bendStepPx', 'edgeHidden', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
   // The curve, the mark and the label pass as the page had them before #187: an array for each point, Math.hypot,
   // and the screen test last. They share no curve math with cut, cub and markInto of the page.
   const bez = (p, t) => { const u = 1 - t, w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t]; return [0, 1].map(j => p.reduce((sum, q, i) => sum + w[i] * q[j], 0)) }
   const trimmed = (A, B, ra, rb, slot, n, room) => {
     const dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy), nv = len > 0 ? [-dy / len, dx / len] : [0, 1]
-    const free = Math.max(0, len - ra - rb), gap = gapPx(free), o = (slot * bendStepPx(free, n) + room) / 0.75
+    const free = Math.max(0, len - ra - rb), o = (slot * bendStepPx(free, n) + room) / 0.75
     const p = [A, [A[0] + dx / 3 + nv[0] * o, A[1] + dy / 3 + nv[1] * o], [A[0] + 2 * dx / 3 + nv[0] * o, A[1] + 2 * dy / 3 + nv[1] * o], B]
-    const t0 = (ra + gap) / Math.max(3 * Math.hypot(p[1][0] - A[0], p[1][1] - A[1]), 1e-3)
-    const t1 = 1 - (rb + gap) / Math.max(3 * Math.hypot(B[0] - p[2][0], B[1] - p[2][1]), 1e-3)
+    const t0 = (ra + gapPx(free, endPx(ra))) / Math.max(3 * Math.hypot(p[1][0] - A[0], p[1][1] - A[1]), 1e-3)
+    const t1 = 1 - (rb + gapPx(free, endPx(rb))) / Math.max(3 * Math.hypot(B[0] - p[2][0], B[1] - p[2][1]), 1e-3)
     const e0 = bez(p, t0), e1 = bez(p, t1)
     return { p, t0, t1, hidden: t1 <= t0 || edgeHidden(Math.hypot(e1[0] - e0[0], e1[1] - e0[1])) }
   }
@@ -959,7 +973,7 @@ test('a curved edge with no color has the final alpha of a plain GL line, which 
 function pageMarks() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]
-  const fns = ['gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
+  const fns = ['endPx', 'gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'pushTick', 'marks'].map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
   return new Function('env', `${consts}
 const devicePixelRatio = 1, gl = { ARRAY_BUFFER: 1, bindBuffer() {}, bufferData() {} }, tickAb = 0, tickR = 0, tickCol = 0, curveHide = 0
 let marked = null, G = null, calls = 0
@@ -994,4 +1008,23 @@ test('only marks() decides whether an edge hides, and a slow pass waits until th
   // A snapshot asks for a fresh pass: it must not draw the marks of another zoom.
   m.cam.k = 2; assert.equal(m.marks(), 0, 'the last pass was slow: the zoom keeps its result')
   assert.equal(m.marks(true), 1); assert.deepEqual(m.hide, [1, 0], 'a fresh pass runs at once')
+})
+
+test('the hit test gives no click to a plain line between two points that touch', () => {
+  const html = fs.readFileSync(path.join(REPO, 'plugins/quiver/server/page.html'), 'utf8')
+  const consts = [...html.matchAll(/^const [A-Z][A-Z_]* = [^\n`]*$/gm)].map(m => m[0]).filter(l => /= *[-\d.]/.test(l) && !/[({]/.test(l.replace(/\/\/.*/, ''))).join('\n')
+  const names = ['endPx', 'gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx', 'headPx', 'edgeHidden', 'cub', 'cut', 'bez', 'tan', 'trimmed', 'markInto', 'markAt', 'edgeCurve', 'edgeHead', 'headCorners', 'inTriangle', 'edgeLine', 'segDist', 'hitTest']
+  const fns = names.map(name => new RegExp(`^function ${name}\\([^\\n]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0]).join('\n')
+  const more = [...html.match(/^const (screenOf|pointSize) = .*$/gm), ...[...html.matchAll(/^const \w+ = .*new Float64Array.*$/gm)].map(m => m[0])].join('\n')
+  const hitTest = new Function(`${consts}\n${more}\n${fns}\nreturn hitTest`)()
+  // Two points at zoom 24, each with a radius of 7 px, px apart on the screen, and one plain line. The click is at the
+  // middle of the line, y px beside it. The view is 800 by 600, so its middle is (400, 300).
+  const kind = (px, y) => {
+    const scene = { ends: [[0, 1]], ci: [-1], x: [0, px / 24], y: [0, 0], radius: [-1, -1], shape: [[0, 0, 1]], loops: [-1], spreads: [0], width: [0], directed: [false] }
+    return hitTest(scene, { x: 0, y: 0, k: 24, w: 800, h: 600, dpr: 1 }, [], 400 + px / 2, 300 + y)?.kind
+  }
+  assert.equal(kind(100, 0.2), 'edge', 'a line with a drawn part takes a click on it')
+  // The two points touch. 0.2 px beside the place where they touch, the click is outside both points.
+  assert.equal(kind(14, 0.2), 'node', 'no drawn part: the node takes the click')
+  assert.equal(kind(13.98, 0.4), 'node', 'the points overlap by less than the width of a line')
 })

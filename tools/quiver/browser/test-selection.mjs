@@ -444,3 +444,42 @@ test('the drawn shape of a node is that of the shader: a disc is 1 px or more, a
   assert.deepEqual(await selOf(page), { nodes: ['p'], edges: [] }, 'inside the drawn square, on the line of xy')
   await closed(ctx)
 })
+
+test('a plain line has a gap at each end and stops at the base of its head, and a click in a gap is not on the edge', async () => {
+  // ab is a directed edge with no look, from a (-200, 0) to b (200, 0). At zoom 24 a point has a radius of 7 px, the gap
+  // is 5 px and the head is 11 px long: the line starts 12 px from a, the tip of the head is 12 px from b, and the
+  // base of the head is 23 px from b.
+  const { ctx, page } = await openSel()
+  const look = async (x, dx) => {
+    await page.evaluate(x => { Object.assign(window.__quiver.cam, { x, y: 0, k: 24 }); dispatchEvent(new Event('resize')) }, x)
+    await sleep(200)
+    // Four rows around the line: a line 1 px wide is in one or two of them.
+    return page.evaluate(([dx]) => [-2, -1, 0, 1].map(dy => window.__quiver.pixel(640 + dx, 360 + dy)), [dx])
+  }
+  const bg = (await look(-200, -100))[0], same = (p, q) => p.every((c, i) => Math.abs(c - q[i]) <= 2)
+  assert.ok((await look(-200, 9)).every(p => same(p, bg)), 'the gap at the src end has nothing drawn')
+  assert.ok((await look(-200, 16)).some(p => !same(p, bg)), 'the line is drawn after the gap at the src end')
+  assert.ok((await look(200, -9)).every(p => same(p, bg)), 'the gap between the tip of the head and the tgt end has nothing drawn')
+  const strong = rows => rows.reduce((p, q) => Math.abs(q[0] - bg[0]) + Math.abs(q[1] - bg[1]) + Math.abs(q[2] - bg[2]) > Math.abs(p[0] - bg[0]) + Math.abs(p[1] - bg[1]) + Math.abs(p[2] - bg[2]) ? q : p)
+  // Which of the colors of a and b a pixel of the line has: the angle between the two colors, from the background.
+  const colors = await page.evaluate(() => window.__quiver.G.colors.slice(0, 2).map(c => [...c].slice(0, 3)))
+  const off = p => p.slice(0, 3).map((c, i) => c - bg[i]), cos = (p, q) => p.reduce((s, c, i) => s + c * q[i], 0) / Math.hypot(...p) / Math.hypot(...q)
+  const nearer = p => cos(off(p), off(colors[0])) > cos(off(p), off(colors[1])) ? 'a' : 'b'
+  assert.deepEqual([nearer(strong(await look(-200, 40))), nearer(strong(await look(200, -40)))], ['a', 'b'], `the line goes from the color of its src to the color of its tgt: ${JSON.stringify(colors)}`)
+  const head = await look(200, -20)
+  assert.ok(!same(head[0], bg) && head.every(p => same(p, head[0])), `the line does not show inside its head: ${JSON.stringify(head)}`)
+  await page.mouse.click(640 - 9, 360); await sleep(150)
+  assert.deepEqual(await selOf(page), { nodes: ['b'], edges: [] }, 'a click in the gap')
+  await page.mouse.click(640 - 60, 360); await sleep(150)
+  assert.deepEqual(await selOf(page), { nodes: [], edges: ['ab'] }, 'a click on the line')
+  // The selected line has the same gaps. At its src end it has the color of a, at full strength. A line 1 px wide can
+  // lie over two rows of px, so the test adds the rows: 1 is the whole line.
+  const own = (await page.evaluate(() => window.__quiver.G.colors[0])).slice(0, 3)
+  const cover = rows => rows.reduce((sum, p) => sum + (p[0] - bg[0]) / (own[0] - bg[0]), 0)
+  const gap = cover(await look(-200, 10)), line = cover(await look(-200, 16))
+  assert.ok(gap < 0.1, `the selected line is not in the gap at the src end: ${gap}`)
+  assert.ok(line > 0.9 && line < 1.1, `the selected line is drawn after the gap at the src end, at full strength: ${line}`)
+  await page.mouse.click(640 + 9, 360); await sleep(150)
+  assert.deepEqual(await selOf(page), { nodes: ['a'], edges: [] }, 'a click in the gap at the src end')
+  await closed(ctx)
+})
