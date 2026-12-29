@@ -884,6 +884,12 @@ let pending = false, frames = 0, fpsT = performance.now(), fps = 0
 function dirty() { if (!pending) { pending = true; requestAnimationFrame(frame) } }
 function frame(t) {
   pending = false
+  if (panning.size) {
+    stopFlies()
+    const now = performance.now()
+    for (const p of panning.values()) if (now > p.movedUntil) panKey(p, now)
+    restartGesture(); dirty()
+  }
   if (flying) {
     const u = Math.max(0, Math.min(1, (t - flying.t0) / flying.ms)), e = u < 0.5 ? 2 * u * u : 1 - (-2 * u + 2) ** 2 / 2
     cam.x = flying.from.x + (flying.to.x - flying.from.x) * e
@@ -895,7 +901,7 @@ function frame(t) {
   drawViewRect()
   frames++
   if (t - fpsT > 500) { fps = Math.round(frames * 1000 / (t - fpsT)); frames = 0; fpsT = t }
-  const said = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size ? `${fps} fps` : ''}`
+  const said = `quiver: ${title()}  ${G.ids.length} nodes  ${G.edges} edges${G.placed < G.ids.length ? `  (${G.ids.length - G.placed} without layout)` : ''}  ${flying || pts.size || panning.size ? `${fps} fps` : ''}`
   // paint runs for each frame: the bar gets a new text node only when its text changes.
   if (hudEl.textContent !== said) hudEl.textContent = said
 }
@@ -1652,15 +1658,40 @@ cv.addEventListener('pointerup', e => {
 cv.addEventListener('pointercancel', e => { endPress(); lift(e) })
 function zoomAt(sx, sy, f) { const [wx, wy] = toWorld(sx, sy); cam.k *= f; cam.x = wx - (sx - innerWidth / 2) / cam.k; cam.y = wy + (sy - innerHeight / 2) / cam.k; human(); dirty() }
 cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)) }, { passive: false })
+// An arrow key moves the camera for the time that it is down, at PAN_PX_PER_S: a move at each keydown event would
+// follow the key repeat of the system, which starts late and is slower than the frames.
+const PAN_PX_PER_S = 900
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }
+// The arrow keys that are down, by e.code: the key value of one physical key can differ between its keydown and its
+// keyup (an arrow key of the keypad with Shift).
+const panning = new Map()
+function panKey(p, to) {
+  const d = PAN_PX_PER_S * (to - p.movedUntil) / 1000 / cam.k
+  cam.x += p.dx * d; cam.y += p.dy * d; p.movedUntil = to
+}
+function restartGesture() { if (pts.size) gesture(); moved() }
+// A page can miss the keyup of an arrow key: macOS sends none for a key that comes up while Meta is down. So each
+// change of Alt, Ctrl or Meta ends the pan. With one of them down the key belongs to the browser: Alt and the left
+// arrow is Back.
+const MODIFIERS = new Set(['Alt', 'Control', 'Meta'])
 addEventListener('keydown', e => {
-  const s = 80 / cam.k
-  if (e.key === 'ArrowLeft') cam.x -= s; else if (e.key === 'ArrowRight') cam.x += s
-  else if (e.key === 'ArrowUp') cam.y += s; else if (e.key === 'ArrowDown') cam.y -= s
-  else if (e.key === '+' || e.key === '=') return zoomAt(innerWidth / 2, innerHeight / 2, 1.25)
-  else if (e.key === '-') return zoomAt(innerWidth / 2, innerHeight / 2, 0.8)
-  else if (e.key === 'Home') fitView(); else return
-  human(); dirty()
+  if (MODIFIERS.has(e.key)) return panning.clear()
+  if (Object.hasOwn(ARROWS, e.key)) {
+    if (e.altKey || e.ctrlKey || e.metaKey || panning.has(e.code)) return
+    const [dx, dy] = ARROWS[e.key]
+    panning.set(e.code, { dx, dy, movedUntil: e.timeStamp }); human(); return dirty()
+  }
+  if (e.key === '+' || e.key === '=') return zoomAt(innerWidth / 2, innerHeight / 2, 1.25)
+  if (e.key === '-') return zoomAt(innerWidth / 2, innerHeight / 2, 0.8)
+  if (e.key === 'Home') { fitView(); human(); dirty() }
 })
+addEventListener('keyup', e => {
+  if (MODIFIERS.has(e.key)) return panning.clear()
+  const p = panning.get(e.code)
+  if (p) { panKey(p, e.timeStamp); panning.delete(e.code); restartGesture(); dirty() }
+})
+// A window that loses the focus gets no keyup, so the key would stay down for the page.
+addEventListener('blur', () => panning.clear())
 addEventListener('resize', () => { moved(); dirty() })
 
 // --- the viewport for the agent, at most every 300 ms
@@ -1761,6 +1792,9 @@ function nextFly() {
 // only the newest fly of the queue, as flyTo does, and nextFly jumps it.
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) return
+  // No frame runs in a hidden tab. If the page got no blur, the first frame after it would add the move of the
+  // whole hidden time.
+  panning.clear()
   if (flying) { const t = flying.to; flying = null; cam.x = t.x; cam.y = t.y; cam.k = t.k; moved(); dirty() }
   queue = queue.slice(-1); nextFly()
 })
@@ -1776,7 +1810,7 @@ function pixel(x, y) {
   gl.readPixels(Math.floor(x * devicePixelRatio), cv.height - 1 - Math.floor(y * devicePixelRatio), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out)
   return [...out]
 }
-window.__quiver = { cam, get G() { return G }, get selection() { return sel }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, pixel, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+window.__quiver = { cam, PAN_PX_PER_S, get G() { return G }, get selection() { return sel }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, pixel, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
 </html>
