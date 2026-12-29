@@ -53,6 +53,8 @@ test('a fly to the box of view.bounds, made larger by 1 / 0.9, gives the camera 
   await page.setViewportSize({ width: 900, height: 700 })
   await page.keyboard.press('Home')
   const home = await camOf(page)
+  // n1 has a radius of 3: the bounds hold its disc, and the box of the centers does not.
+  assert.deepEqual(await page.evaluate(() => { const { bounds, centers } = window.__quiver.G; return [[...bounds], [...centers]] }), [[-203, -53, 200, 80], [-200, -50, 200, 80]])
   assert.ok(Math.abs(home.x + 1.5) < 1e-4 && Math.abs(home.y - 13.5) < 1e-4 && Math.abs(home.k - 0.9 * 900 / 403) < 1e-4, JSON.stringify(home))
   await run(`yield cam.fly('/g/g/wide', { x: 999, y: 999, zoom: 3, ms: 0 })`)
   await camIs(page, { x: 999, y: 999, k: 3 })

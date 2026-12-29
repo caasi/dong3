@@ -603,7 +603,7 @@ cv.addEventListener('webglcontextlost', e => e.preventDefault())
 cv.addEventListener('webglcontextrestored', () => { setupGL(); drawnAt = null; show() })
 
 // --- the graph
-let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], placed: 0 }
+let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], centers: [0, 0, 0, 0], placed: 0 }
 // The shape of each edge, from its two ends and its width in world units [[a, b, width]] (node indexes, below
 // nodes): [slot, room of the widths before it in world units, the number of edges that share its two ends]. The
 // edges between two nodes, in both directions, are one group, side by side: each takes its width and one step
@@ -833,14 +833,16 @@ function draw(d, fit) {
   gl.bindBuffer(gl.ARRAY_BUFFER, lineColA); gl.bufferData(gl.ARRAY_BUFFER, lineA.subarray(0, 4 * lines), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, lineColB); gl.bufferData(gl.ARRAY_BUFFER, lineB.subarray(0, 4 * lines), gl.STATIC_DRAW)
   gl.bindBuffer(gl.ARRAY_BUFFER, lineArrow); gl.bufferData(gl.ARRAY_BUFFER, lineArrows.subarray(0, 2 * lines), gl.STATIC_DRAW)
-  let b = [Infinity, Infinity, -Infinity, -Infinity]
-  // The bounds hold each disc whole, so a fit shows it.
+  let b = [Infinity, Infinity, -Infinity, -Infinity], centers = [Infinity, Infinity, -Infinity, -Infinity]
+  // The bounds hold each disc whole, so a fit shows it. centers is the box of the centers of the nodes, for roomOf:
+  // the radius of a disc is not room between two names.
   for (let i = 0; i < n; i++) {
     const r = Math.max(0, radius[i])
     b[0] = Math.min(b[0], x[i] - r); b[1] = Math.min(b[1], y[i] - r); b[2] = Math.max(b[2], x[i] + r); b[3] = Math.max(b[3], y[i] + r)
+    centers[0] = Math.min(centers[0], x[i]); centers[1] = Math.min(centers[1], y[i]); centers[2] = Math.max(centers[2], x[i]); centers[3] = Math.max(centers[3], y[i])
   }
-  if (!n) b = [-1, -1, 1, 1]
-  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: lines + curveWs.length, lines, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, placed, hit }
+  if (!n) { b = [-1, -1, 1, 1]; centers = [0, 0, 0, 0] }
+  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: lines + curveWs.length, lines, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, centers, placed, hit }
   resetMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
@@ -1397,52 +1399,93 @@ function marks(v, fresh) {
   return list.length
 }
 
-// Names when the view is close: all of them, when the view holds at most LABELS nodes.
-// No cell rule: a rule that picks some names makes them blink while the view moves.
-const LABELS = 300
+// Names when the view is close: all of them or none. No cell rule: a rule that picks some names makes them blink
+// while the view moves.
+// The side in px of the room that a name needs to be readable: the names show at a zoom where each node has that
+// room (roomOf). A first value, not yet tuned in a field test. Known limit: it does not follow the length of the
+// names, so long names can lie over each other at the zoom where they first show.
+const NAME_ROOM = 100
+// The texts do not show when the screen holds more names than CROWD times the names that it has room for. The limit
+// grows with the screen, so in a view of evenly spread nodes roomOf decides in each window, and the count decides
+// only in a dense part or in a very small window. 3: the limit for a window of 1200 by 800 px is then 288 names.
+const CROWD = 3
+// A name shows while the center of its node is at most this far, in px, left or right of the screen. The value does
+// not follow the length of the name: the count below uses the same test, and with the length in it the length of the
+// names would decide whether the texts show. Known limit: a name wider than two times this goes away while a part of
+// it is still on the screen.
+const NAME_REACH = 200
+// The area in px^2 that each node has at the zoom k if the nodes were spread evenly over the box of their centers. Only the zoom
+// changes it, not the place of the camera and not the size of the window: a pan at a far zoom does not make the
+// names show, and a small window shows them at the same zoom as a large one. Each side of the box is longer by
+// NAME_ROOM: the box goes through the centers of the outer nodes, and each of those has half a room outside. So
+// nodes on a horizontal or vertical line, or on a grid along the axes, have this room exactly when they are
+// NAME_ROOM apart or more, and one node always has it. Known limit: two or more nodes that are all at
+// one point never have it, so their names show at no zoom.
+function roomOf(k) {
+  const b = G.centers
+  return ((b[2] - b[0]) * k + NAME_ROOM) * ((b[3] - b[1]) * k + NAME_ROOM) / G.ids.length
+}
 // The selected items of picked as indexes of G, kept for the frames of a pan: a selection holds up to 10,000 ids.
 let lit = { picked: null, G: null, nodes: new Set(), edges: new Set() }
 function litOf(picked) {
   if (lit.picked !== picked || lit.G !== G) lit = { picked, G, nodes: new Set(picked.nodes.map(id => indexOf('node', id))), edges: new Set(picked.edges.map(id => indexOf('edge', id))) }
   return lit
 }
-// The nodes on the screen of one frame, three numbers for each: its index, x and y.
-const SEEN = new Float64Array(3 * LABELS + 3)
 function say(text, x, y, dim) { ctx.globalAlpha = dim ? DIM : 1; ctx.strokeText(text, x, y); ctx.fillText(text, x, y) }
 function anyLit(hidden, edges) { for (let j = 0; j < hidden.length; j++) if (edges.has(hidden[j].i)) return true; return false }
+// Where the name of node i is: NAME_ON (its node is over the width of the screen), NAME_BESIDE (its node is at most
+// NAME_REACH left or right of the screen) or NAME_OFF (no name). drawLabels counts and draws the names with this one
+// test, so a dense part just off the screen counts too. A name is below its disc: a node above the screen can have
+// its name on the screen, and a node below the screen cannot.
+const NAME_OFF = 0, NAME_ON = 1, NAME_BESIDE = 2
+function nameAt(i, v) {
+  const py = v.h / 2 - (G.y[i] - v.y) * v.k
+  if (py > v.h || py < -(Math.max(6, G.radius[i] * v.k + 4) + 2 * LABEL_HALF)) return NAME_OFF
+  const px = v.w / 2 + (G.x[i] - v.x) * v.k
+  return px >= 0 && px <= v.w ? NAME_ON : px >= -NAME_REACH && px <= v.w + NAME_REACH ? NAME_BESIDE : NAME_OFF
+}
 // A frame of a pan runs this for each node, each title and each mark of the view. So for each of them it first
 // decides, with a few numbers, whether its text can be on the screen, and only then makes the curve, the text or the
 // width of the text (#187). Known limit: it still visits each one, with no index of positions. CLAUDE.md gives the
 // measured time of a frame.
-// The result says whether the names show: { kind: 'drawn' }, { kind: 'tooMany' } (more than LABELS nodes on the
-// screen: the count stops there) or { kind: 'tooLarge' } (the view has too many nodes to count).
+// The result says whether the texts show (the names, the titles of the edges and the texts of the marks):
+// { kind: 'drawn' }, { kind: 'tooMany' } (the zoom is too far, or the screen, or the two parts of NAME_REACH
+// beside it, hold too many names for their size: the count stops there) or { kind: 'tooLarge' } (the view has too many nodes to count). Known limit:
+// roomOf is an average over the whole view, so the nodes of a dense part are closer than it says, most of all when
+// the nodes do not fill the box of their centers: one node far from the others, or nodes on a diagonal line. At a
+// zoom that passes roomOf, only the count can stop the texts of a dense part: names can show in a far view, and a
+// pan from a dense part to a sparse part at the same zoom makes the names show.
 // While picked has items, the text of each other item is dim, as its item is (DIM).
 function drawLabels(v, picked) {
   const { dpr, w, h, k } = v, cx = w / 2, cy = h / 2
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h)
   if (G.ids.length > 300000) return { kind: 'tooLarge' }
-  // Names only when the view holds few nodes: a crowded view of names is noise.
-  let seen = 0
-  for (let i = 0; i < G.ids.length && seen <= 3 * LABELS; i++) {
-    const px = cx + (G.x[i] - v.x) * k, py = cy - (G.y[i] - v.y) * k
-    if (px >= 0 && py >= 0 && px <= w && py <= h) { SEEN[seen] = i; SEEN[seen + 1] = px; SEEN[seen + 2] = py; seen += 3 }
+  if (roomOf(k) < NAME_ROOM * NAME_ROOM) return { kind: 'tooMany' }
+  // Texts only when the screen holds few names: a crowded view of texts is noise. The screen and the two parts beside
+  // it each have a limit for their own area: with one limit for the sum, the area beside a narrow screen would let
+  // the screen hold many times the names that it has room for.
+  const most = CROWD * w * h / (NAME_ROOM * NAME_ROOM), mostBeside = CROWD * 2 * NAME_REACH * h / (NAME_ROOM * NAME_ROOM)
+  let on = 0, beside = 0
+  for (let i = 0; i < G.ids.length && on <= most && beside <= mostBeside; i++) {
+    const at = nameAt(i, v)
+    if (at === NAME_ON) on++; else if (at === NAME_BESIDE) beside++
   }
-  if (seen > 3 * LABELS) return { kind: 'tooMany' }
-  ctx.font = `${LABEL_PX}px system-ui, sans-serif`; ctx.fillStyle = '#e8eaed'; ctx.textBaseline = 'middle'
+  if (on > most || beside > mostBeside) return { kind: 'tooMany' }
+  ctx.font = `${LABEL_PX}px system-ui, sans-serif`; ctx.fillStyle = '#e8eaed'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
   // Each label has a halo: a stroke in the background color under the text, so a light node or an edge under it
   // does not hide it.
   ctx.strokeStyle = BG; ctx.lineWidth = HALO; ctx.lineJoin = 'round'
   const any = sizeOf(picked) > 0, { nodes, edges } = litOf(picked)
-  // A name goes right of its disc. The title of a node replaces its id.
-  for (let j = 0; j < seen; j += 3) {
-    const i = SEEN[j]
-    say(G.names[i], SEEN[j + 1] + Math.max(6, G.radius[i] * k + 4), SEEN[j + 2], any && !nodes.has(i))
+  // A name goes below its disc, with its center under the center of the node: a name that starts right of a node
+  // ends near the next node, and then it reads as the name of that node. The title of a node replaces its id.
+  for (let i = 0; i < G.ids.length; i++) {
+    if (nameAt(i, v) === NAME_OFF) continue
+    say(G.names[i], cx + (G.x[i] - v.x) * k, cy - (G.y[i] - v.y) * k + Math.max(6, G.radius[i] * k + 4) + LABEL_HALF, any && !nodes.has(i))
   }
   // The title of an edge between two nodes: its center is at the middle of the curve from rim to rim, the head
   // included, so the titles of a directed and an undirected edge of one group are at the same part of the way
   // between the two nodes, each on its own curve. The stroke, or the head on a short edge with a wide stroke, goes
   // through the middle of the text. The title of a loop goes outside the loop (below). A hidden edge (the flag of marks) has no curve: its title goes with the mark of its pair (below).
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
   const titles = G.titles, hide = marked?.hide
   for (let j = 0; j < titles.length; j++) {
     // [a, b, slot, n, room, loop, width, text, ci, directed, i]
