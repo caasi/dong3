@@ -719,7 +719,7 @@ test('the label pass leaves out only a title or a mark that cannot be on the scr
 function pageLabels() {
   const { html, consts } = pageSource()
   const line = re => re.exec(html)[0]
-  const names = ['endPx', 'gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar', 'edgeHidden', 'cub', 'cut', 'bendPad', 'markInto', 'rayHits', 'pushTick', 'marks', 'indexOf', 'litOf', 'say', 'anyLit', 'drawLabels', 'fillParts']
+  const names = ['endPx', 'gapPx', 'bendStepPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar', 'edgeHidden', 'cub', 'cut', 'bendPad', 'markInto', 'rayHits', 'pushTick', 'marks', 'indexOf', 'litOf', 'say', 'anyLit', 'roomOf', 'nameAt', 'drawLabels', 'fillParts']
   const fns = names.map(name => new RegExp(`^function ${name}\\([^)]*\\) \\{(?:.*\\}|\\n[\\s\\S]*?\\n\\})$`, 'm').exec(html)[0])
   return new Function(`${consts}
 const texts = [], halos = [], measured = [], buffers = new Map(), filled = new Map()
@@ -741,7 +741,6 @@ ${line(/^const sizeOf = .*$/m)}
 ${line(/^const CUT = .*$/m)}
 ${line(/^let marksMs.*$/m)}
 ${line(/^let lit = .*$/m)}
-${line(/^const SEEN = .*$/m)}
 ${fns.join('\n')}
 let cuts = 0
 const pageCut = cut
@@ -753,7 +752,7 @@ return {
     return { result, texts: [...texts], halos: [...halos], measured: [...measured], cuts, scale, buffers }
   },
   parts(picked) { sel = picked; fillParts(); return filled },
-  consts: { DIM, MARK, HALO, LABEL_HALF, LABELS, BEND, pointSize },
+  consts: { DIM, MARK, HALO, LABEL_PX, LABEL_HALF, CROWD, NAME_ROOM, NAME_REACH, BEND, pointSize },
 }`)()
 }
 const sameTexts = (got, exp, note) => {
@@ -763,7 +762,7 @@ const sameTexts = (got, exp, note) => {
 }
 
 test('the label pass draws each name, title and mark text of the screen at its place, and each mark goes to its own instance', () => {
-  const page = pageLabels(), { DIM, MARK, HALO, LABEL_HALF, LABELS, BEND } = page.consts
+  const page = pageLabels(), { DIM, MARK, HALO, LABEL_HALF, CROWD, NAME_ROOM, NAME_REACH, BEND } = page.consts
   const { loopFar } = pageFns(['endPx', 'loopReachPx', 'arrowPx', 'headPx', 'loopFar'])
   // A screen of 800 by 600 px at a zoom of 2, with its center at (30, -20). Each node is given by its place on the
   // screen; its radius of 5 units is 10 px.
@@ -798,14 +797,19 @@ test('the label pass draws each name, title and mark text of the screen at its p
   const hits = [...Array.from({ length: LINES }, (_, i) => ({ id: `line${i}`, a: 0, b: 1, slot: 0, n: 1, room: 0, loop: -1, ci: -1 })), ...edges]
   const G = {
     ids: nodes.map(n => n[0]), names: nodes.map(n => n[0]), x: nodes.map(n => v.x + (n[1] - 400) / v.k), y: nodes.map(n => v.y + (300 - n[2]) / v.k), radius: nodes.map(() => R),
-    colors: nodes.map(() => [1, 2, 3, 255]), curves: edges.length, curveColors: new Uint8Array(4 * edges.length), pairs,
+    centers: [v.x - 400 / v.k, v.y - 300 / v.k, v.x + 400 / v.k, v.y + 300 / v.k], colors: nodes.map(() => [1, 2, 3, 255]), curves: edges.length, curveColors: new Uint8Array(4 * edges.length), pairs,
     titles: edges.filter(e => e.title).map(e => [e.a, e.b, e.slot, e.n, e.room, e.loop, 0, e.title, e.ci, false, e.i]),
     hit: { id: hits.map(e => e.id), ci: hits.map(e => e.ci), ends: hits.map(e => [e.a, e.b]), shape: hits.map(e => [e.slot, e.room, e.n]), loops: hits.map(e => e.loop),
       width: hits.map(() => 0), directed: hits.map(() => false), spreads: hits.map(() => 0) },
   }
   const up = MARK / 2 + HALO + 2 + LABEL_HALF
+  const under = rim + 4 + LABEL_HALF
   const want = dim => [
-    ['a', 314, 300, dim.a], ['b', 514, 300, dim.rest], ['m', 414, 500, dim.rest], ['n', 424, 500, dim.rest], ['o', 214, 100, dim.rest], ['p', 214, 110, dim.rest],
+    ['a', 300, 300 + under, dim.a], ['b', 500, 300 + under, dim.rest],
+    // e, f, q, r and l are left of the screen by less than NAME_REACH.
+    ['e', -5, 200 + under, dim.rest], ['f', -5, 400 + under, dim.rest],
+    ['m', 400, 500 + under, dim.rest], ['n', 410, 500 + under, dim.rest], ['o', 200, 100 + under, dim.rest], ['p', 200, 110 + under, dim.rest],
+    ['q', -14, 100 + under, dim.rest], ['r', -14, 110 + under, dim.rest], ['l', -9 - far, 300 + under, dim.rest],
     ['AB', 400, 300, dim.a], ['CD', 100, 350, dim.rest],
     // e and f have equal rims, so the middle of the curve is at the middle of the line, as far from it as the bend:
     // 2 slots of BEND px and a room of 20 px. The other edge of the pair bends to the left.
@@ -817,7 +821,7 @@ test('the label pass draws each name, title and mark text of the screen at its p
     // o is above p: the mark is horizontal at (200, 105), and the text goes right, by half of its 60 px.
     ['HIDDEN', 200 + MARK / 2 + HALO + 2 + 30, 105, dim.rest],
     ['OUT', -14 + MARK / 2 + HALO + 2 + 15, 105, dim.rest],
-  ].map((t, i) => [...t, i < 6 ? 'start' : 'center'])
+  ].map(t => [...t, 'center'])
   const plain = page.draw(G, v, { nodes: [], edges: [] })
   assert.deepEqual(plain.result, { kind: 'drawn' })
   sameTexts(plain.texts, want({ a: 1, rest: 1 }), 'no selection')
@@ -835,12 +839,78 @@ test('the label pass draws each name, title and mark text of the screen at its p
   sameTexts(page.draw(G, v, { nodes: ['a'], edges: ['ab', 'mn2'] }).texts, want({ a: 1, rest: DIM }), 'a selection')
   // The marks of a selection: one instance for each mark with a selected edge.
   assert.deepEqual(page.parts({ nodes: [], edges: ['mn1', 'qr'] }).get('ticks'), [2, world('m', 'n', 'q', 'r'), [R, R, R, R], [9, 9, 9, 9, 7, 7, 7, 255]])
-  // The names show for LABELS nodes on the screen, and not for one more.
-  const crowd = n => ({ ...G, ids: Array.from({ length: n }, (_, i) => i), names: Array.from({ length: n }, (_, i) => `${i}`), x: Array(n).fill(v.x), y: Array(n).fill(v.y), radius: Array(n).fill(R), titles: [], pairs: [], curves: 0 })
-  const full = page.draw(crowd(LABELS), v, { nodes: [], edges: [] })
+  const most = CROWD * v.w * v.h / NAME_ROOM ** 2, mostBeside = CROWD * 2 * NAME_REACH * v.h / NAME_ROOM ** 2
+  assert.deepEqual([most, mostBeside], [144, 72])
+  const crowd = n => ({ ...G, ids: Array.from({ length: n }, (_, i) => i), names: Array.from({ length: n }, (_, i) => `${i}`), x: Array(n).fill(v.x), y: Array(n).fill(v.y), radius: Array(n).fill(R), centers: [v.x - 800, v.y - 600, v.x + 800, v.y + 600], titles: [], pairs: [], curves: 0 })
+  const full = page.draw(crowd(most), v, { nodes: [], edges: [] })
   assert.deepEqual(full.result, { kind: 'drawn' })
-  assert.deepEqual(full.texts, Array.from({ length: LABELS }, (_, i) => [`${i}`, 414, 300, 1, 'start']), 'each of the LABELS names')
-  assert.deepEqual(page.draw(crowd(LABELS + 1), v, { nodes: [], edges: [] }).result, { kind: 'tooMany' })
+  assert.deepEqual(full.texts, Array.from({ length: most }, (_, i) => [`${i}`, 400, 300 + under, 1, 'center']), 'each of the names')
+  assert.deepEqual(page.draw(crowd(most + 1), v, { nodes: [], edges: [] }).result, { kind: 'tooMany' })
+  // The count and the draw use one test. A node left of the screen by NAME_REACH or less has its name, and it counts
+  // for the limit of the two parts beside the screen, not for the limit of the screen: so a dense part just off the
+  // screen stops the texts, and the area beside a narrow screen does not let the screen hold more names. A node
+  // farther than NAME_REACH does not count and has no name, also when its name is long.
+  const beside = (on, off, px) => ({ ...crowd(on + off), names: Array(on + off).fill('n'.repeat(60)), x: Array.from({ length: on + off }, (_, i) => i < on ? v.x : v.x + (px - 400) / v.k) })
+  const near = page.draw(beside(most, mostBeside, -NAME_REACH), v, { nodes: [], edges: [] })
+  assert.deepEqual([near.result, near.texts.length], [{ kind: 'drawn' }, most + mostBeside], 'each part at its limit, the nodes beside the screen NAME_REACH left of it')
+  assert.deepEqual(page.draw(beside(0, mostBeside + 1, -5), v, { nodes: [], edges: [] }).result, { kind: 'tooMany' }, 'a dense part 5 px left of the screen, and no node on it')
+  assert.deepEqual(page.draw(beside(most + 1, 0, 0), v, { nodes: [], edges: [] }).result, { kind: 'tooMany' }, 'one node more than the limit of the screen, and no node beside it')
+  const sides = page.draw({ ...crowd(mostBeside), x: Array.from({ length: mostBeside }, (_, i) => v.x + ((i % 2 ? -5 : 805) - 400) / v.k) }, v, { nodes: [], edges: [] })
+  assert.deepEqual([sides.result, sides.texts.length], [{ kind: 'drawn' }, mostBeside], 'the two sides share one limit')
+  const past = page.draw(beside(most, 50, -NAME_REACH - 1), v, { nodes: [], edges: [] })
+  assert.deepEqual([past.result, past.texts.length], [{ kind: 'drawn' }, most], '50 nodes past NAME_REACH do not count and have no name')
+  const fromFar = page.draw({ ...G, centers: [v.x - 1, v.y - 1, v.x + 1, v.y + 1] }, v, { nodes: [], edges: [] })
+  assert.deepEqual([fromFar.result, fromFar.texts], [{ kind: 'tooMany' }, []])
+})
+
+test('a name shows while its node is at most NAME_REACH left or right of the screen, and while its text is not above or below it', () => {
+  const page = pageLabels(), { NAME_REACH, LABEL_HALF } = page.consts
+  const v = { x: 0, y: 0, k: 2, w: 800, h: 600, dpr: 1 }, R = 5, textTop = R * v.k + 4, half = NAME_REACH, drop = textTop + 2 * LABEL_HALF
+  const shown = (px, py) => {
+    const G = { ids: ['n'], names: ['abcd'], x: [(px - 400) / v.k], y: [(300 - py) / v.k], radius: [R], centers: [-1e4, -1e4, 1e4, 1e4], titles: [], pairs: [], curves: 0 }
+    return page.draw(G, v, { nodes: [], edges: [] }).texts.map(t => t.slice(0, 3))
+  }
+  const at = (px, py) => [['abcd', px, py + textTop + LABEL_HALF]]
+  for (const [px, py, why] of [[400, 300, 'on the screen'], [400, -drop + 1, 'above the screen, with the lower side of its text on it'], [-half, 300, 'NAME_REACH left of the screen'],
+    [800 + half, 300, 'NAME_REACH right of the screen'], [400, 600, 'at the lower side']]) assert.deepEqual(shown(px, py), at(px, py), `a node ${why}`)
+  for (const [px, py, why] of [[400, -drop - 1, 'above the screen by more than its text'], [-half - 1, 300, 'left of the screen by more than NAME_REACH'], [800 + half + 1, 300, 'right of the screen by more'],
+    [400, 601, 'below the screen: its name is below it']]) assert.deepEqual(shown(px, py), [], `a node ${why}`)
+})
+
+test('the names show only at a zoom where each node has a room of NAME_ROOM px on each side, at each place of the camera and in each window', () => {
+  const page = pageLabels(), { NAME_ROOM } = page.consts, none = { nodes: [], edges: [] }
+  // One node is at the center of the screen, and each other node is off the screen. At a zoom of 2, centers in a box of
+  // 300 by 200 units are 600 by 400 px: the room of a grid of 7 by 5 nodes that are NAME_ROOM (100 px) apart.
+  assert.equal(NAME_ROOM, 100)
+  const v = { x: 0, y: 0, k: 2, w: 800, h: 600, dpr: 1 }, box = [-150, -100, 150, 100], fit = 7 * 5
+  const graph = (n, centers) => ({ ids: Array.from({ length: n }, (_, i) => i), names: Array.from({ length: n }, (_, i) => `${i}`), x: Array.from({ length: n }, (_, i) => i ? 1e6 : 0),
+    y: Array(n).fill(0), radius: Array(n).fill(-1), centers, titles: [], pairs: [], curves: 0 })
+  const kind = (n, centers, cam = v) => page.draw(graph(n, centers), cam, none).result.kind
+  assert.equal(kind(fit, box), 'drawn', 'as many nodes as the box of the centers has room for')
+  assert.equal(kind(fit + 1, box), 'tooMany', 'one more node, though only one node is on the screen')
+  for (const [x, y] of [[100, 0], [0, -75], [5000, 5000]]) assert.equal(kind(fit + 1, box, { ...v, x, y }), 'tooMany', `the same after a pan to (${x}, ${y})`)
+  for (const [w, h] of [[390, 844], [2560, 1440]]) {
+    assert.equal(kind(fit, box, { ...v, w, h }), 'drawn', `the same in a window of ${w} by ${h}`)
+    assert.equal(kind(fit + 1, box, { ...v, w, h }), 'tooMany', `the same in a window of ${w} by ${h}`)
+  }
+  assert.equal(kind(fit + 1, box, { ...v, k: 2.05 }), 'drawn', 'a zoom in gives each node more room')
+  assert.equal(kind(2, box, { ...v, k: 0.01 }), 'tooMany', 'a view of two nodes from far')
+  // Nodes on one line: 5 nodes that are 100 px apart are on a line of 400 px.
+  assert.equal(kind(5, [0, -100, 0, 100]), 'drawn', 'a vertical line')
+  assert.equal(kind(6, [0, -100, 0, 100]), 'tooMany')
+  assert.equal(kind(5, [-100, 0, 100, 0]), 'drawn', 'a horizontal line')
+  assert.equal(kind(6, [-100, 0, 100, 0]), 'tooMany')
+  assert.equal(kind(1, [7, 7, 7, 7], { ...v, k: 0.001 }), 'drawn', 'one node shows its name at each zoom')
+  assert.equal(kind(2, [7, 7, 7, 7]), 'tooMany', 'two nodes at one point')
+  assert.equal(kind(0, [0, 0, 0, 0]), 'drawn', 'a view with no node')
+  // A grid of 60 by 60 nodes that are 101 units apart is larger than each window. The limit of the count grows with
+  // the window, so the room decides, at the center of the grid, at its side and at its corner.
+  const grid = { ids: [], names: [], x: [], y: [], radius: [], centers: [0, 0, 59 * 101, 59 * 101], titles: [], pairs: [], curves: 0 }
+  for (let i = 0; i < 3600; i++) { grid.ids.push(i); grid.names.push(`${i}`); grid.x.push(101 * (i % 60)); grid.y.push(101 * Math.floor(i / 60)); grid.radius.push(-1) }
+  for (const [w, h] of [[390, 844], [1280, 800], [2560, 1440], [3840, 2160]]) for (const [x, y] of [[2980, 2980], [5, 2980], [0, 0]]) {
+    assert.equal(page.draw(grid, { x, y, k: 1, w, h, dpr: 1 }, none).result.kind, 'drawn', `a window of ${w} by ${h} at (${x}, ${y})`)
+    assert.equal(page.draw(grid, { x, y, k: 0.98, w, h, dpr: 1 }, none).result.kind, 'tooMany', `the same from a little farther`)
+  }
 })
 
 test('the label pass and marks() give the same texts and marks as a plain form that makes arrays, on random views', () => {
@@ -888,7 +958,8 @@ test('the label pass and marks() give the same texts and marks as a plain form t
       }
       return from <= to
     }
-    for (let i = 0; i < G.ids.length; i++) { const [x, y] = screenOf(i); if (on(x, y)) say(G.names[i], x + Math.max(6, G.radius[i] * v.k + 4), y, nodes.has(i), 'start') }
+    const named = (i, x, y) => { const top = y + Math.max(6, G.radius[i] * v.k + 4); return x >= -C.NAME_REACH && x <= v.w + C.NAME_REACH && y <= v.h && top + 2 * C.LABEL_HALF >= 0 }
+    for (let i = 0; i < G.ids.length; i++) { const [x, y] = screenOf(i); if (named(i, x, y)) say(G.names[i], x, y + Math.max(6, G.radius[i] * v.k + 4) + C.LABEL_HALF, nodes.has(i), 'center') }
     for (const [a, b, slot, n, room, loop, width, text, ci, directed, i] of G.titles) {
       if (hide[ci]) continue
       const [ax, ay] = screenOf(a), [bx, by] = screenOf(b)
@@ -952,9 +1023,9 @@ test('the label pass and marks() give the same texts and marks as a plain form t
         ci++
       }
     }
-    const G = { ids: x.map((_, i) => `n${i}`), names: x.map((_, i) => `N${i}`), x, y, radius, titles, pairs: [...pairs.values()], curves: ci, hit: { id: ids } }
+    const G = { ids: x.map((_, i) => `n${i}`), names: x.map((_, i) => `N${i}`), x, y, radius, centers: [-1e9, -1e9, 1e9, 1e9], titles, pairs: [...pairs.values()], curves: ci, hit: { id: ids } }
     for (let frame = 0; frame < 4; frame++) {
-      const k = pick([0.05, 0.3, 1, 3, 10, 60]), c = Math.floor(rnd() * n), w = pick([100, 800]), h = pick([80, 600])
+      const k = pick([0.05, 0.3, 1, 3, 10, 60]), c = Math.floor(rnd() * n), w = pick([400, 800]), h = pick([300, 600])
       const dpr = pick([1, 2]), v = { x: x[c] + (rnd() - 0.5) * w * 1.3 / k, y: y[c] + (rnd() - 0.5) * h * 1.3 / k, k, w, h, dpr }
       const picked = pick([{ nodes: [], edges: [] }, { nodes: [], edges: [] }, { nodes: ['n0'], edges: [] }, { nodes: [], edges: ['e0'] }, { nodes: ['n0', 'n1'], edges: ['e0', 'e2', 'line1'] }])
       const got = page.draw(G, v, picked), exp = plain(G, v, picked), note = `round ${round}, frame ${frame}`

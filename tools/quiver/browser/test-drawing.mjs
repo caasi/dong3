@@ -62,7 +62,7 @@ test('a directed edge has the head of an arrow at its tgt end, as a line and as 
   })`)
   const { ctx, page } = await open(url.replace('/g/g/a?', '/g/arrows/main?'))
   assert.deepEqual(await page.evaluate(() => { const { lines, curves } = window.__quiver.G; return { lines, curves } }), { lines: 2, curves: 2 })
-  // Only the WebGL canvas: the names of the nodes are on another canvas, beside the left ends.
+  // Only the WebGL canvas: the names of the nodes are on another canvas.
   await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
   // How wide the drawing is near each end of each edge: the most pixels that are not the background in one column
   // of a box. The box starts 12 px off the center of the node, so the point of the node is not in it. A stroke is a
@@ -142,7 +142,8 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   // The four nodes of loops are at x = 0, 10, 20, 30 and y = 0: a box of 60 by 30 around them, 400 px wide.
   const shot = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: -15, y0: -15, x1: 45, y1: 15 }, px: 400 })`)
   const { path: file, view, ...rest } = shot
-  assert.deepEqual(rest, { kind: 'ok', width: 400, height: 200, box: { x0: -15, y0: -15, x1: 45, y1: 15 }, zoom: 400 / 60, names: { kind: 'drawn' }, marks: 0 })
+  // The names do not show: at this zoom the nodes are 67 px apart, and a name needs 100 px (NAME_ROOM).
+  assert.deepEqual(rest, { kind: 'ok', width: 400, height: 200, box: { x0: -15, y0: -15, x1: 45, y1: 15 }, zoom: 400 / 60, names: { kind: 'tooMany' }, marks: 0 })
   assert.ok(Number.isInteger(view) && view > 0, `the view of the page: ${view}`)
   // The picture: its size, no pixel with alpha, the background at a corner, and a drawing at each node and not between
   // the rows of the picture above and below the loops.
