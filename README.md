@@ -66,6 +66,20 @@ It has three tools:
 
 A page shows a view, not the whole graph. A view is a subgraph with positions in the coordinates of the graph, pinned to a version of the graph, and it never changes. The camera of a page looks at these coordinates. A view name points to a view, as a git branch points to a commit. A page of a name follows the name: when the agent moves the name, also from another session, the page draws the new view with WebGL2. A page of one view at its newest view follows the views that writes make from that view. An undo of the move moves the name back. You can pan and zoom, and select nodes and edges to read their properties, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
 
+The page has no buttons for the camera. You move it with a pointer or with the keyboard:
+
+| Input | What it does |
+|---|---|
+| Drag | Moves the view. |
+| Wheel, or two fingers on a touch screen | Changes the zoom at the pointer, or between the two fingers. |
+| Click on the minimap | Puts the center of the window at that point. |
+| Arrow keys | Move the view by 80 px. |
+| `+` or `=` | Zooms in by a factor of 1.25, at the center of the window. |
+| `-` | Zooms out by a factor of 0.8, at the center of the window. |
+| `Home` | Shows the whole view with a margin, as a new page does. |
+
+On a keyboard of a Mac laptop, which has no `Home` key, press `Fn` and the left arrow key.
+
 For example, ask the agent: "Import `nodes.csv` and `edges.csv` into a graph, make a view of the 50 nodes with the most edges, lay it out, and show it to me."
 
 quiver uses a local CA that you already have. Write `config.json` in the data folder of the plugin (`~/.claude/plugins/data/quiver-caasi-dong3/`):
