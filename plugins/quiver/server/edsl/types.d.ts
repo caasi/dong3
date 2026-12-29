@@ -47,7 +47,7 @@ type Color = string  // a hex color: #rgb, #rrggbb or #rrggbbaa
 type NodeLook = { id: string; radius?: number | None; color?: Color | None; title?: string | None }  // radius: in the units of the view
 type EdgeLook = { id: string; width?: number | None; color?: Color | None; title?: string | None }  // width: in the units of the view
 type SelectionRow = { session: string; view: number; page: 'open' | 'away'; nodes: string[]; edges: string[] }  // one browser tab: session is its id; each list of ids is sorted. away: the page has no open stream for the graph (in the background, closed, or at another graph), and view is its last view
-type Box = { x: number; y: number; width: number; height: number }  // a part of the plane of a view in world units, with x, y at its center: the shape of cam.viewport without zoom
+type Box = { x0: number; y0: number; x1: number; y1: number }  // a part of the plane of a view: two corners in world units, with x0 <= x1 and y0 <= y1. The union of two boxes is the min of each x0 and y0 and the max of each x1 and y1
 type Snapshot =
   | { kind: 'ok'; path: string; width: number; height: number; box: Box; zoom: number; view: number; names: { kind: 'drawn' } | { kind: 'tooMany' } | { kind: 'tooLarge' }; marks: number }  // path: a PNG file, kept until the session stops; zoom: px for each world unit in the picture; view: the view that the picture shows, the view of the place or the newest view of its name; names: whether the names of the nodes show (tooMany: more than 300 nodes in the box); marks: the pairs of nodes whose edges show as a mark at this zoom, in the whole view
   | { kind: 'noPage' }   // no open page of the place is at the view

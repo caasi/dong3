@@ -40,7 +40,7 @@ test('an edge whose look has only a color stays a plain line in that color: it h
   const at = await page.evaluate(([x, y]) => [-1, 0, 1].map(d => window.__quiver.pixel(x, y + d)), mid)
   assert.ok(at.some(red), `the line of e1 is red: ${JSON.stringify(at)}`)
   // At a zoom where each edge is shorter than 6 px, only the two curves hide and get a mark.
-  const far = await run(`return yield cam.snapshot('/g/colors/main', { box: { x: 0, y: 0, width: 8000, height: 8000 }, px: 400 })`)
+  const far = await run(`return yield cam.snapshot('/g/colors/main', { box: { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }, px: 400 })`)
   assert.equal(far.marks, 2, `a mark for e2 and for e3, none for e1: ${JSON.stringify(far)}`)
   // A click on the line of e1 selects it, and its lit part keeps the color of the look.
   await page.mouse.click(mid[0], mid[1])
@@ -140,9 +140,9 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   await sleep(500)
   const before = await page.screenshot()
   // The four nodes of loops are at x = 0, 10, 20, 30 and y = 0: a box of 60 by 30 around them, 400 px wide.
-  const shot = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 15, y: 0, width: 60, height: 30 }, px: 400 })`)
+  const shot = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: -15, y0: -15, x1: 45, y1: 15 }, px: 400 })`)
   const { path: file, view, ...rest } = shot
-  assert.deepEqual(rest, { kind: 'ok', width: 400, height: 200, box: { x: 15, y: 0, width: 60, height: 30 }, zoom: 400 / 60, names: { kind: 'drawn' }, marks: 0 })
+  assert.deepEqual(rest, { kind: 'ok', width: 400, height: 200, box: { x0: -15, y0: -15, x1: 45, y1: 15 }, zoom: 400 / 60, names: { kind: 'drawn' }, marks: 0 })
   assert.ok(Number.isInteger(view) && view > 0, `the view of the page: ${view}`)
   // The picture: its size, no pixel with alpha, the background at a corner, and a drawing at each node and not between
   // the rows of the picture above and below the loops.
@@ -166,10 +166,10 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   const whole = await run(`return yield cam.snapshot('/g/loops/main')`)
   const win = await page.evaluate(() => [innerWidth, innerHeight, window.__quiver.cam.x, window.__quiver.cam.y, window.__quiver.cam.k])
   assert.ok(whole.kind === 'ok' && whole.width === 600 && Math.abs(whole.height - 600 * win[1] / win[0]) <= 0.5, `the picture of the viewport: ${JSON.stringify(whole)} in the window ${win}`)
-  assert.deepEqual(whole.box, { x: win[2], y: win[3], width: win[0] / win[4], height: win[1] / win[4] }, `the box of the viewport: ${JSON.stringify(whole.box)} in the window ${win}`)
+  assert.deepEqual(whole.box, { x0: win[2] - win[0] / win[4] / 2, y0: win[3] - win[1] / win[4] / 2, x1: win[2] + win[0] / win[4] / 2, y1: win[3] + win[1] / win[4] / 2 }, `the box of the viewport: ${JSON.stringify(whole.box)} in the window ${win}`)
   // A write and a picture in one run: the page gets the at of the commit before the request, and answers after it has drawn the new view.
   // So the picture is the one that a later run gets, and not the picture of the view before the write.
-  const far = `cam.snapshot('/g/loops/main', { box: { x: 0, y: 30, width: 40, height: 100 }, px: 400 })`
+  const far = `cam.snapshot('/g/loops/main', { box: { x0: -20, y0: -20, x1: 20, y1: 80 }, px: 400 })`
   const old = await run(`return yield ${far}`)
   const wrote = await run(`const id = yield* task('move', function* () { return yield view.place('/g/loops/main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
   assert.equal(wrote.shot.view, wrote.id, `the picture is of the view that the run made: ${JSON.stringify(wrote)}`)
@@ -192,8 +192,8 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   await run(`yield* task('edge', function* () { yield g.addEdges('/g/loops', [{ id: 'e12', src: 'n1', tgt: 'n2' }, { id: 'e21', src: 'n2', tgt: 'n1' }]); yield view.refresh('/g/loops/main') })`)
   await sleep(800)
   const marksBefore = await page.screenshot()
-  const small = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 0, y: 0, width: 8000, height: 8000 }, px: 400 })`)
-  const near = await run(`return yield cam.snapshot('/g/loops/main', { box: { x: 15, y: 0, width: 20, height: 20 }, px: 400 })`)
+  const small = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }, px: 400 })`)
+  const near = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: 5, y0: -10, x1: 25, y1: 10 }, px: 400 })`)
   assert.deepEqual([small.marks, near.marks], [1, 0], `a mark at zoom 0.05 and none at zoom 20: ${JSON.stringify([small, near])}`)
   await sleep(300)
   assert.ok(marksBefore.equals(await page.screenshot()), 'the window shows the same pixels after a picture that has a mark')

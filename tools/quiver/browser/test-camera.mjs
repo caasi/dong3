@@ -7,9 +7,13 @@ import { closed } from './harness.mjs'
 import { nav, segIs } from './nav.mjs'
 
 // The server, the browser and the graphs of this file: before makes them, and each test reads them.
-let DATA, run, newPage, A, B, url, open, refresh
+let DATA, run, newPage, A, B, url, open, refresh, withRef
 before(async () => {
-  ;({ DATA, run, newPage, A, B, url, open, refresh } = await nav())
+  ;({ DATA, run, newPage, A, B, url, open, refresh, withRef } = await nav())
+  await run(`yield* task('wide', function* () {
+    yield* view.show('/g/g/wide', [{ id: 'n1', radius: 3 }, 'n2', 'n3'])
+    yield* view.place('/g/g/wide', [['n1', -200, -50], ['n2', 200, 0], ['n3', 0, 80]])
+  })`)
 })
 after(end)
 
@@ -25,6 +29,52 @@ test('the flies of one run play one after another, each in its ms, so the camera
   const t = await page.evaluate(() => window.__track)
   const first = t.findIndex(p => near(p, 100, 0)), second = t.findIndex(p => near(p, -100, 0))
   assert.ok(first >= 0 && second > first, `the camera reached (100, 0), then (-100, 0): ${first}, ${second}`)
+  await closed(ctx)
+})
+
+const camOf = page => page.evaluate(() => ({ ...window.__quiver.cam }))
+const camIs = (page, c) => page.waitForFunction(w => { const c = window.__quiver.cam; return Math.abs(c.x - w.x) < 1e-6 && Math.abs(c.y - w.y) < 1e-6 && Math.abs(c.k / w.k - 1) < 1e-6 }, c, { timeout: 8000 })
+test('a fly to a box: each page fits the box in its own window, with no margin', async () => {
+  const desk = await open(), phone = await open()
+  await desk.page.setViewportSize({ width: 1000, height: 600 })
+  await phone.page.setViewportSize({ width: 390, height: 844 })
+  assert.deepEqual(await run(`return yield cam.fly('/g/g/a', { box: { x0: -50, y0: -30, x1: 150, y1: 70 }, ms: 200 })`), { pages: 2 })
+  await camIs(desk.page, { x: 50, y: 20, k: 5 })
+  await camIs(phone.page, { x: 50, y: 20, k: 1.95 })
+  await until('the viewport after the fly', async () => { const v = await run(`return yield cam.viewport('/g/g/a')`); return v.tag === 'some' && v.value.x === 50 && [5, 1.95].some(k => Math.abs(v.value.zoom - k) < 1e-9) })
+  await run(`yield cam.fly('/g/g/a', { box: { x0: 5, y0: 0, x1: 5, y1: 0 }, ms: 0 })`)
+  await camIs(desk.page, { x: 5, y: 0, k: 30 })
+  await camIs(phone.page, { x: 5, y: 0, k: 19.5 })
+  await closed(desk.ctx); await closed(phone.ctx)
+})
+
+test('a fly to the box of view.bounds, made larger by 1 / 0.9, gives the camera of the Home key', async () => {
+  const { ctx, page } = await open(withRef('wide'))
+  await page.setViewportSize({ width: 900, height: 700 })
+  await page.keyboard.press('Home')
+  const home = await camOf(page)
+  assert.ok(Math.abs(home.x + 1.5) < 1e-4 && Math.abs(home.y - 13.5) < 1e-4 && Math.abs(home.k - 0.9 * 900 / 403) < 1e-4, JSON.stringify(home))
+  await run(`yield cam.fly('/g/g/wide', { x: 999, y: 999, zoom: 3, ms: 0 })`)
+  await camIs(page, { x: 999, y: 999, k: 3 })
+  const box = await run(`const b = (yield view.bounds('/g/g/wide')).value, cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, w = (b.x1 - b.x0) / 0.9, h = (b.y1 - b.y0) / 0.9
+    const box = { x0: cx - w / 2, y0: cy - h / 2, x1: cx + w / 2, y1: cy + h / 2 }
+    yield cam.fly('/g/g/wide', { box, ms: 300 })
+    return b`)
+  assert.deepEqual(box, { x0: -203, y0: -53, x1: 200, y1: 80 }, 'view.bounds: the bounds of the page')
+  await camIs(page, home)
+  await closed(ctx)
+})
+
+test('a fly to a box in a hidden tab jumps to the camera that fits the box', async () => {
+  const { ctx, page } = await open()
+  await page.setViewportSize({ width: 800, height: 600 })
+  await page.evaluate(() => {
+    window.requestAnimationFrame = () => 0
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await run(`yield cam.fly('/g/g/a', { x: 999, y: 999, zoom: 3 }); yield cam.fly('/g/g/a', { box: { x0: 0, y0: 0, x1: 400, y1: 100 }, ms: 5000 })`)
+  await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x - 200) < 1e-6 && Math.abs(c.y - 50) < 1e-6 && Math.abs(c.k - 2) < 1e-6 }, null, { timeout: 1500, polling: 100 })
   await closed(ctx)
 })
 

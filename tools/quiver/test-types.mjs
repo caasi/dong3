@@ -189,6 +189,16 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   yield* cam.fly('/g/G/main', { node: 'a' })
   // @ts-expect-error a node and a point together: the op refuses it, so the type does too
   yield* cam.fly('/g/G/main', { node: 'a', zoom: 1, x: 1, y: 2 })
+  const bx = yield* view.bounds('/g/G/main', { ids: ['a'] })
+  if (bx.tag === 'some') { yield* cam.fly('/g/G/main', { box: bx.value }); yield* cam.fly('/g/G/main', { box: bx.value, ms: 0 }); yield* cam.snapshot('/g/G/main', { box: bx.value }) }
+  // @ts-expect-error view.bounds gives an Option: read the box after a check of the tag
+  yield* cam.fly('/g/G/main', { box: bx })
+  // @ts-expect-error a box target has no zoom: each page fits the box in its own window
+  yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 })
+  // @ts-expect-error a box and a node together
+  yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a', zoom: 1 })
+  // @ts-expect-error the box of 0.18, with a center
+  yield* cam.snapshot('/g/G/main', { box: { x: 0, y: 0, width: 1, height: 1 } })
   // @ts-expect-error a view is a path that starts with /g/
   yield* cam.go('G', '/g/G/main')
   const vw: ViewId = yield* view.make('/g/G')

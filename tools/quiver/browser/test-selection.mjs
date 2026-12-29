@@ -198,7 +198,7 @@ test('a large disc takes a click in its whole size, a snapshot has no selection,
   await clickAt(page, 0, -64)
   assert.deepEqual(await selOf(page), none, '4 px outside the disc')
   await page.unroute('**/node?*')
-  const shot = async () => fs.readFileSync((await run(`return yield cam.snapshot('/g/big/main', { box: { x: 0, y: 0, width: 400, height: 300 }, px: 400 })`)).path)
+  const shot = async () => fs.readFileSync((await run(`return yield cam.snapshot('/g/big/main', { box: { x0: -200, y0: -150, x1: 200, y1: 150 }, px: 400 })`)).path)
   const plain = await shot()
   await clickAt(page, 0, 0)
   await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))

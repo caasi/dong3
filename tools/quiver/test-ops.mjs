@@ -18,8 +18,8 @@ const { DatabaseSync } = await import('node:sqlite')
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
-  const cam = { open: 0, pages: () => [], fly: () => ({ pages: 0 }), go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none,
-    snapshot: async (p, o = {}) => cam.open ? { kind: 'ok', path: '/tmp/x.png', width: o.px ?? 600, height: 300, box: o.box ?? { x: 0, y: 0, width: 2, height: 1 }, zoom: 300, view: 1, names: { kind: 'drawn' }, marks: 0 } : { kind: 'noPage' } }
+  const cam = { open: 0, pages: () => [], fly: (p, target) => { cam.flew = target; return { pages: 0 } }, go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none,
+    snapshot: async (p, o = {}) => cam.open ? { kind: 'ok', path: '/tmp/x.png', width: o.px ?? 600, height: 300, box: o.box ?? { x0: -1, y0: -0.5, x1: 1, y1: 0.5 }, zoom: 300, view: 1, names: { kind: 'drawn' }, marks: 0 } : { kind: 'noPage' } }
   cam.selection = () => [{ session: 's', view: 1, nodes: ['a'], edges: [] }]
   cam.select = (p, sel) => { cam.selected = sel; return [{ session: 's', view: 1, ...sel }] }
   const ops = makeOps(s, cam)
@@ -794,6 +794,38 @@ test('a prop patch is {set, remove}', () => {
   done()
 })
 
+test('view.bounds gives the box of the placed nodes of a view, with each disc whole, or none', () => {
+  const { s, ops, cam, done } = fresh()
+  const many = Array.from({ length: 1200 }, (_, i) => `m${String(i).padStart(4, '0')}`)
+  s.task('g', () => {
+    ops['g.addGraph']('/g/G')
+    ops['g.addNodes']('/g/G', [...['a', 'b', 'c', 'free'], ...many].map(id => ({ id })))
+    ops['view.show']('/g/G/main', [{ id: 'a', radius: 3 }, 'b', { id: 'c', radius: none }, 'free'])
+    ops['view.place']('/g/G/main', [['a', 10, 20], ['b', -5, 40], ['c', 0, 0]])
+    ops['view.show']('/g/G/loose', ['free', 'a'])
+    ops['view.show']('/g/G/many', many)
+    ops['view.place']('/g/G/many', many.map((id, i) => [id, i, -i]))
+  })
+  const all = ops['view.bounds']('/g/G/main')
+  assert.deepEqual(all, some({ x0: -5, y0: 0, x1: 13, y1: 40 }), 'the disc of a is whole, and free has no position')
+  assert.deepEqual(ops['view.bounds'](`/g/G/main/:${s.viewOf('G', 'main')}`), all, 'the path of a view id reads that view')
+  assert.deepEqual(ops['view.bounds']('/g/G/main', { ids: ['a'] }), some({ x0: 7, y0: 17, x1: 13, y1: 23 }))
+  assert.deepEqual(ops['view.bounds']('/g/G/main', { ids: ['b'] }), some({ x0: -5, y0: 40, x1: -5, y1: 40 }), 'one point: a box with no area')
+  assert.deepEqual(ops['view.bounds']('/g/G/main', { ids: ['b', 'c', 'nope', 'free', 'b'] }), some({ x0: -5, y0: 0, x1: 0, y1: 40 }), 'an id that the view does not have and a node with no position are not in the box')
+  for (const [o, why] of [[{ ids: [] }, 'no id'], [{ ids: ['nope'] }, 'an id that the view does not have'], [{ ids: ['free'] }, 'a node with no position']]) assert.deepEqual(ops['view.bounds']('/g/G/main', o), none, why)
+  assert.deepEqual(ops['view.bounds']('/g/G/loose'), none, 'a view with no placed node')
+  assert.deepEqual(ops['view.bounds']('/g/G/many'), some({ x0: 0, y0: -1199, x1: 1199, y1: 0 }), 'more rows than a paged read gives')
+  assert.throws(() => ops['view.bounds']('/g/G/nope'), /no view named nope in graph G/)
+  const join = (p, q) => p.tag === 'none' ? q : q.tag === 'none' ? p : some({ x0: Math.min(p.value.x0, q.value.x0), y0: Math.min(p.value.y0, q.value.y0), x1: Math.max(p.value.x1, q.value.x1), y1: Math.max(p.value.y1, q.value.y1) })
+  const parts = [['a'], ['free'], ['b', 'c'], []].map(ids => ops['view.bounds']('/g/G/main', { ids }))
+  assert.deepEqual(parts.reduce(join, none), all, 'the boxes of the parts join to the box of the whole')
+  ops['cam.fly']('/g/G/main', { box: all.value, ms: 0 })
+  assert.deepEqual(cam.flew, { box: all.value, ms: 0 })
+  ops['cam.fly']('/g/G/main', { box: ops['view.bounds']('/g/G/main', { ids: ['b'] }).value })
+  assert.deepEqual(cam.flew, { box: { x0: -5, y0: 40, x1: -5, y1: 40 } }, 'cam.fly takes a box with no area')
+  done()
+})
+
 test('cam.viewport is some viewport, or none when no page shows the graph', () => {
   const { ops, cam, done } = fresh()
   assert.deepEqual(ops['cam.viewport']('/g/G/main'), none)
@@ -838,7 +870,7 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', '/g/G', ['x']); await call('g.addNodes', '/g/G', [{ id: 'z' }]); await call('g.removeNodes', '/g/G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', '/h/h'], ['g.graphs'], ['g.homs'], ['g.mapOf', '/h/h'], ['g.count', '/g/G'], ['g.nodes', '/g/G'], ['g.edges', '/g/G'], ['g.neighbors', '/g/G', 'a'], ['g.darts', '/g/G'],
-    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.selection', '/g/G/main'], ['cam.select', '/g/G/main', { nodes: ['a'] }],
+    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.bounds', '/g/G/main'], ['view.bounds', '/g/G/main', { ids: [] }], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.selection', '/g/G/main'], ['cam.select', '/g/G/main', { nodes: ['a'] }],
     ['g.undo', '/g/G'], ['g.history', '/g/G'], ['g.history', '/h/h'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', '/g/G/main')
@@ -1055,6 +1087,16 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['cam.fly']('/g/G/main', { node: 'a', zoom: 1, x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node, zoom or ms$/],
     [() => ops['cam.fly']('/g/G/main', { x: 1, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
     [() => ops['cam.fly']('/g/G/main', { node: 'a' }), /^Error: argument 2 of cam\.fly at \.zoom is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.zoom is not a key of it: use box or ms$/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a' }), /^Error: argument 2 of cam\.fly at \.node is not a key of it: use box or ms$/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: 0, x1: 1 } }), /^Error: argument 2 of cam\.fly at \.box\.y1 is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: 2, y0: 0, x1: 1, y1: 1 } }), /^Error: argument 2 of cam\.fly at \.box must be a box \{x0, y0, x1, y1\} of finite numbers with x0 <= x1 and y0 <= y1$/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: NaN, x1: 1, y1: 1 } }), /at \.box must be a box/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: -1e308, y0: 0, x1: 1e308, y1: 1 } }), /at \.box must be a box/],
+    [() => ops['cam.fly']('/g/G/main', { box: { x0: 1e308, y0: 0, x1: 1.1e308, y1: 1 } }), /at \.box must be a box/],
+    [() => ops['cam.snapshot']('/g/G/main', { box: { x0: 0, y0: -1.1e308, x1: 1, y1: -1e308 } }), /at \.box must be a box/],
+    [() => ops['cam.snapshot']('/g/G/main', { box: { x: 0, y: 0, width: 1, height: 1 } }), /^Error: argument 2 of cam\.snapshot at \.box\.x is not a key of it: use x0, y0, x1 or y1$/],
+    [() => ops['view.bounds']('/g/G/main', { ids: 'a' }), /^Error: argument 2 of view\.bounds at \.ids must be a list$/],
     [() => ops['view.place']('/g/G/:1', [['a', 1]]), /at \[0\] must be a list of 3$/],
     [() => ops['cam.go']('/g/G/main'), /^Error: argument 2 of cam\.go is missing: it must be the path of a view: a string such as \/g\/<graph>\/<name>$/],
     [() => ops['cam.go'](true, '/g/G/main'), /^Error: argument 1 of cam\.go must be the path of a view: a string such as \/g\/<graph>\/<name>$/],

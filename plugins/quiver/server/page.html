@@ -852,11 +852,15 @@ const cam = { x: 0, y: 0, k: 1 }
 // gets the zoom of a small layout, not a zoom that takes many wheel steps to undo.
 const MIN_SPAN = 20
 let flying = null
-function fitView() {
-  const [x0, y0, x1, y1] = G.bounds
-  cam.x = (x0 + x1) / 2; cam.y = (y0 + y1) / 2
-  cam.k = 0.9 * Math.min(innerWidth / Math.max(x1 - x0, MIN_SPAN), innerHeight / Math.max(y1 - y0, MIN_SPAN))
+function fitTo(b, w, h) {
+  return { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, k: Math.min(w / Math.max(b.x1 - b.x0, MIN_SPAN), h / Math.max(b.y1 - b.y0, MIN_SPAN)) }
 }
+const FIT_MARGIN = 0.1
+function homeCam(bounds, w, h) {
+  const c = fitTo({ x0: bounds[0], y0: bounds[1], x1: bounds[2], y1: bounds[3] }, w, h)
+  return { x: c.x, y: c.y, k: (1 - FIT_MARGIN) * c.k }
+}
+function fitView() { Object.assign(cam, homeCam(G.bounds, innerWidth, innerHeight)) }
 const toWorld = (sx, sy) => [cam.x + (sx - innerWidth / 2) / cam.k, cam.y - (sy - innerHeight / 2) / cam.k]
 const toScreen = (wx, wy) => [innerWidth / 2 + (wx - cam.x) * cam.k, innerHeight / 2 - (wy - cam.y) * cam.k]
 // The flies of the agent play one after another, in the order that they came, so a run can show a path with the camera. An act of
@@ -1490,16 +1494,16 @@ function drawLabels(v, picked) {
   return { kind: 'drawn' }
 }
 
-// --- cam.snapshot: a picture of a box of the view, for the agent (#193). box: { x, y, width, height } in world units,
-// with x, y at its center, as the viewport that the page posts; null is that viewport. px: the longer side of the
+// --- cam.snapshot: a picture of a box of the view, for the agent (#193). px: the longer side of the
 // picture. The picture is a draw for its own camera and screen: the zoom is that of a window of px that shows the
 // box, so the names, the marks and the sizes in px are those of that zoom, not of the window of the human.
 // The draw of the picture, the copy of the two canvases and the draw of the window again are in one task, so the
 // browser shows no frame between them and the human sees no change.
 function snapshot(box, px) {
-  const b = box ?? { x: cam.x, y: cam.y, width: innerWidth / cam.k, height: innerHeight / cam.k }
-  const k = px / Math.max(b.width, b.height), w = Math.max(1, Math.round(b.width * k)), h = Math.max(1, Math.round(b.height * k))
-  const drew = paint({ x: b.x, y: b.y, k, w, h, dpr: 1 }, true, { nodes: [], edges: [] })
+  const b = box ?? { x0: cam.x - innerWidth / cam.k / 2, y0: cam.y - innerHeight / cam.k / 2, x1: cam.x + innerWidth / cam.k / 2, y1: cam.y + innerHeight / cam.k / 2 }
+  // The server computes the same size (quiver.mjs, shotSize), and refuses a picture of another size.
+  const bw = b.x1 - b.x0, bh = b.y1 - b.y0, k = px / Math.max(bw, bh), w = Math.max(1, Math.round(bw * k)), h = Math.max(1, Math.round(bh * k))
+  const drew = paint({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, k, w, h, dpr: 1 }, true, { nodes: [], edges: [] })
   const shot = document.createElement('canvas'), s = shot.getContext('2d')
   shot.width = w; shot.height = h
   // A stroke with alpha leaves alpha in the GL canvas: the background goes under it, as the page has it.
@@ -1735,7 +1739,7 @@ function flyTo(ev) {
 function nextFly() {
   while (!flying && queue.length && drawnAt) {
     const { ev, place } = queue[0]
-    let to = ev
+    let target
     if (ev.node != null) {
       const at = segOf(here()) === segOf(place)
       // Only show() sets drawnAt, and it calls nextFly at its end: each change of the URL (an at, Back) starts a show().
@@ -1743,9 +1747,12 @@ function nextFly() {
       const i = at ? G.ids.indexOf(ev.node) : -1
       queue.shift()
       if (i < 0) continue
-      to = { x: G.x[i], y: G.y[i] }
-    } else queue.shift()
-    const target = { x: to.x, y: to.y, k: ev.zoom }, ms = document.hidden ? 0 : ev.ms ?? 700
+      target = { x: G.x[i], y: G.y[i], k: ev.zoom }
+    } else {
+      queue.shift()
+      target = ev.box != null ? fitTo(ev.box, innerWidth, innerHeight) : { x: ev.x, y: ev.y, k: ev.zoom }
+    }
+    const ms = document.hidden ? 0 : ev.ms ?? 700
     if (ms > 0) { flying = { t0: performance.now(), ms, from: { ...cam }, to: target }; dirty() }
     else { cam.x = target.x; cam.y = target.y; cam.k = target.k; moved(); dirty() }
   }

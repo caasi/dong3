@@ -22,7 +22,7 @@ import { spawn } from 'node:child_process'
 import { openStore } from './store.mjs'
 import { runCode } from './runtime.mjs'
 import { INSTRUCTIONS, NAMESPACE_LIST, NAMESPACES, REFERENCE_DESCRIPTION, RUN_DESCRIPTION, TOPICS } from './reference.mjs'
-import { makeOps, some, none, placeOut, pathOf, parseSelection, SELECTION_BYTES } from './ops.mjs'
+import { makeOps, some, none, placeOut, pathOf, parseSelection, isBox, SELECTION_BYTES } from './ops.mjs'
 import { compileTs } from './typecheck.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -616,12 +616,17 @@ const tabsAt = p => [...selected(p), ...awayOf(p.graph).filter(isAt(p))]
 // With {node}, each page looks up the node in its own view: the pages of a place can show different views.
 function fly(p, target = {}) {
   const hit = selected(p)
-  const { node, x, y, zoom, ms } = target
-  if (node != null ? typeof node !== 'string' : !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('cam.fly needs {node} or {x, y}')
-  // The page interpolates the zoom on a log scale: 0 or less leaves it with no view.
-  if (!(Number.isFinite(zoom) && zoom > 0)) throw new Error('cam.fly: zoom must be a number above 0')
+  const { node, x, y, zoom, ms, box } = target
+  let to
+  if (box != null) to = { box }
+  else {
+    if (node != null ? typeof node !== 'string' : !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('cam.fly needs {node}, {x, y} or {box}')
+    // The page interpolates the zoom on a log scale: 0 or less leaves it with no view.
+    if (!(Number.isFinite(zoom) && zoom > 0)) throw new Error('cam.fly: zoom must be a number above 0')
+    to = { ...(node != null ? { node } : { x, y }), zoom }
+  }
   // ms: the time of the fly on the page (the shape refuses a number below 0). The page plays the flies one after another.
-  const event = { kind: 'fly', ...(node != null ? { node } : { x, y }), zoom, ms: ms ?? null }
+  const event = { kind: 'fly', ...to, ms: ms ?? null }
   for (const st of hit) st.res.write(`data: ${JSON.stringify(event)}\n\n`)
   return { pages: hit.length }
 }
@@ -673,7 +678,10 @@ const ASK_MS = 5000
 const SHOT_PX = 600, SHOT_MIN = 16, SHOT_MAX = 2000, ANSWER_MAX = 24 << 20
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const PNG_END = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
-const isBox = b => b !== null && typeof b === 'object' && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(b[k])) && b.width > 0 && b.height > 0
+const SHOT_BOX = 'box must be {x0, y0, x1, y1} with x0 < x1 and y0 < y1'
+const hasArea = b => isBox(b) && b.x0 < b.x1 && b.y0 < b.y1
+// The page computes the same size (page.html, snapshot): parseShot refuses a picture of another size.
+const shotSize = (b, px) => { const bw = b.x1 - b.x0, bh = b.y1 - b.y0, zoom = px / Math.max(bw, bh); return { zoom, w: Math.max(1, Math.round(bw * zoom)), h: Math.max(1, Math.round(bh * zoom)) } }
 // The answer of the page is input from outside: this gives the record of a picture, or the reason why it is not one.
 // The page gives the PNG, the box that it drew when the request has none (its viewport), and what it drew of the names
 // and the marks. The view, the zoom and a box of the request come from the server. The PNG is not decoded: the page
@@ -687,11 +695,9 @@ function parseShot(b, { px, box: asks }) {
   // comes from IHDR, not from the page.
   if (png.length < 24 + PNG_END.length || !png.subarray(0, 8).equals(PNG_MAGIC) || png.toString('latin1', 12, 16) !== 'IHDR' || !png.subarray(-PNG_END.length).equals(PNG_END)) return bad('the field png must be a PNG file in base64')
   const width = png.readUInt32BE(16), height = png.readUInt32BE(20)
-  if (!isBox(b.box)) return bad('the field box must be {x, y, width, height} with a width and a height above 0')
-  const box = asks ?? { x: b.box.x, y: b.box.y, width: b.box.width, height: b.box.height }
-  // The zoom of the result is px for the longer side of the box: the picture must have the size of the box at that
-  // zoom, as the page rounds it (page.html, snapshot).
-  const zoom = px / Math.max(box.width, box.height), w = Math.max(1, Math.round(box.width * zoom)), h = Math.max(1, Math.round(box.height * zoom))
+  if (!hasArea(b.box)) return bad(`the field ${SHOT_BOX}`)
+  const box = asks ?? { x0: b.box.x0, y0: b.box.y0, x1: b.box.x1, y1: b.box.y1 }
+  const { zoom, w, h } = shotSize(box, px)
   if (!side(width) || !side(height) || width !== w || height !== h) return bad(`the picture must be ${w} by ${h} px`)
   if (!Number.isInteger(b.marks) || b.marks < 0) return bad('the field marks must be an integer from 0')
   if (!['drawn', 'tooMany', 'tooLarge'].includes(b.names?.kind)) return bad('the field names must be {kind: "drawn"}, {kind: "tooMany"} or {kind: "tooLarge"}')
@@ -704,8 +710,7 @@ function parseShot(b, { px, box: asks }) {
 async function snapshot(p, o = {}, until = Infinity) {
   const { box = null, px = SHOT_PX } = o
   if (!(Number.isInteger(px) && px >= SHOT_MIN && px <= SHOT_MAX)) throw new Error(`cam.snapshot: px must be an integer from ${SHOT_MIN} to ${SHOT_MAX}`)
-  // A box so small that its zoom is not a finite number has no picture.
-  if (box !== null && !(isBox(box) && Number.isFinite(px / Math.max(box.width, box.height)))) throw new Error('cam.snapshot: box must be {x, y, width, height} with a width and a height above 0')
+  if (box !== null && !(hasArea(box) && Number.isFinite(shotSize(box, px).zoom))) throw new Error(`cam.snapshot: ${SHOT_BOX}`)
   // Each commit of the run sent its at before this request (committed: notify), so a page that follows the name is at
   // the newest view here, and it answers when it has drawn it (page.html, answer).
   const view = p.view ?? reader().viewOf(p.graph, p.name)

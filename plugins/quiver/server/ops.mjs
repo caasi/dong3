@@ -574,9 +574,16 @@ const undirected = obj({ id: str, ends: tuple(str, str), 'label?': str, 'props?'
 const newEdge = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'ends') ? undirected : directed)(v, p) === undefined),
   { ts: unionTs([directed, undirected]) })
 const ends = { path: str, 'id?': str, 'label?': str, 'ragged?': bool }
-const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: num, y: num, zoom: num, 'ms?': size })
-const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
-  { ts: unionTs([toNode, toPoint]) })
+// The page computes a side (x1 - x0) and a center ((x0 + x1) / 2) of a box. One that is not a finite number
+// (1e308 - -1e308, 1e308 + 1e308) gives a camera that leaves the page with no view.
+const finite = (a, b) => Number.isFinite(b - a) && Number.isFinite(a + b)
+export const isBox = b => isPlain(b) && ['x0', 'y0', 'x1', 'y1'].every(k => Number.isFinite(b[k])) && b.x0 <= b.x1 && b.y0 <= b.y1 && finite(b.x0, b.x1) && finite(b.y0, b.y1)
+const corners = obj({ x0: num, y0: num, x1: num, y1: num })
+const box = Object.assign((v, p) => { corners(v, p); if (!isBox(v)) throw new Bad(p, box.want) },
+  { want: 'must be a box {x0, y0, x1, y1} of finite numbers with x0 <= x1 and y0 <= y1', fields: corners.fields })
+const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: num, y: num, zoom: num, 'ms?': size }), toBox = obj({ box, 'ms?': size })
+const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'box') ? toBox : Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
+  { ts: unionTs([toNode, toPoint, toBox]) })
 export const SHAPES = {
   'g.addGraph': [['graph', graphAt]],
   'g.graphs': [],
@@ -615,6 +622,7 @@ export const SHAPES = {
   'view.nodes': [['at', viewAt], ['o?', obj(page)]],
   'view.nodeLooks': [['at', viewAt], ['o?', obj(page)]],
   'view.edgeLooks': [['at', viewAt], ['o?', obj(page)]],
+  'view.bounds': [['at', viewAt], ['o?', obj({ 'ids?': listOf(str) })]],
   'view.pages': [['graph', graphAt]],
   'io.readCsv': [['path', str], ['o?', obj({ ...page, 'ragged?': bool })]],
   'io.importCsv': [['graph', graphAt], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'undirected?': bool, 'ragged?': bool }) })]],
@@ -623,7 +631,7 @@ export const SHAPES = {
   'cam.viewport': [['at', viewAt]],
   'cam.selection': [['at', viewAt]],
   'cam.select': [['at', viewAt], ['o', obj({ 'nodes?': listOf(str), 'edges?': listOf(str) })]],
-  'cam.snapshot': [['at', viewAt], ['o?', obj({ 'box?': obj({ x: num, y: num, width: num, height: num }), 'px?': num })]],
+  'cam.snapshot': [['at', viewAt], ['o?', obj({ 'box?': box, 'px?': num })]],
 }
 const placeOf = path => path.map(k => typeof k === 'number' ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join('')
 function checkArg(op, i, check, value) {
@@ -827,6 +835,17 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
     'view.edgeLooks': (p, opts) => {
       const w = viewAtPath(p)
       return paged('view.edgeLooks', opts, o => s.viewEdgeLooks(w, o)).map(([id, l]) => [id, lookOut(LOOK.edge, l)])
+    },
+    'view.bounds': (p, { ids } = {}) => {
+      const only = ids === undefined ? null : new Set(ids)
+      let b = null
+      for (const [id, x, y, look] of rowsOf(viewAtPath(p))) {
+        if (x == null || (only !== null && !only.has(id))) continue
+        const r = Math.max(0, look.find(([field]) => field === 'radius')?.[1] ?? 0)
+        b = b === null ? { x0: x - r, y0: y - r, x1: x + r, y1: y + r }
+          : { x0: Math.min(b.x0, x - r), y0: Math.min(b.y0, y - r), x1: Math.max(b.x1, x + r), y1: Math.max(b.y1, y + r) }
+      }
+      return option(b)
     },
     'view.pages': ({ graph }) => cam.pages(graph).map(placeOut),
     'io.readCsv': (path, opts) => readCsv(path, opts, until),
