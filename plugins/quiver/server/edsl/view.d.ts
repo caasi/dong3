@@ -20,5 +20,6 @@ declare namespace view {
   function nodes<P extends Path>(at: View<P>, o?: Page): Op<[id: string, at: Option<{ x: number; y: number }>][]>
   function nodeLooks<P extends Path>(at: View<P>, o?: Page): Op<[id: string, look: { radius: number | None; color: Color | None; title: string | None }][]>  // the nodes that have a look; a field has the shape of NodeLook, so {id, ...look} writes it back
   function edgeLooks<P extends Path>(at: View<P>, o?: Page): Op<[id: string, look: { width: number | None; color: Color | None; title: string | None }][]>  // the edges that have a look; a field has the shape of EdgeLook
+  function bounds<P extends Path>(at: View<P>, o?: { ids?: string[] }): Op<Option<Box>>  // the box of the nodes of the view that have a position, or of those of ids, with each disc whole; none when no such node is left
   function pages<P extends Path>(graph: Graph<P>): Op<{ path: PagePath; name: Option<string>; view: ViewId; newest: Option<ViewId>; pages: number }[]>  // one row for each place that has an open page; path: the place with its view id, for a cam op or a read (a write on it starts from that view, which can be behind: to write on the newest view, give the name with no view id); name: none for a page of one view; newest: none when the name was dropped, and for a page of one view the newest view that descends from its view
 }

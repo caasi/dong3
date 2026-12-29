@@ -171,6 +171,7 @@ The core idea: the graph and the view are immutable. The user made these decisio
 - The name `v` is not allowed, because it is a part of the route of a view id.
 - The ops: `view.make`, `view.place`, `view.layout`, `view.name`, `view.refresh`, `view.get`, `view.nodes`, `view.names`, `view.of`. `view.place` and `view.layout` make a new view.
 - `cam.fly(graph, {node})` sends the node id to the pages, and each page looks up the position of the node in its own view.
+- Decided by the owner on 2026-12-29 (#191): a box is `{x0, y0, x1, y1}`, two corners. `view.bounds` gives the box of nodes of a view, and `cam.fly(at, {box})` sends the box to the pages. Each page computes the zoom for its own window, because the agent does not know the size of a window. The box of `cam.snapshot` changed from `{x, y, width, height}` to this shape, so that the eDSL has one shape for a box.
 - The migration of 0.3 positions is a base commit, so an undo does not take it back.
 - A page of a name that an undo removed shows no view. A write that does not move a name sends no event to the pages, because a view never changes.
 - `view.refresh` keeps the positions of the nodes that are still there. Nodes that the old view did not have stay out.

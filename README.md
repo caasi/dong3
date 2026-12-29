@@ -66,6 +66,20 @@ It has three tools:
 
 A page shows a view, not the whole graph. A view is a subgraph with positions in the coordinates of the graph, pinned to a version of the graph, and it never changes. The camera of a page looks at these coordinates. A view name points to a view, as a git branch points to a commit. A page of a name follows the name: when the agent moves the name, also from another session, the page draws the new view with WebGL2. A page of one view at its newest view follows the views that writes make from that view. An undo of the move moves the name back. You can pan and zoom, and select nodes and edges to read their properties, but you cannot change the graph. A pan or a zoom stops a camera move by the agent. One session at a time can write a graph. Other sessions can read it. The code that `run` runs can read each file that the session can read, for example the CSV files to import.
 
+The page has no buttons for the camera. You move it with a pointer or with the keyboard:
+
+| Input | What it does |
+|---|---|
+| Drag | Moves the view. |
+| Wheel, or two fingers on a touch screen | Changes the zoom at the pointer, or between the two fingers. |
+| Click on the minimap | Puts the center of the window at that point. |
+| Arrow keys | Move the view by 80 px. |
+| `+` or `=` | Zooms in by a factor of 1.25, at the center of the window. |
+| `-` | Zooms out by a factor of 0.8, at the center of the window. |
+| `Home` | Shows the whole view with a margin, as a new page does. |
+
+On a keyboard of a Mac laptop, which has no `Home` key, press `Fn` and the left arrow key.
+
 For example, ask the agent: "Import `nodes.csv` and `edges.csv` into a graph, make a view of the 50 nodes with the most edges, lay it out, and show it to me."
 
 quiver uses a local CA that you already have. Write `config.json` in the data folder of the plugin (`~/.claude/plugins/data/quiver-caasi-dong3/`):
@@ -107,6 +121,8 @@ Version 0.17 lets the agent read nodes and edges by their ids. Before, the agent
 Version 0.18 lets the agent put new data beside the data that a view already shows. `view.layout` with `keep: 'beside'` holds the placed nodes, gives the new nodes a layout of their own, and moves them as one group to the nearest free place beside the placed nodes. `keep` now has three values: `'none'` (the default) is the `false` of before, and `'among'` is the `true` of before. A boolean is refused, so code that you wrote for 0.17 and that gives `keep` must change.
 
 Version 0.18.1 keeps an edge a plain line when its look has only a color, so a color alone adds no marks in a far view, and its reference tells the agent how to show a hom with colors.
+
+Version 0.19 lets the agent show a group of nodes on each page, in the size of the window of that page. Before, the agent had to give a zoom to `cam.fly`, and it did not know the size of your window. Now `view.bounds('/g/G/main', {ids})` gives the box of those nodes in a view, and `cam.fly('/g/G/main', {box})` sends the box to the pages. Each page computes the zoom that fits the box in its own window, so a phone and a desktop each show the whole box. A box is `{x0, y0, x1, y1}`: two corners in world units. The union of two boxes is the smallest `x0` and `y0` and the largest `x1` and `y1`, so the agent joins boxes with no other computation. `cam.fly` fits a box with no margin: for a margin, the agent makes the box larger. The `box` of `cam.snapshot` has this shape too. Code that you wrote for 0.18 and that gives `cam.snapshot` a box as `{x, y, width, height}` must change: the op refuses that shape. Two limits: a box is correct for the view that `view.bounds` read, and a node with no position is not in the box, but the page draws it.
 
 The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
 

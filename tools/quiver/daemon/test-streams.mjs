@@ -130,6 +130,20 @@ test('a page follows the moves of another session, and a page with no name follo
   await closeAll(ev, alone)
 })
 
+test('cam.fly with a box sends the box to each page, with no zoom: the page computes the zoom for its own window', async () => {
+  await runOk(`yield* task('gq', function* () { yield g.addGraph('/g/gq'); yield g.addNodes('/g/gq', [{ id: 'a' }, { id: 'b' }]); yield view.show('/g/gq/main', [{ id: 'a', radius: 2 }, 'b']); yield view.place('/g/gq/main', [['a', 0, 0], ['b', 10, 4]]) })`)
+  const at = await newestOf('gq', 'main')
+  const one = events(sub(placeUrl('gq', `main/:${at}`), 'events')), two = events(sub(placeUrl('gq', `main/:${at}`), 'events'))
+  await until('the first events', () => one.ats().length && two.ats().length)
+  const r = await runOk(`const box = (yield view.bounds('/g/gq/main')).value
+    return { box, fly: yield cam.fly('/g/gq/main', { box }), jump: yield cam.fly('/g/gq/main', { box: { x0: 1, y0: 1, x1: 1, y1: 1 }, ms: 0 }) }`)
+  assert.deepEqual(r, { box: { x0: -2, y0: -2, x1: 10, y1: 4 }, fly: { pages: 2 }, jump: { pages: 2 } })
+  const flies = ev => ev.all().filter(e => e.kind === 'fly')
+  await until('the flies', () => flies(one).length === 2 && flies(two).length === 2)
+  for (const ev of [one, two]) assert.deepEqual(flies(ev), [{ kind: 'fly', box: { x0: -2, y0: -2, x1: 10, y1: 4 }, ms: null }, { kind: 'fly', box: { x0: 1, y0: 1, x1: 1, y1: 1 }, ms: 0 }])
+  await closeAll(one, two)
+})
+
 test('in one run, each commit moves the streams before the next op: a write, then view.pages, cam.go and cam.fly see the new view', async () => {
   await runOk(`yield* task('gr', function* () { yield g.addGraph('/g/gr'); yield g.addNodes('/g/gr', [{ id: 'a' }, { id: 'b' }]); yield view.show('/g/gr/main', ['a']) })`)
   const r0 = await newestOf('gr', 'main')

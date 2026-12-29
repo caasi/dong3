@@ -647,6 +647,20 @@ function pageFns(fnNames, vals) {
   return new Function(`${consts}\n${fnNames.map(fn).join('\n')}\nreturn { ${fnNames.join(', ')} }`)()
 }
 
+test('the page fits a box in a screen exactly, and Home fits the bounds with its margin', () => {
+  const { fitTo, homeCam } = pageFns(['fitTo', 'homeCam']), { MIN_SPAN } = pageConsts()
+  assert.deepEqual(fitTo({ x0: -100, y0: -50, x1: 300, y1: 50 }, 800, 600), { x: 100, y: 0, k: 2 }, 'a wide box fills the width of the screen')
+  assert.deepEqual(fitTo({ x0: 0, y0: 0, x1: 100, y1: 400 }, 800, 600), { x: 50, y: 200, k: 1.5 }, 'a tall box fills the height')
+  assert.deepEqual(fitTo({ x0: 0, y0: 0, x1: 100, y1: 400 }, 300, 600), { x: 50, y: 200, k: 1.5 }, 'the same box on a narrow screen: the smaller of the two zooms')
+  assert.deepEqual(fitTo({ x0: 7, y0: 9, x1: 7, y1: 9 }, 800, 600), { x: 7, y: 9, k: 600 / MIN_SPAN }, 'a box of one point shows MIN_SPAN world units, not a zoom with no end')
+  const old = ([x0, y0, x1, y1], w, h) => ({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, k: 0.9 * Math.min(w / Math.max(x1 - x0, MIN_SPAN), h / Math.max(y1 - y0, MIN_SPAN)) })
+  for (const bounds of [[-100, -50, 300, 50], [0, 0, 100, 400], [7, 9, 7, 9], [-1, -1, 1, 1], [0, 0, 500, 3], [2 ** 58, 2 ** 58, 2 ** 58, 2 ** 58], [-1e300, 0, 1e300, 1]]) {
+    for (const [w, h] of [[800, 600], [390, 844]]) assert.deepEqual(homeCam(bounds, w, h), old(bounds, w, h), `${JSON.stringify(bounds)} on ${w} by ${h}`)
+  }
+  const home = homeCam([-90, -45, 90, 45], 800, 600), flown = fitTo({ x0: -100, y0: -50, x1: 100, y1: 50 }, 800, 600)
+  assert.ok(home.x === flown.x && home.y === flown.y && Math.abs(home.k / flown.k - 1) < 1e-12, `${JSON.stringify(home)} is ${JSON.stringify(flown)}`)
+})
+
 test('the page hides an edge whose drawn part is shorter than MIN_EDGE, and marks the pair at the contact of the rims', () => {
   const { trimmed, markAt } = pageFns(['endPx', 'gapPx', 'bendStepPx', 'edgeHidden', 'cub', 'cut', 'trimmed', 'markInto', 'markAt'])
   // Two discs of radius 10 on the screen, centers d px apart, one edge alone.
