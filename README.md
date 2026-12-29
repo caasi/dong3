@@ -108,6 +108,8 @@ Version 0.18 lets the agent put new data beside the data that a view already sho
 
 Version 0.18.1 keeps an edge a plain line when its look has only a color, so a color alone adds no marks in a far view, and its reference tells the agent how to show a hom with colors.
 
+Version 0.19 lets the agent show a group of nodes on each page, in the size of the window of that page. Before, the agent had to give a zoom to `cam.fly`, and it did not know the size of your window. Now `view.bounds('/g/G/main', {ids})` gives the box of those nodes in a view, and `cam.fly('/g/G/main', {box})` sends the box to the pages. Each page computes the zoom that fits the box in its own window, so a phone and a desktop each show the whole box. A box is `{x0, y0, x1, y1}`: two corners in world units. The union of two boxes is the smallest `x0` and `y0` and the largest `x1` and `y1`, so the agent joins boxes with no other computation. `cam.fly` fits a box with no margin: for a margin, the agent makes the box larger. The `box` of `cam.snapshot` has this shape too. Code that you wrote for 0.18 and that gives `cam.snapshot` a box as `{x, y, width, height}` must change: the op refuses that shape. Two limits: a box is correct for the view that `view.bounds` read, and a node with no position is not in the box, but the page draws it.
+
 The server certificate must name the address in `host`. If you have no local CA, you can make one with `/wingman:init` or with `plugins/wingman/bin/wingman-tls`. Then trust the CA on each device that opens the page.
 
 ## Install
