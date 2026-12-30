@@ -386,11 +386,11 @@ const ALL = { limit: 1e9 }
 // A paged read with no limit reads 1000 rows. An agent that lists or counts the nodes with g.nodes('/g/G') read
 // the first 1000 as the whole graph, so with no limit, more rows are an error, not a cut.
 const PAGE = 1000
-// count: the op that gives the number of these rows, when there is one.
-function paged(what, opts = {}, read, count = '') {
+// hints: the text that names the op that gives the number of these rows. A read with no such op gives no hint.
+function paged(what, opts = {}, read, ...hints) {
   if (opts.limit !== undefined) return read(opts)
   const rows = read({ ...opts, limit: PAGE + 1 })
-  if (rows.length > PAGE) throw new Error(`${what} gives more than ${PAGE} rows: give limit (and offset) to read a page${count && `; ${count}`}`)
+  if (rows.length > PAGE) throw new Error([`${what} gives more than ${PAGE} rows: give limit (and offset) to read a page`, ...hints].join('; '))
   return rows
 }
 
@@ -399,13 +399,20 @@ function paged(what, opts = {}, read, count = '') {
 export const some = value => ({ tag: 'some', value })
 export const none = Object.freeze({ tag: 'none' })
 const option = v => v == null ? none : some(v)
-// A place of view.pages and of behind in the result of a run: name and newest as an Option, and the path of the place, which a
-// cam op takes (parsePlace).
-export const placeOut = p => ({ path: pathOf(p), name: option(p.name), view: p.view, newest: option(p.newest), pages: p.pages })
+// A place of view.pages and of behind in the result of a run, from a row of the page server (quiver.mjs, placesOf): name and
+// newest as an Option, and the path of the place, which a cam op takes (parsePlace).
+function newestOut(p) {
+  switch (p.head) {
+    case 'view': return some(p.newest)
+    case 'dropped': return none
+    default: throw new Error(`not the head of a place: ${JSON.stringify(p.head)}`)
+  }
+}
+export const placeOut = p => ({ path: pathOf(p), name: p.form === 'view' ? none : some(p.name), view: p.view, newest: newestOut(p), pages: p.pages })
 
 // An op names a graph, a view or a hom with a path. A path of a view is the path of a page URL after the session id,
-// without the token: /g/<graph>/<name>/:<id>, /g/<graph>/:<id> (a view with no name) or /g/<graph>/<name> (view null:
-// the name, at its newest view or at any view). The same form as the routes of the page server, so that the agent can
+// without the token: /g/<graph>/<name>/:<id>, /g/<graph>/:<id> (a view with no name) or /g/<graph>/<name> (the
+// name, at its newest view or at any view). The same form as the routes of the page server, so that the agent can
 // copy it from a URL that the user gives. /g/<graph> is a graph and /h/<hom> is a hom: these two are not page routes.
 // A query is refused, so that the token does not go into the code of a run.
 const ID = '[A-Za-z0-9_-]{1,64}', VIEW_ID = '[1-9][0-9]{0,15}'
@@ -423,11 +430,18 @@ export const FORMS = {
 const WHAT = { graph: 'a graph', view: 'a view', name: 'a view name', nameAt: 'a view name at a view id', hom: 'a hom', target: 'a graph or a hom' }
 const notPath = (path, kind) => new Error(`${path} is not the path of ${WHAT[kind]}: give ${FORMS[kind]}${path.includes('?') ? ' (the path without the token, ?t=...)' : ''}`)
 // Each parser gives the record of its kind. The name v stays reserved (the old route /v/<view id>).
+// A place is one of three forms, and the fields of its form are in the record itself:
+//   { form: 'name', graph, name }           /g/G/main      the name, at its newest view or at any view
+//   { form: 'nameAt', graph, name, view }   /g/G/main/:12  the name at one view
+//   { form: 'view', graph, view }           /g/G/:12       one view, with no name
+// A stream of the page server is at a view, so its place is 'nameAt' or 'view' (quiver.mjs).
 export function parsePlace(path) {
   const m = PLACE.exec(path)
   if (!m || m[2] === 'v') throw notPath(path, 'view')
-  const id = m[3] ?? m[4]
-  return { graph: m[1], name: m[2] ?? null, view: id == null ? null : Number(id) }
+  // A group of the pattern that did not match is undefined: the form comes from the groups that matched.
+  const [, graph, name, idOfName, id] = m
+  if (name === undefined) return { form: 'view', graph, view: Number(id) }
+  return idOfName === undefined ? { form: 'name', graph, name } : { form: 'nameAt', graph, name, view: Number(idOfName) }
 }
 export function parseGraph(path) {
   const m = GRAPH.exec(path)
@@ -456,7 +470,14 @@ export function parseTarget(path) {
   if (h) return { scope: { hom: h[1] } }
   throw notPath(path, 'target')
 }
-export const pathOf = p => `/g/${p.graph}/${p.name == null ? '' : p.name}${p.name != null && p.view != null ? '/' : ''}${p.view == null ? '' : `:${p.view}`}`
+export function pathOf(p) {
+  switch (p.form) {
+    case 'name': return `/g/${p.graph}/${p.name}`
+    case 'nameAt': return `/g/${p.graph}/${p.name}/:${p.view}`
+    case 'view': return `/g/${p.graph}/:${p.view}`
+    default: throw new Error(`not the form of a place: ${JSON.stringify(p.form)}`)
+  }
+}
 const edgeOut = e => ({ ...e, label: option(e.label) })
 
 // A selection {nodes, edges}: a list of ids of each, sorted, with no id twice. The POST of a page and cam.select
@@ -692,17 +713,17 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
   // A view that this run made matched when it was made, and the commit checks each write after it. So it is not
   // checked again: in a loop of writes on a name, each write reads the view that the write before it made.
   const makeView = (graph, opts) => { const w = s.makeView(graph, opts); checked.add(w); return w }
-  // The view of a path: a path with an id gives that view, and a name alone gives the view that it points to (or null
-  // when it has none).
+  // The view of a path, as an Option: a path with an id gives that view, and a name alone gives the view that it points
+  // to, or none when it has no view.
   const viewOfPath = p => {
-    if (p.view == null) return s.viewOf(p.graph, p.name)
+    if (p.form === 'name') return option(s.viewOf(p.graph, p.name))
     const g = s.view(p.view).graph
     if (g !== p.graph) throw new Error(`view ${p.view} is a view of graph ${g}, not of ${p.graph}`)
-    return p.view
+    return some(p.view)
   }
   // All rows of a view with their looks: [[id, x, y, look]].
   const rowsOf = w => { checkView(w); const looks = new Map(s.viewNodeLooks(w, ALL)); return s.viewNodes(w, ALL).map(row => [...row, looks.get(row[0]) ?? []]) }
-  const mustHave = (p, w) => { if (w == null) throw new Error(`no view named ${p.name} in graph ${p.graph}`); return w }
+  const mustHave = (p, w) => { if (w.tag === 'none') throw new Error(`no view named ${p.name} in graph ${p.graph}`); return w.value }
   const viewAtPath = p => checkView(mustHave(p, viewOfPath(p)))
   // A write on a view path: f gets the rows of the old view ([[id, x, y, look]], x and y null for a node with no position),
   // the version of the new view, and all rows of the old view, and gives the rows of the new one. A name alone
@@ -716,23 +737,26 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
   // f changes no look: a node keeps the look that it had in the old view, and the looks of the old edges go to
   // the new view (makeView drops an edge that left). looks and edges: the items of the agent, merged over the
   // old looks (lookOf).
-  const rewrite = (p, f, { create = false, keep = p.view != null, looks = [], edges = [] } = {}) => {
+  const rewrite = (p, f, { create = false, keep = p.form !== 'name', looks = [], edges = [] } = {}) => {
     const { graph } = p
     const old = viewOfPath(p)
     // The name of a path with an id must have a view too: of the ops that call rewrite, only view.show and view.add make a name.
-    if (!create && p.name != null) mustHave(p, s.viewOf(graph, p.name))
-    const all = old == null ? [] : rowsOf(old)
+    if (!create && p.form !== 'view') mustHave(p, option(s.viewOf(graph, p.name)))
+    // from: what the new view takes from the old one. A name that has no view yet gives no rows, no edge looks and no parent.
+    const from = old.tag === 'some' ? { all: rowsOf(old.value), edgeLooks: s.viewEdgeLooks(old.value, ALL), parent: { parent: old.value } } : { all: [], edgeLooks: [], parent: {} }
+    const { all } = from
     let rows = all, version
-    if (keep) version = s.view(old).version
+    // keep is true only for a path with an id, and such a path has a view.
+    if (keep) version = s.view(mustHave(p, old)).version
     else {
       const alive = new Set(s.present(graph, rows.map(row => row[0])))
       rows = rows.filter(row => alive.has(row[0]))
     }
     const next = f(rows, version, all)
     const had = new Map(all.map(row => [row[0], row[3]]))
-    const w = makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null), parent: old,
-      ...looksOf(next.map(row => [row[0], row[1], row[2], had.get(row[0]) ?? []]), looks, edges, old == null ? [] : s.viewEdgeLooks(old, ALL)) })
-    if (p.name != null) s.nameView(graph, p.name, w)
+    const w = makeView(graph, { ids: next.map(row => row[0]), version, positions: next.filter(row => row[1] != null), ...from.parent,
+      ...looksOf(next.map(row => [row[0], row[1], row[2], had.get(row[0]) ?? []]), looks, edges, from.edgeLooks) })
+    if (p.form !== 'view') s.nameView(graph, p.name, w)
     return w
   }
   // A page reads only committed views: a cam op in a task would send the pages to the committed view, not to the writes of the

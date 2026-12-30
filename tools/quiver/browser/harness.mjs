@@ -34,7 +34,9 @@ export async function start() {
   }
   // Every page fault of the file fails the file, also when a name pattern ran one test alone.
   await atEnd(() => { console.log('network errors (expected):', network.length); assert.deepEqual(faults, [], 'page faults') })
+  // For a test that makes a page fault on purpose: it takes the faults so far, and compares them.
+  const takeFaults = () => faults.splice(0)
   // For a test that makes a server of its own: the end of the file closes the others.
   const finish = async () => { await browser.close(); await w.close() }
-  return { DATA: w.DATA, child, call, run, newPage, finish }
+  return { DATA: w.DATA, child, call, run, newPage, takeFaults, finish }
 }

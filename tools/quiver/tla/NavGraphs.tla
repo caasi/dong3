@@ -8,8 +8,8 @@
 EXTENDS Integers, Sequences
 
 CONSTANTS Graphs, Ids, MaxMoves, MaxHuman, MaxGo, MaxDrop,
-          NotifyByStream, \* TRUE: a move of the name of graph g moves the streams whose held place is in g (st.graph
-                          \* set at a go). FALSE: the streams whose URL is in g (st.graph not changed at a go).
+          NotifyByStream, \* TRUE: a move of the name of graph g moves the streams whose held place is in g (st.at.graph
+                          \* set at a go). FALSE: the streams whose URL is in g (st.at.graph not changed at a go).
           LeiAnyGraph     \* TRUE: a Last-Event-ID of a view of another graph than the stream URL is used.
                           \* FALSE: it is ignored, as openPlace does in 0.8 (v.graph !== graph).
 

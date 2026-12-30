@@ -25,7 +25,7 @@ export async function sel({ call, run, newPage }) {
   async function openSel(options = {}) {
     const { ctx, page } = await newPage({ viewport: { width: 1280, height: 720 }, ...options })
     await page.goto(url)
-    await page.waitForFunction(() => window.__quiver?.newest !== undefined && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
+    await page.waitForFunction(() => ['view', 'dropped'].includes(window.__quiver?.head.head) && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
     // The first fit comes with the first draw, so the camera of the test comes after it.
     await sleep(200)
     await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k: 1 }); dispatchEvent(new Event('resize')) })

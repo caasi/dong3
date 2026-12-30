@@ -235,7 +235,7 @@ test('a coordinate fly that comes before the first draw plays after it: the firs
   const slow = u => u.pathname.endsWith('/data')
   await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 2000))
   await page.goto(url)
-  await page.waitForFunction(() => window.__quiver?.newest !== undefined, null, { timeout: 8000 })
+  await page.waitForFunction(() => ['view', 'dropped'].includes(window.__quiver?.head.head), null, { timeout: 8000 })
   assert.equal(await page.evaluate(() => window.__quiver.G.ids.length), 0, 'the fly comes before the first draw')
   await run(`yield cam.fly('/g/g/a', { x: 999, y: 999, zoom: 3, ms: 300 })`)
   await page.waitForFunction(() => { const c = window.__quiver.cam; return window.__quiver.G.ids.length > 0 && Math.abs(c.x - 999) < 1e-6 && Math.abs(c.y - 999) < 1e-6 && Math.abs(c.k - 3) < 1e-6 }, null, { timeout: 6000 })

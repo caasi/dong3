@@ -7,7 +7,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import zlib from 'node:zlib'
 import { end, sleep, until, urlOf } from '../harness.mjs'
-import { sub } from './harness.mjs'
+import { sub, nodesOfData } from './harness.mjs'
 import { g1 } from './g1.mjs'
 
 // The world of this file: before makes it, and each test reads it.
@@ -32,18 +32,21 @@ test('run builds a graph from CSV and a view named main; the bare name answers 3
   assert.equal(await status(mainA), 200)
   const data = JSON.parse((await request(sub(mainA, 'data'))).body)
   assert.equal(data.view, main)
-  assert.deepEqual(data.nodes.map(n => n.slice(0, 2)), [['a', 'Person'], ['b', 'Person'], ['c', 'City']])
-  assert.ok(data.nodes.every(n => typeof n[2] === 'number' && typeof n[3] === 'number'), 'each node has a position')
-  assert.deepEqual(data.edges.map(e => e.slice(0, 3)), [[0, 1, null], [0, 1, null], [1, 2, null]])
-  assert.ok(data.edges.every(e => typeof e[3] === 'string'), 'each edge has its id')
+  assert.deepEqual(data.nodes.map(n => n[0]), ['a', 'b', 'c'])
+  assert.deepEqual(data.nodeLabels, [['Person', [0, 1]], ['City', [2]]], 'each label one time, with the indexes of its nodes')
+  assert.deepEqual(data.positions.map(p => p[0]), [0, 1, 2], 'each node has a position')
+  assert.ok(data.positions.every(p => typeof p[1] === 'number' && typeof p[2] === 'number'))
+  assert.deepEqual(data.edges.map(e => e.slice(0, 2)), [[0, 1], [0, 1], [1, 2]])
+  assert.deepEqual(data.edgeLabels, [], 'no edge has a label')
+  assert.ok(data.edges.every(e => typeof e[2] === 'string'), 'each edge has its id')
   const ev = events(sub(mainA, 'events'))
   await until('the first at', () => ev.ats().length)
   const fly = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { node: 'c', zoom: 2 })` })
   assert.deepEqual(JSON.parse(fly.content[0].text).result, { pages: 1 })
   await until('the fly', () => ev.all().some(e => e.kind === 'fly'))
   assert.deepEqual(ev.all().filter(e => e.kind !== 'selection'), [
-    { kind: 'at', to: { graph: 'g1', name: 'main', view: main }, newest: main, id: `main/${main}/1` },
-    { kind: 'fly', node: 'c', zoom: 2, ms: null },
+    { kind: 'at', form: 'nameAt', graph: 'g1', name: 'main', view: main, head: 'view', newest: main, id: `main/${main}/1` },
+    { kind: 'fly', to: 'node', node: 'c', zoom: 2, ms: 700 },
   ], 'the first event of a stream is at; its SSE id is the place, and 1 for the newest view')
   ev.req.destroy()
   const one = await a.call('view', { graph: 'g1', view: main })
@@ -58,7 +61,7 @@ test('run builds a graph from CSV and a view named main; the bare name answers 3
     assert.equal(r.headers.location, `${u.pathname}${part}${u.search}`)
   }
   assert.equal(await status(old.replace(/\?t=.*/, '?t=bad')), 403, 'the redirect needs the token too')
-  assert.deepEqual(JSON.parse((await request(sub(urlOf(one), 'data'))).body).nodes, data.nodes, 'the page of one view reads the same view')
+  assert.deepEqual(nodesOfData(JSON.parse((await request(sub(urlOf(one), 'data'))).body)), nodesOfData(data), 'the page of one view reads the same view')
 })
 
 test('the agent reads the viewport that a page sent, for each selector, and none for a graph with no page', async () => {
@@ -154,7 +157,7 @@ test('cam.snapshot: each page of the place gets the request, and only the first 
   const run = shotOf(', { box: { x0: -1, y0: -1, x1: 1, y1: 1 }, px: 64 }')
   await until('the request', () => asks().length === 1)
   const ask = asks()[0]
-  assert.deepEqual([ask.box, ask.px, ask.view], [{ x0: -1, y0: -1, x1: 1, y1: 1 }, 64, id], 'the request names the view of the place')
+  assert.deepEqual([ask.area, ask.box, ask.px, ask.view], ['box', { x0: -1, y0: -1, x1: 1, y1: 1 }, 64, id], 'the request names the view of the place')
   assert.equal((await post(good('0000000000000000'))).status, 409, 'an answer with another id')
   const notPng = await post({ ...good(ask.id), png: 'aGVsbG8=' })
   assert.deepEqual([notPng.status, notPng.body], [400, 'the field png must be a PNG file in base64'])
@@ -173,7 +176,7 @@ test('cam.snapshot: each page of the place gets the request, and only the first 
   // No answer: the request ends at its time limit, and the late answer is dropped.
   const slow = shotOf()
   await until('the second request', () => asks().length === 2)
-  assert.equal(asks()[1].box, null, 'no box: the page uses its viewport')
+  assert.deepEqual([asks()[1].area, 'box' in asks()[1]], ['viewport', false], 'no box: the page uses its viewport')
   assert.deepEqual((await slow).result, { kind: 'timeout' })
   assert.equal((await post(good(asks()[1].id))).status, 409, 'an answer after the time limit')
   // Two pages at the place: each gets the request, the first answer is the picture, and the request waits until the

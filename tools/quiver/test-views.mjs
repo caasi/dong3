@@ -38,8 +38,12 @@ test('a view is a list of nodes with positions, and it shows the edges between i
   assert.equal(typeof v, 'number')
   assert.deepEqual(s.viewNodes(v), [['a', 1, 2], ['b', null, null]])
   const d = s.drawView(v)
-  assert.deepEqual(d.nodes, [['a', 'P', 1, 2, []], ['b', null, null, null, []]])
-  assert.deepEqual(d.edges, [[0, 1, null, 'ab', [], 'directed']], 'only the edge whose two ends are in the view')
+  assert.deepEqual(d.nodes, [['a', []], ['b', []]])
+  assert.deepEqual(d.positions, [[0, 1, 2]], 'a node with no position has no row')
+  assert.deepEqual(d.nodeLabels, [['P', [0]]], 'a node with no label is in no group')
+  assert.deepEqual(d.edges, [[0, 1, 'ab', [], 'directed']], 'only the edge whose two ends are in the view')
+  assert.deepEqual(d.edgeLabels, [], 'an edge with no label is in no group')
+  assert.doesNotMatch(JSON.stringify(d), /null/, 'the data of the page holds no null')
   assert.equal(s.view(v).graph, 'G')
   assert.equal(s.view(v).nodes, 2)
   done()
@@ -59,7 +63,7 @@ test('a view stays the same after later writes to its graph', () => {
   const v = s.task('view', () => s.makeView('G', { ids: ['a', 'b'] }))
   s.task('change', () => { s.removeNodes('G', ['b']); s.addNodes('G', [{ id: 'd' }]) })
   assert.deepEqual(s.viewNodes(v).map(r => r[0]), ['a', 'b'])
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'ab', [], 'directed']], 'the edge a -> b of its version')
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, 'ab', [], 'directed']], 'the edge a -> b of its version')
   done()
 })
 
@@ -78,7 +82,7 @@ test('the ids of a view are nodes of its version', () => {
   assert.throws(() => s.task('later', () => { s.addNodes('G', [{ id: 'd' }]); s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']) }), /view .* has nodes that its version does not have: "b"/)
   // A view made before the first write is pinned to the version before the task, which has b.
   const w = s.task('before', () => { const id = s.makeView('G', { ids: ['a', 'b'] }); s.removeNodes('G', ['b']); return id })
-  assert.deepEqual(s.drawView(w).edges, [[0, 1, null, 'ab', [], 'directed']])
+  assert.deepEqual(s.drawView(w).edges, [[0, 1, 'ab', [], 'directed']])
   s.undo()
   assert.deepEqual(s.nodes('G').map(n => n.id), ['a', 'b', 'c'], 'the task rolled back')
   done()
@@ -92,7 +96,7 @@ test('an edge look does not outlive its edge: a later write of the task that rem
   assert.deepEqual(s.edges('G').map(e => e.id), ['ab', 'bc'], 'the task rolled back')
   // A view made before the first write is pinned to the version before the task, which has the edge.
   const w = s.task('before', () => { const id = looked(); s.removeEdges('G', ['ab']); return id })
-  assert.deepEqual(s.drawView(w).edges.map(e => e[3]), ['ab', 'bc'])
+  assert.deepEqual(s.drawView(w).edges.map(e => e[2]), ['ab', 'bc'])
   done()
 })
 
@@ -111,7 +115,7 @@ test('an edge look needs its edge with both ends in the view: a replacement of t
   assert.deepEqual(s.graphs(), [], 'the task rolled back')
   const w = replaced('b', 'a')
   assert.deepEqual(s.viewEdgeLooks(w), [['ab', [['width', 2]]]], 'both ends are in the view, so the look stays')
-  assert.deepEqual(s.drawView(w).edges.map(e => e[3]), ['ab'])
+  assert.deepEqual(s.drawView(w).edges.map(e => e[2]), ['ab'])
   done()
 })
 
@@ -170,7 +174,7 @@ test('a view of an older version matches its graph also after later writes repla
   const w = s.task('v', () => s.makeView('G', { ids: ['a', 'b'], edges: [['ab', [['width', 2]]]] }))
   s.task('later', () => { s.removeEdges('G', ['ab']); s.addEdges('G', [{ id: 'ab', src: 'a', tgt: 'c' }]); s.removeNodes('G', ['b']) })
   assert.deepEqual(s.viewProblems(w), [])
-  assert.deepEqual(s.drawView(w).edges.map(e => e[3]), ['ab'])
+  assert.deepEqual(s.drawView(w).edges.map(e => e[2]), ['ab'])
   done()
 })
 
@@ -182,7 +186,7 @@ test('a view can be pinned to an older version', () => {
   assert.throws(() => s.task('bad', () => s.makeView('G', { ids: ['c'] })), /no node "c"/)
   const v = s.task('old', () => s.makeView('G', { ids: ['b', 'c'], version: before }))
   assert.equal(s.view(v).version, before)
-  assert.deepEqual(s.drawView(v).edges, [[0, 1, null, 'bc', [], 'directed']])
+  assert.deepEqual(s.drawView(v).edges, [[0, 1, 'bc', [], 'directed']])
   done()
 })
 
@@ -384,7 +388,7 @@ test('a store of 0.6 gets the look column at its open, and its views keep their 
   const s = openStore(file)
   s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }]) })
   const v = s.task('v', () => s.makeView('G', { ids: ['a'], looks: [['a', [['radius', 2]]]] }))
-  assert.deepEqual(s.drawView(v).nodes, [['a', null, null, null, [['radius', 2]]]])
+  assert.deepEqual(s.drawView(v).nodes, [['a', [['radius', 2]]]])
   s.close()
   const again = openStore(file)
   assert.deepEqual(again.viewNodeLooks(v), [['a', [['radius', 2]]]], 'a second open adds no column')
