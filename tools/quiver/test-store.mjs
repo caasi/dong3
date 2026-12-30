@@ -802,7 +802,7 @@ test('an undirected edge is one row: a read gives its two ends, and a count coun
   assert.deepEqual(ids(s.neighbors('U', 'p')), ['d1', 'd2', 'u'], 'an undirected edge is a neighbor from its first end')
   assert.deepEqual(ids(s.neighbors('U', 'q')), ['d1', 'd2', 'l', 'u'], 'and from its second end; an undirected loop comes once')
   const v = s.task('view', () => s.makeView('U'))
-  assert.deepEqual(s.drawView(v).edges.map(e => [e[3], e[5]]), [['d1', 'directed'], ['d2', 'directed'], ['l', 'undirected'], ['u', 'undirected']])
+  assert.deepEqual(s.drawView(v).edges.map(e => [e[2], e[4]]), [['d1', 'directed'], ['d2', 'directed'], ['l', 'undirected'], ['u', 'undirected']])
   assert.deepEqual(s.edgesAmong('U', ['p', 'q']).length, 4)
   done()
 })
@@ -856,6 +856,18 @@ test('a hom keeps the sort: an undirected edge matches its image in either order
   // A quotient: the two nodes go to y, so the undirected edge goes to the undirected loop.
   hom('quotient', [['p', 'y'], ['q', 'y']], [['u', 'L'], ['l', 'L']])
   assert.deepEqual(s.checkHom('quotient').broken, [])
+  done()
+})
+
+test('a node with only one coordinate has no position in the data of a view (a store that another program wrote)', () => {
+  const { s, file, done } = fresh()
+  let v = 0
+  s.task('g', () => { s.addGraph('G'); s.addNodes('G', [{ id: 'a' }, { id: 'b' }]); v = s.makeView('G', { positions: [['a', 1, 2], ['b', 3, 4]] }) })
+  assert.deepEqual(s.drawView(v).positions, [[0, 1, 2], [1, 3, 4]])
+  const raw = new DatabaseSync(file)
+  raw.exec("UPDATE view_node SET y = NULL WHERE id = 'a'; UPDATE view_node SET x = NULL WHERE id = 'b'")
+  raw.close()
+  assert.deepEqual(s.drawView(v).positions, [], 'the page puts both nodes on the spiral, as it did for a row with a null coordinate')
   done()
 })
 

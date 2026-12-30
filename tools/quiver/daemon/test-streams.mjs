@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { end, sleep, until } from '../harness.mjs'
-import { sub, atsOf, closeAll } from './harness.mjs'
+import { sub, atsOf, placeOfAt, nodesOfData, closeAll } from './harness.mjs'
 import { g1 } from './g1.mjs'
 
 // The world of this file: before makes it, and each test reads it.
@@ -140,7 +140,7 @@ test('cam.fly with a box sends the box to each page, with no zoom: the page comp
   assert.deepEqual(r, { box: { x0: -2, y0: -2, x1: 10, y1: 4 }, fly: { pages: 2 }, jump: { pages: 2 } })
   const flies = ev => ev.all().filter(e => e.kind === 'fly')
   await until('the flies', () => flies(one).length === 2 && flies(two).length === 2)
-  for (const ev of [one, two]) assert.deepEqual(flies(ev), [{ kind: 'fly', box: { x0: -2, y0: -2, x1: 10, y1: 4 }, ms: null }, { kind: 'fly', box: { x0: 1, y0: 1, x1: 1, y1: 1 }, ms: 0 }])
+  for (const ev of [one, two]) assert.deepEqual(flies(ev), [{ kind: 'fly', to: 'box', box: { x0: -2, y0: -2, x1: 10, y1: 4 }, ms: 700 }, { kind: 'fly', to: 'box', box: { x0: 1, y0: 1, x1: 1, y1: 1 }, ms: 0 }])
   await closeAll(one, two)
 })
 
@@ -155,16 +155,16 @@ test('in one run, each commit moves the streams before the next op: a write, the
   await until('the fly', () => ev.all().some(e => e.kind === 'fly'))
   assert.deepEqual(r.pages, [{ path: `/g/gr/main/:${r.w}`, name: { tag: 'some', value: 'main' }, view: r.w, newest: { tag: 'some', value: r.w }, pages: 1 }])
   assert.deepEqual(r.go, { pages: 1 }, 'the page is at the new view when the go selects it')
-  assert.deepEqual(ev.all().map(e => e.kind === 'at' ? ['at', e.to.view] : [e.kind]), [['at', r0], ['selection'], ['at', r.w], ['selection'], ['at', r.w], ['selection'], ['fly']],
+  assert.deepEqual(ev.all().map(e => e.kind === 'at' ? ['at', e.view] : [e.kind]), [['at', r0], ['selection'], ['at', r.w], ['selection'], ['at', r.w], ['selection'], ['fly']],
     'the move comes before the go and the fly')
   // A page at the newest view follows each move of one run in order: a move back to its view, then a move on.
   const r2 = await runOk(`return yield* task('far', function* () { return yield view.refresh('/g/gr/main') })`)
-  await until('the move', () => ev.ats().at(-1).to.view === r2)
+  await until('the move', () => ev.ats().at(-1).view === r2)
   const back = events(sub(placeUrl('gr', `main/:${r.w}`), 'events'))
   await until('its first event', () => back.ats().length)
   const r3 = await runOk(`yield* task('back', function* () { yield view.name('/g/gr/main/:${r.w}') })
     return yield* task('on', function* () { return yield view.refresh('/g/gr/main') })`)
-  await until('the moves', () => back.ats().at(-1).to.view === r3)
+  await until('the moves', () => back.ats().at(-1).view === r3)
   assert.deepEqual(atsOf(back), [['main', r.w, r2], ['main', r.w, r.w], ['main', r3, r3]])
   await closeAll(ev, back)
 })
@@ -189,7 +189,7 @@ test('a stream that opens again with a Last-Event-ID starts at its place, and a 
     const ev = events(url, { lastId })
     await until('the first event', () => ev.ats().length)
     assert.deepEqual(atsOf(ev), [want], why)
-    assert.equal(ev.ats()[0].to.graph, want[1] === foreign ? 'gy' : 'g1', why)
+    assert.equal(ev.ats()[0].graph, want[1] === foreign ? 'gy' : 'g1', why)
     await closeAll(ev)
   }
 })
@@ -205,7 +205,7 @@ test('an undo moves the name to a copy of the older view, and a page at the newe
   assert.ok(copy > fresh, `a new view id: ${copy}`)
   assert.deepEqual(atsOf(ev), [['main', before, before], ['main', fresh, fresh], ['main', copy, copy]])
   assert.deepEqual(atsOf(alone), [[null, before, before], [null, fresh, fresh], [null, copy, copy]], 'a page with no name follows the undo too')
-  const nodes = async id => JSON.parse((await request(sub(placeUrl('g1', `:${id}`), 'data'))).body).nodes
+  const nodes = async id => nodesOfData(JSON.parse((await request(sub(placeUrl('g1', `:${id}`), 'data'))).body))
   assert.deepEqual(await nodes(copy), await nodes(before), 'the copy shows what the older view showed')
   await closeAll(ev, alone)
 })
@@ -232,7 +232,7 @@ test('a page with no name follows the newest descendant of its view: a sibling b
   await closeAll(alone, late, shared)
 })
 
-test('a drop of the name gives newest null to a page of the name; a page of its view with no name stays at its view', async () => {
+test('a drop of the name gives the head dropped to a page of the name; a page of its view with no name stays at its view', async () => {
   await runOk(`yield* task('gd', function* () { yield g.addGraph('/g/gd'); yield view.show('/g/gd/main', []) })`)
   const d0 = await newestOf('gd', 'main')
   const named = events(sub(placeUrl('gd', `main/:${d0}`), 'events')), alone = events(sub(placeUrl('gd', `:${d0}`), 'events'))
@@ -241,6 +241,7 @@ test('a drop of the name gives newest null to a page of the name; a page of its 
   await until('the drop', () => named.ats().length === 2)
   assert.deepEqual(atsOf(named), [['main', d0, d0], ['main', d0, null]])
   assert.equal(named.ats()[1].id, `main/${d0}/0`)
+  assert.deepEqual(named.ats()[1], { kind: 'at', form: 'nameAt', graph: 'gd', name: 'main', view: d0, head: 'dropped', id: `main/${d0}/0` }, 'an event of a dropped name has no newest field')
   assert.deepEqual(atsOf(alone), [[null, d0, d0]], 'a drop does not change the chain: no event')
   assert.ok(await noView(placeUrl('gd', 'main')), 'the bare name of a dropped name: 404')
   await runOk(`return yield g.undo('/g/gd')`)
@@ -291,7 +292,7 @@ test('cam.go sends a page to another graph: the page then follows the name of th
   assert.deepEqual(r.result, { pages: 1 })
   assert.equal('behind' in r, false, 'the page is at the newest view of gy')
   await until('the go', () => ev.ats().length === 2)
-  assert.deepEqual(ev.ats()[1].to, { graph: 'gy', name: 'main', view: g0 })
+  assert.deepEqual(placeOfAt(ev.ats()[1]), { form: 'nameAt', graph: 'gy', name: 'main', view: g0 })
   assert.deepEqual(await runOk(`return yield view.pages('/g/g1')`), [], 'the page left g1')
   assert.deepEqual((await runOk(`return yield view.pages('/g/gy')`)).map(p => [p.path, p.pages]), [[`/g/gy/main/:${g0}`, 1]])
   assert.deepEqual(await runOk(`return yield cam.viewport('/g/gy/main')`), { tag: 'some', value: box }, 'the stream keeps its viewport')
@@ -306,14 +307,14 @@ test('cam.go sends a page to another graph: the page then follows the name of th
   await closeAll(ev)
   const again = events(url, { lastId })
   await until('its first event', () => again.ats().length)
-  assert.deepEqual(again.ats()[0].to, { graph: 'gy', name: 'main', view: g1 }, 'it stays in gy')
+  assert.deepEqual(placeOfAt(again.ats()[0]), { form: 'nameAt', graph: 'gy', name: 'main', view: g1 }, 'it stays in gy')
   // A go to a place with no name: the page then follows no name. The only op of the run is the cam op, so its places
   // must mark g1 as used for behind to name the page there.
   const back = await runAll(`return yield cam.go('/g/gy/main', '/g/g1/:${older}')`)
   assert.deepEqual(back.result, { pages: 1 })
   assert.deepEqual(back.behind?.map(b => [b.graph, b.path, b.name]), [['g1', `/g/g1/:${older}`, { tag: 'none' }]], 'the go used g1')
   await until('the go back', () => again.ats().length === 2)
-  assert.deepEqual(again.ats()[1].to, { graph: 'g1', name: null, view: older })
+  assert.deepEqual(placeOfAt(again.ats()[1]), { form: 'view', graph: 'g1', view: older })
   await closeAll(again)
 })
 

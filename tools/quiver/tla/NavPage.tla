@@ -10,7 +10,8 @@
 \* made it. A move is a write from p when its commit also made the id, with the parent p (nameMoves in store.mjs).
 \* The server does not see each commit when it occurs (another session writes, and the server looks one time each
 \* second). When it looks, it applies the moves since the commit that the stream knows, one at a time (placeAfter).
-\* The server sends one kind of event, at {to, newest}: the id that the page must show, and the newest id of the name.
+\* The server sends one kind of event, at: the id that the page must show (to), and the newest id of the name (newest). In quiver.mjs these are the
+\* place and the head of the event.
 \* The page pushes /<name>/:<to> when to is not its URL id. The page has no rule of its own.
 \* Each event has an SSE id: the id of the page after the event, whether that was the newest id, and the last commit
 \* that the server had seen. A browser that opens the stream again after an error sends it (Last-Event-ID). The server

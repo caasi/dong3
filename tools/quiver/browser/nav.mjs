@@ -30,7 +30,7 @@ export async function nav() {
   async function open(u = url) {
     const { ctx, page } = await newPage()
     await page.goto(u)
-    await page.waitForFunction(() => window.__quiver?.newest !== undefined && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
+    await page.waitForFunction(() => ['view', 'dropped'].includes(window.__quiver?.head.head) && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
     return { ctx, page }
   }
   const pagesOf = async () => (await run(`return yield view.pages('/g/g')`)).map(p => [p.name.tag === 'some' ? p.name.value : null, p.view, p.newest.tag === 'some' ? p.newest.value : null, p.pages]).sort()

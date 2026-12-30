@@ -114,9 +114,12 @@
 'use strict'
 // The URL of the page is the fact (#190): the page shows the view of its URL, /g/<graph>/<name>/:<id> or /g/<graph>/:<id>, and
 // nothing else. The server holds the place of the stream of the page and decides every change of it: when a name moves, or when
-// the agent sends the page elsewhere (cam.go), the stream says at {to, newest}, and the page pushes to as a new entry of the history.
-// The page keeps one value: newest, from the last at: the newest view of its name, or with no name, the newest view that descends
-// from its view. It shows the hint when its view is not newest.
+// the agent sends the page elsewhere (cam.go), the stream says at, with a place and a head, and the page pushes the place as a
+// new entry of the history.
+// The page keeps one value: head, from the last at: the newest view of its name, or with no name, the newest view that descends
+// from its view. It shows the hint when its view is not the newest one.
+// A place has a form, and the fields of its form are in the record itself (ops.mjs, parsePlace): { form: 'nameAt', graph,
+// name, view } or { form: 'view', graph, view }.
 // The human pans and zooms; Back, Forward, a reload, a typed URL and a click on the hint are the acts of the human, and each one
 // opens a new stream for the new URL. The agent can move the camera (an SSE "fly"); a pan or a zoom by the human stops a fly. The
 // page sends its viewport, so the agent can read it.
@@ -126,16 +129,29 @@ const q = `?t=${encodeURIComponent(token)}`
 const ROOT = location.pathname.slice(0, location.pathname.indexOf('/g/'))
 // The server answers 404 for a path that is not a place, so each URL of this document is a place. The graph is part of the place:
 // a cam.go can send the page to another graph, and the document stays.
-const placeOf = pathname => { const m = /\/g\/([^/]+)\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname); return { graph: m[1], name: m[2] ?? null, view: Number(m[3]) } }
-const segOf = p => `${p.graph}/${p.name == null ? '' : `${p.name}/`}:${p.view}`
+// The group of the name is undefined when the path has no name (the encoding of a RegExp).
+const placeOf = pathname => {
+  const [, graph, name, id] = /\/g\/([^/]+)\/(?:([^/:]+)\/)?:([1-9][0-9]*)$/.exec(pathname), view = Number(id)
+  return name === undefined ? { form: 'view', graph, view } : { form: 'nameAt', graph, name, view }
+}
+function segOf(p) {
+  switch (p.form) {
+    case 'nameAt': return `${p.graph}/${p.name}/:${p.view}`
+    case 'view': return `${p.graph}/:${p.view}`
+    default: throw new Error(`not the form of a place of a page: ${JSON.stringify(p.form)}`)
+  }
+}
 const pathOf = p => `${ROOT}/g/${segOf(p)}`
 const here = () => placeOf(location.pathname)
 const api = sub => `${pathOf(here())}/${sub}${q}`
 // The id of this web session (quiver.mjs, Selection): sessionStorage keeps it for this tab after a reload and after Back.
 const SESSION = sessionStorage.getItem('quiver-session') ?? crypto.randomUUID()
 sessionStorage.setItem('quiver-session', SESSION)
-let newest, es = null, unread = null  // newest: undefined before the first at. unread: the view whose data did not load
-const title = () => { const p = here(); return p.name == null ? `${p.graph} / view ${p.view}` : `${p.graph} / ${p.name} (view ${p.view})` }
+// head: what the last at says of the newest view. { head: 'unknown' } before the first at of a stream, then the head of
+// the server: { head: 'view', newest } or { head: 'dropped' } (quiver.mjs, newestAt).
+const NO_HEAD = { head: 'unknown' }
+let head = NO_HEAD, es = null, unread = null  // unread: the view whose data did not load
+const title = () => { const p = here(); return p.form === 'view' ? `${p.graph} / view ${p.view}` : `${p.graph} / ${p.name} (view ${p.view})` }
 const cv = document.getElementById('gl'), tc = document.getElementById('text'), mc = document.getElementById('mini'), hudEl = document.getElementById('hudText'), warnEl = document.getElementById('warn')
 const gl = cv.getContext('webgl2', { antialias: true })
 const ctx = tc.getContext('2d'), mctx = mc.getContext('2d')
@@ -687,10 +703,12 @@ function hex(c) {
 }
 const rgba = c => hex(c).map(b => b / 255)
 const palette = new Map()
+// A node with no label is gray: the lightness of colorOf, with no saturation.
+const NO_LABEL_COLOR = [158, 158, 158]
 function colorOf(label) {
   if (!palette.has(label)) {
     let h = 0; for (const c of String(label)) h = (h * 31 + c.charCodeAt(0)) >>> 0
-    const hue = (h % 360) / 360, s = label == null ? 0 : 0.65, l = 0.62
+    const hue = (h % 360) / 360, s = 0.65, l = 0.62
     const f = n => { const k = (n + hue * 12) % 12, a = s * Math.min(l, 1 - l); return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))) }
     palette.set(label, [f(0), f(8), f(4)])
   }
@@ -736,14 +754,14 @@ async function show() {
   if (document.title !== name) document.title = name
   cv.style.cursor = ''
   loadStarts()
-  let d = null
-  try { const r = await fetch(`${pathOf(p)}/data${q}`); if (r.ok) d = await r.json() } catch {}
+  let got = { kind: 'failed' }
+  try { const r = await fetch(`${pathOf(p)}/data${q}`); if (r.ok) got = { kind: 'ok', data: await r.json() } } catch {}
   if (n !== loads) return
   loadEnds(n)
-  unread = d ? null : p.view
+  unread = got.kind === 'ok' ? null : p.view
   hint()
   // A view that does not load leaves an empty page, not the view before it: the page shows only the view of its URL.
-  if (d) { warn(d.warnings); draw(d, fitNext()) } else { warn(); draw({ nodes: [], edges: [] }, false) }
+  if (got.kind === 'ok') { warn(got.data.warnings); draw(got.data, fitNext()) } else { warn(); draw(NO_DATA, false) }
   drawnAt = p
   renderPanel()
   nextFly()
@@ -755,30 +773,41 @@ function warn(list = []) {
   if (warnEl.hidden !== !list.length) warnEl.hidden = !list.length
   for (const w of list) console.warn(`quiver: ${w}`)
 }
+// The data of a view, from /data (store.mjs, drawView). No row holds a null: a fact that only some rows have is a list of
+// its own, by the index of the row.
+//   nodes: [[id, look]], and an edge names its two ends by their indexes in this list.
+//   positions: [[index, x, y]], for the nodes that have a position.
+//   nodeLabels, edgeLabels: [[label, [index]]], for the rows that have a label.
+//   edges: [[a, b, id, look, sort]]. A directed edge goes from a to b, and has the head of an arrow at b.
+const NO_DATA = { nodes: [], positions: [], nodeLabels: [], edges: [], edgeLabels: [] }
 function draw(d, fit) {
   const n = d.nodes.length
   const x = new Float32Array(n), y = new Float32Array(n), col = new Uint8Array(n * 4), pos = new Float32Array(n * 2)
   // radius: -1 for a node with no radius, a point. It fills rr of CURVE_VS, a GPU buffer, which holds numbers only.
   const radius = new Float32Array(n).fill(-1), names = new Array(n), colors = new Array(n)
   const pts = new Uint32Array(n), disc = [], discC = []
-  let placed = 0, np = 0
+  let np = 0
+  // A node with no position goes on a spiral, so that it shows before view.layout runs.
+  for (let i = 0; i < n; i++) { const a = i * 2.39996, rr = 10 * Math.sqrt(i); x[i] = rr * Math.cos(a); y[i] = rr * Math.sin(a) }
+  for (const [i, px, py] of d.positions) { x[i] = px; y[i] = py }
+  const placed = d.positions.length
+  const labelColors = new Array(n).fill(NO_LABEL_COLOR)
+  for (const [label, rows] of d.nodeLabels) { const c = colorOf(label); for (const i of rows) labelColors[i] = c }
+  const edgeLabels = new Map()
+  for (const [label, rows] of d.edgeLabels) for (const i of rows) edgeLabels.set(i, label)
   for (let i = 0; i < n; i++) {
-    let [id, label, px, py, look] = d.nodes[i]
-    // A node with no position goes on a spiral, so that it shows before view.layout runs.
-    if (px == null || py == null) { const a = i * 2.39996, rr = 10 * Math.sqrt(i); px = rr * Math.cos(a); py = rr * Math.sin(a) } else placed++
-    x[i] = px; y[i] = py; pos[2 * i] = px; pos[2 * i + 1] = py
+    const [id, look] = d.nodes[i], px = x[i], py = y[i]
+    pos[2 * i] = px; pos[2 * i + 1] = py
     const l = lookMap(look)
-    const c = l.has('color') ? hex(l.get('color')) : [...colorOf(label), 230]
+    const c = l.has('color') ? hex(l.get('color')) : [...labelColors[i], 230]
     col.set(c, 4 * i); colors[i] = c
     names[i] = l.has('title') ? l.get('title') : id
     if (l.has('radius')) { radius[i] = l.get('radius'); disc.push(px, py, radius[i]); discC.push(...c) } else pts[np++] = i
   }
   // A plain edge alone between two points is a line in the colors of its two ends (PLAIN_VS), or in the color of
   // its look, as the look gives it: a large view stays fast.
-  // An edge of the server is [a, b, label, id, look, sort]. A directed edge goes from a to b, and has the head of an
-  // arrow at b.
-  const ends = d.edges.filter(([a, b]) => a != null && b != null)
-  const looks = ends.map(e => e[4]?.length ? lookMap(e[4]) : NO_LOOK)
+  const ends = d.edges
+  const looks = ends.map(e => e[3].length ? lookMap(e[3]) : NO_LOOK)
   const shape = bends(ends.map(([a, b], i) => [a, b, Math.max(0, looks[i].get('width') ?? 0)]), n)
   // The free angles of the loops need all edges of each node: skip that work in a view with no loop.
   const loops = ends.some(([a, b]) => a === b) ? loopAngles(ends, x, y) : null, spreads = loops ? loopSpreads(ends, x, y, loops) : null
@@ -786,15 +815,16 @@ function draw(d, fit) {
   // one, by the index of the edge.
   const hit = {
     ends: ends.map(([a, b]) => [a, b]), shape, x, y, radius, loops: loops ?? new Array(ends.length).fill(-1), spreads: spreads ?? new Array(ends.length).fill(0),
-    ci: new Int32Array(ends.length).fill(-1), lineColor: new Map(), width: looks.map(l => Math.max(0, l.get('width') ?? 0)), directed: ends.map(e => e[5] === 'directed'),
-    id: ends.map(e => e[3]), title: ends.map((e, i) => looks[i].get('title') ?? e[2] ?? e[3]),
+    ci: new Int32Array(ends.length).fill(-1), lineColor: new Map(), width: looks.map(l => Math.max(0, l.get('width') ?? 0)), directed: ends.map(e => e[4] === 'directed'),
+    // The title of an edge: of its look, else its label, else its id.
+    id: ends.map(e => e[2]), title: ends.map((e, i) => looks[i].has('title') ? looks[i].get('title') : edgeLabels.has(i) ? edgeLabels.get(i) : e[2]),
   }
   const curve = [], curveS = [], curveRs = [], curveWs = [], curveC = [], curveA = [], titles = []
   // The plain lines, in typed arrays: a large view has many.
   const lineAbs = new Float32Array(ends.length * 4), lineA = new Uint8Array(ends.length * 4), lineB = new Uint8Array(ends.length * 4), lineArrows = new Float32Array(ends.length * 2); let lines = 0
   // The pairs of nodes with a curved edge between them, in both directions, for the marks of hidden edges (marks).
   const pairs = new Map(), plain = v => plainEdge(colors[v], ends.length)
-  ends.forEach(([a, b, , , , sort], i) => {
+  ends.forEach(([a, b, , , sort], i) => {
     const l = looks[i], [slot, room, n] = shape[i], loop = loops ? loops[i] : -1, directed = sort === 'directed'
     if (plainLook(l) && n === 1 && a !== b && radius[a] < 0 && radius[b] < 0) {
       lineAbs.set([x[a], y[a], x[b], y[b]], 4 * lines)
@@ -842,7 +872,7 @@ function draw(d, fit) {
     centers[0] = Math.min(centers[0], x[i]); centers[1] = Math.min(centers[1], y[i]); centers[2] = Math.max(centers[2], x[i]); centers[3] = Math.max(centers[3], y[i])
   }
   if (!n) { b = [-1, -1, 1, 1]; centers = [0, 0, 0, 0] }
-  G = { ids: d.nodes.map(v => v[0]), labels: d.nodes.map(v => v[1]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: lines + curveWs.length, lines, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, centers, placed, hit }
+  G = { ids: d.nodes.map(v => v[0]), names, radius, colors, titles, pairs: [...pairs.values()], x, y, edges: lines + curveWs.length, lines, points: np, discs: disc.length / 3, curves: curveWs.length, curveColors: new Uint8Array(curveC), bounds: b, centers, placed, hit }
   resetMini()
   if (fit) { fitView(); hasFit = true; moved() }
   dirty()
@@ -1548,8 +1578,15 @@ function drawLabels(v, picked) {
 // box, so the names, the marks and the sizes in px are those of that zoom, not of the window of the human.
 // The draw of the picture, the copy of the two canvases and the draw of the window again are in one task, so the
 // browser shows no frame between them and the human sees no change.
-function snapshot(box, px) {
-  const b = box ?? { x0: cam.x - innerWidth / cam.k / 2, y0: cam.y - innerHeight / cam.k / 2, x1: cam.x + innerWidth / cam.k / 2, y1: cam.y + innerHeight / cam.k / 2 }
+// ev: a snapshot event. Its area is 'box', with the box of the agent, or 'viewport': what this page shows.
+function snapshot(ev) {
+  const { px } = ev
+  let b
+  switch (ev.area) {
+    case 'box': b = ev.box; break
+    case 'viewport': b = { x0: cam.x - innerWidth / cam.k / 2, y0: cam.y - innerHeight / cam.k / 2, x1: cam.x + innerWidth / cam.k / 2, y1: cam.y + innerHeight / cam.k / 2 }; break
+    default: throw new Error(`quiver: a snapshot of an unknown area: ${JSON.stringify(ev.area)}`)
+  }
   // The server computes the same size (quiver.mjs, shotSize), and refuses a picture of another size.
   const bw = b.x1 - b.x0, bh = b.y1 - b.y0, k = px / Math.max(bw, bh), w = Math.max(1, Math.round(bw * k)), h = Math.max(1, Math.round(bh * k))
   const drew = paint({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, k, w, h, dpr: 1 }, true, { nodes: [], edges: [] })
@@ -1573,8 +1610,8 @@ async function answer(ev) {
   const drawn = drawnAt !== null && drawnAt.view === ev.view && segOf(drawnAt) === segOf(here())
   held = !drawn && here().view === ev.view ? ev : null
   if (!drawn || unread !== null || gl.isContextLost()) return
-  const { id, box, px } = ev
-  const { shot, width, height, zoom, ...rest } = snapshot(box, px)
+  const { id } = ev
+  const { shot, width, height, zoom, ...rest } = snapshot(ev)
   const blob = await new Promise(done => shot.toBlob(done, 'image/png'))
   const bytes = new Uint8Array(await blob.arrayBuffer())
   let text = ''
@@ -1762,24 +1799,25 @@ const link = (text, href) => { const a = document.createElement('a'); a.textCont
 // act of the human: it loads the URL of the link.
 function hint() {
   const p = here(), reload = () => link('reload', location.href)
-  let parts = null
+  // parts: what the hint says. With no part, the page hides the hint.
+  let parts = []
   if (es?.readyState === EventSource.CLOSED) parts = ['quiver is not running. ', reload()]
   else if (unread === p.view) parts = [`could not read view ${p.view}. `, reload()]
-  else if (newest === undefined || newest === p.view) parts = null
-  else if (newest === null) parts = [`the name ${p.name} was dropped`]
-  else if (p.name != null) parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${p.graph}/${p.name}${location.search}`)]
-  else parts = [link(`a newer view: ${newest}`, `${pathOf({ graph: p.graph, name: null, view: newest })}${location.search}`)]
+  else if (head.head === 'unknown' || head.head === 'view' && head.newest === p.view) parts = []
+  else if (head.head === 'dropped') parts = [`the name ${p.name} was dropped`]
+  else if (p.form === 'nameAt') parts = [link(`a newer view of ${p.name}`, `${ROOT}/g/${p.graph}/${p.name}${location.search}`)]
+  else parts = [link(`a newer view: ${head.newest}`, `${pathOf({ form: 'view', graph: p.graph, view: head.newest })}${location.search}`)]
   // A move to another view, and each event of the stream, call this: the hint keeps its nodes when it says the same.
   const next = document.createElement('div')
-  next.append(...parts ?? [])
+  next.append(...parts)
   if (hintEl.innerHTML !== next.innerHTML) hintEl.replaceChildren(...next.childNodes)
-  if (hintEl.hidden !== !parts) hintEl.hidden = !parts
+  if (hintEl.hidden !== !parts.length) hintEl.hidden = !parts.length
 }
 // The browser opens the stream again by itself after an error, with the SSE id of the last event in Last-Event-ID: the server
 // then sends the place of the page in the first event. A stream that the server ends for good is CLOSED: the hint says so.
 function listen() {
   es?.close()
-  newest = undefined
+  head = NO_HEAD
   const s = es = new EventSource(`${api('events')}&s=${SESSION}`)
   let first = false
   s.onerror = () => { if (s === es) hint() }
@@ -1789,13 +1827,26 @@ function listen() {
   s.onmessage = m => {
     if (s !== es) return
     const ev = JSON.parse(m.data)
-    if (ev.kind === 'fly') return flyTo(ev)
-    if (ev.kind === 'snapshot') return void answer(ev)
-    if (ev.kind === 'selection') return setSelection(served = { nodes: ev.nodes, edges: ev.edges })
-    // at: show `to`, a new entry of the history when it is not the URL; then the newest view, and the hint.
-    const moves = segOf(ev.to) !== segOf(here())
-    if (moves) history.pushState(null, '', `${pathOf(ev.to)}${location.search}`)
-    newest = ev.newest
+    switch (ev.kind) {
+      case 'fly': return flyTo(ev)
+      case 'snapshot': return void answer(ev)
+      case 'selection': return setSelection(served = { nodes: ev.nodes, edges: ev.edges })
+      case 'at': return at(ev)
+      // The server and the page are of one version, so this is a fault of one of them: the page does not act on it.
+      default: console.error(`quiver: an event of an unknown kind: ${JSON.stringify(ev.kind)}`)
+    }
+  }
+  // at: show the place of the event, a new entry of the history when it is not the URL; then the head, and the hint.
+  function at(ev) {
+    let next
+    switch (ev.head) {
+      case 'view': next = { head: 'view', newest: ev.newest }; break
+      case 'dropped': next = { head: 'dropped' }; break
+      default: console.error(`quiver: an at with an unknown head: ${JSON.stringify(ev.head)}`); return
+    }
+    const moves = segOf(ev) !== segOf(here())
+    if (moves) history.pushState(null, '', `${pathOf(ev)}${location.search}`)
+    head = next
     if (moves) show(); else hint()
     if (first) { first = false; moved() }
   }
@@ -1814,7 +1865,7 @@ function nextFly() {
   while (!flying && queue.length && drawnAt) {
     const { ev, place } = queue[0]
     let target
-    if (ev.node != null) {
+    if (ev.to === 'node') {
       const at = segOf(here()) === segOf(place)
       // Only show() sets drawnAt, and it calls nextFly at its end: each change of the URL (an at, Back) starts a show().
       if (at && segOf(drawnAt) !== segOf(place)) return
@@ -1822,11 +1873,18 @@ function nextFly() {
       queue.shift()
       if (i < 0) continue
       target = { x: G.x[i], y: G.y[i], k: ev.zoom }
+    } else if (ev.to === 'box') {
+      queue.shift()
+      target = fitTo(ev.box, innerWidth, innerHeight)
+    } else if (ev.to === 'point') {
+      queue.shift()
+      target = { x: ev.x, y: ev.y, k: ev.zoom }
     } else {
       queue.shift()
-      target = ev.box != null ? fitTo(ev.box, innerWidth, innerHeight) : { x: ev.x, y: ev.y, k: ev.zoom }
+      console.error(`quiver: a fly to an unknown target: ${JSON.stringify(ev.to)}`)
+      continue
     }
-    const ms = document.hidden ? 0 : ev.ms ?? 700
+    const ms = document.hidden ? 0 : ev.ms
     if (ms > 0) { flying = { t0: performance.now(), ms, from: { ...cam }, to: target }; dirty() }
     else { cam.x = target.x; cam.y = target.y; cam.k = target.k; moved(); dirty() }
   }
@@ -1853,7 +1911,7 @@ function pixel(x, y) {
   gl.readPixels(Math.floor(x * devicePixelRatio), cv.height - 1 - Math.floor(y * devicePixelRatio), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out)
   return [...out]
 }
-window.__quiver = { cam, PAN_PX_PER_S, get G() { return G }, get selection() { return sel }, get place() { return here() }, get newest() { return newest }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, pixel, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
+window.__quiver = { cam, PAN_PX_PER_S, get G() { return G }, get selection() { return sel }, get place() { return here() }, get head() { return head }, get hint() { return hintEl.hidden ? null : hintEl.textContent }, get loading() { return loadEl.classList.contains('run') }, get fps() { return fps }, pixel, renderer: (() => { const d = gl.getExtension('WEBGL_debug_renderer_info'); return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) })() }
 </script>
 </body>
 </html>

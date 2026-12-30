@@ -1312,8 +1312,8 @@ test('looks: view.show takes a look with an id, and view.nodeLooks gives each fi
   assert.deepEqual(ops['view.nodeLooks']('/g/G/main'), [['b', nodeLook(3, '#f80', none)]], 'a node with no look has no row')
   assert.deepEqual(ops['view.edgeLooks']('/g/G/main'), [['ab', { width: 0.5, color: none, title: 'knows' }]])
   const d = s.drawView(s.viewOf('G', 'main'))
-  assert.deepEqual(d.nodes.map(n => n[4]), [[], [['radius', 3], ['color', '#f80']]])
-  assert.deepEqual(d.edges.map(e => e[4]), [[['width', 0.5], ['title', 'knows']]])
+  assert.deepEqual(d.nodes.map(n => n[1]), [[], [['radius', 3], ['color', '#f80']]])
+  assert.deepEqual(d.edges.map(e => e[3]), [[['width', 0.5], ['title', 'knows']]])
   done()
 })
 
@@ -1402,7 +1402,7 @@ test('looks: a change of a look only is a change of the drawn view', () => {
   const w = s.task('l', () => ops['view.look']('/g/G/main', { nodes: [{ id: 'a', color: '#f00' }], edges: [{ id: 'ab', width: 2 }] }))
   const dv = s.drawView(v), dw = s.drawView(w)
   assert.deepEqual(dw.nodes.filter((n, i) => JSON.stringify(n) !== JSON.stringify(dv.nodes[i])).map(n => n[0]), ['a'])
-  assert.deepEqual(dw.edges.map(e => [e[3], e[4]]), [['ab', [['width', 2]]]])
+  assert.deepEqual(dw.edges.map(e => [e[2], e[3]]), [['ab', [['width', 2]]]])
   done()
 })
 

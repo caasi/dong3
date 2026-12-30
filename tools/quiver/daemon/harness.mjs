@@ -3,8 +3,14 @@ import https from 'node:https'
 import { sleep, world } from '../harness.mjs'
 
 export const sub = (pageUrl, part) => { const u = new URL(pageUrl); return `${u.origin}${u.pathname}/${part}${u.search}` }
-// The one event of the stream protocol, in short: [name, view, newest] of each at.
-export const atsOf = ev => ev.ats().map(e => [e.to.name, e.to.view, e.newest])
+// One row for each at event, short enough to compare many: [name, view, newest]. In a row of this test helper, null
+// in the place of the name says that the place has no name, and null in the place of newest that the name was dropped.
+export const atsOf = ev => ev.ats().map(e => [e.form === 'view' ? null : e.name, e.view, e.head === 'dropped' ? null : e.newest])
+// What /data says of the nodes of a view: their rows, their positions and their labels. The view id is not in it, so
+// the data of two views can be compared.
+export const nodesOfData = d => ({ nodes: d.nodes, positions: d.positions, nodeLabels: d.nodeLabels })
+// The place of an at event: the event without its kind, its head and its SSE id.
+export const placeOfAt = ({ kind, head, newest, id, ...place }) => place
 export const closeAll = async (...evs) => { for (const ev of evs) ev.req.destroy(); await sleep(200) }
 
 /** The HTTPS client of a world: it trusts the CA of that world. */

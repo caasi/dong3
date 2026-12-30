@@ -8,9 +8,9 @@ import { closed } from './harness.mjs'
 import { nav, nodesOf, segOf, hintOf, segIs, drawnIs, hintIs } from './nav.mjs'
 
 // The server, the browser and the graphs of this file: before makes them, and each test reads them.
-let call, run, newPage, idOf, A, B, C, url, withRef, open, pagesOf, refresh
+let call, run, newPage, takeFaults, idOf, A, B, C, url, withRef, open, pagesOf, refresh
 before(async () => {
-  ;({ call, run, newPage, idOf, A, B, C, url, withRef, open, pagesOf, refresh } = await nav())
+  ;({ call, run, newPage, takeFaults, idOf, A, B, C, url, withRef, open, pagesOf, refresh } = await nav())
 })
 after(end)
 
@@ -48,7 +48,7 @@ test('a move of the name: the page at the newest view follows with a new entry; 
   // A click on the hint is an act of the human: the bare name answers 302 to the newest view, as a new entry.
   await page.click('#hint a')
   await segIs(page, `a/:${A3}`)
-  await page.waitForFunction(() => window.__quiver?.newest !== undefined && window.__quiver.G.ids.length === 4, null, { timeout: 8000 })
+  await page.waitForFunction(() => ['view', 'dropped'].includes(window.__quiver?.head.head) && window.__quiver.G.ids.length === 4, null, { timeout: 8000 })
   assert.equal(await hintOf(page), null)
   await closed(ctx)
 })
@@ -86,7 +86,7 @@ test('cam.go sends the page to another graph with no reload: the title, the came
   await drawnIs(page, ['m1', 'm2', 'm3'])
   assert.equal(await page.evaluate(() => window.__doc), 1, 'the same document: no reload')
   assert.equal(await page.title(), 'quiver: h')
-  assert.deepEqual(await page.evaluate(() => window.__quiver.place), { graph: 'h', name: 'main', view: H })
+  assert.deepEqual(await page.evaluate(() => window.__quiver.place), { form: 'nameAt', graph: 'h', name: 'main', view: H })
   const cam1 = await page.evaluate(() => ({ ...window.__quiver.cam }))
   assert.deepEqual([cam1.x, cam1.y, cam1.k], [cam0.x, cam0.y, cam0.k], 'the camera stays: the agent flies after the go')
   assert.equal(await hintOf(page), null)
@@ -169,11 +169,28 @@ test('a reload keeps the place of the URL; a page at an older view still has the
   const { ctx, page } = await open(withRef(`a/:${A}`))
   await hintIs(page, 'a newer view of a')
   await page.reload()
-  await page.waitForFunction(() => window.__quiver?.newest !== undefined, null, { timeout: 15000 })
+  await page.waitForFunction(() => ['view', 'dropped'].includes(window.__quiver?.head.head), null, { timeout: 15000 })
   assert.equal(await segOf(page), `a/:${A}`)
   await hintIs(page, 'a newer view of a')
   assert.ok(head !== A)
   await closed(ctx)
+})
+
+test('an event of an unknown kind is reported and does not move the page', async () => {
+  const { ctx, page } = await newPage()
+  assert.deepEqual(takeFaults(), [], 'no page fault before this test')
+  // A stream that this test writes: the at of the URL, then an event that has the fields of another place but an
+  // unknown kind. The unknown event comes last, so that no later at hides a page that moved to its place.
+  const at = { form: 'nameAt', graph: 'g', name: 'a', view: A }
+  const body = [{ kind: 'at', ...at, head: 'view', newest: A }, { kind: 'mystery', ...at, name: 'b', view: B }].map(e => `data: ${JSON.stringify(e)}\n\n`).join('')
+  await page.route('**/events?*', r => r.fulfill({ status: 200, contentType: 'text/event-stream', body }))
+  const reported = new Promise(done => page.on('console', m => { if (m.text().includes('an event of an unknown kind')) done() }))
+  await page.goto(withRef(`a/:${A}`))
+  await reported
+  assert.equal(await segOf(page), `a/:${A}`, 'the page stays at its URL')
+  // The browser opens the stream again after its end, so the report can come more than one time: the page closes first.
+  await closed(ctx)
+  assert.deepEqual([...new Set(takeFaults())], ['quiver: an event of an unknown kind: "mystery"'], 'the console has the report')
 })
 
 test('a view whose data does not load shows the hint with a reload link', async () => {

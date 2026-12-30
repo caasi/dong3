@@ -981,9 +981,10 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
     },
     names: ofGraph(graph =>q('SELECT name, view FROM vname WHERE graph = ? AND v1 IS NULL ORDER BY name').all(graph).map(r => ({ name: r.name, view: r.view }))),
     allNames: read(() => q('SELECT graph, name, view FROM vname WHERE v1 IS NULL ORDER BY graph, name').all().map(r => ({ graph: r.graph, name: r.name, view: r.view }))),
-    // For the page: the nodes of a view with their first label, position and look, and the edges of its version
-    // whose two ends are in the view, as two node indexes, with their looks and their sorts ('directed': from the
-    // first index to the second; 'undirected'). One read transaction for the reads.
+    // For the page: the nodes of a view with their looks, and the edges of its version whose two ends are in the
+    // view, as two node indexes, with their ids, looks and sorts ('directed': from the first index to the second;
+    // 'undirected'). The positions, the first label of each node and the label of each edge are lists of their
+    // own (see the return). One read transaction for the reads.
     // warnings: the mismatch of the view and its version. The page draws what it can and shows the warnings.
     // check: false skips mismatch, and gives no warnings key: for a view that is drawn only to compare, as the
     // old view of a change. Do not cache the warnings of a view: another program can break it later.
@@ -1001,12 +1002,28 @@ export function openStore(file, owner = { id: 'local', pid: process.pid }, { fro
           AND e.src IN (SELECT id FROM view_node WHERE view = ?) AND e.tgt IN (SELECT id FROM view_node WHERE view = ?) ORDER BY e.id`).all(w, row.graph, ...ae, w, w)
       } finally { if (own) db.exec('COMMIT') }
       const index = new Map(nodes.map((n, i) => [n.id, i]))
+      // An end in view_node that the version does not have is not drawn, so its edge is not either. mismatch
+      // names that node in warnings. Else the page reads a node that is not there.
+      const drawn = edges.filter(e => index.has(e.src) && index.has(e.tgt))
+      // [[label, [index]]]: each label one time, in the order of its first row, with the indexes of its rows.
+      const byLabel = labels => {
+        const groups = new Map()
+        for (const [i, label] of labels.entries()) {
+          if (label == null) continue
+          if (!groups.has(label)) groups.set(label, [])
+          groups.get(label).push(i)
+        }
+        return [...groups]
+      }
+      // No row holds a null. A fact that only some rows have is a list of its own, by the index of the row: a
+      // node with no position has no row in positions, and a node or an edge with no label is in no group.
       return {
         view: row.id, graph: row.graph, version: row.at,
-        nodes: nodes.map(n => [n.id, JSON.parse(n.labels)[0] ?? null, n.x, n.y, lookRows(n.look)]),
-        // An end in view_node that the version does not have is not drawn, so its edge is not either. mismatch
-        // names that node in warnings. Else the page reads a node that is not there.
-        edges: edges.filter(e => index.has(e.src) && index.has(e.tgt)).map(e => [index.get(e.src), index.get(e.tgt), e.label, e.id, lookRows(e.look), e.sort]),
+        nodes: nodes.map(n => [n.id, lookRows(n.look)]),
+        positions: nodes.flatMap((n, i) => n.x == null || n.y == null ? [] : [[i, n.x, n.y]]),
+        nodeLabels: byLabel(nodes.map(n => JSON.parse(n.labels)[0])),
+        edges: drawn.map(e => [index.get(e.src), index.get(e.tgt), e.id, lookRows(e.look), e.sort]),
+        edgeLabels: byLabel(drawn.map(e => e.label)),
         ...check ? { warnings } : {},
       }
     },

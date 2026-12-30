@@ -7,7 +7,7 @@
 \*   a go to t: the stream goes to t.
 \* A commit and a notification are two steps: several commits can come before one notification (the watcher of
 \* quiver.mjs reads PRAGMA data_version each second, and notify reads every commit since the last one it sent).
-\* The rest is NavPage.tla: one event kind {to, newest}, the SSE id [id, at], Last-Event-ID, the acts of the human.
+\* The rest is NavPage.tla: one event kind (to and newest of the model: the place and the head in quiver.mjs), the SSE id [id, at], Last-Event-ID, the acts of the human.
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS MaxV, MaxHuman, MaxGo, MaxDrop,
@@ -22,7 +22,7 @@ CONSTANTS MaxV, MaxHuman, MaxGo, MaxDrop,
 Ids == 1..MaxV
 VARIABLES par, nv, pend,  \* the store: the parent of each view (0: none), the number of views, a commit not notified
           hist, pos, known, pc, url, lei, chan, reg, sid,
-          snew,           \* the server: the newest view in the last event of the stream (st.newest)
+          snew,           \* the server: the newest view in the last event of the stream (st.head)
           nh, ngo, ndrop, fol, gv
 
 vars == <<par, nv, pend, hist, pos, known, pc, url, lei, chan, reg, sid, snew, nh, ngo, ndrop, fol, gv>>
@@ -64,7 +64,8 @@ Commit(p) ==
   /\ nv' = nv + 1 /\ par' = [par EXCEPT ![nv + 1] = p] /\ pend' = TRUE
   /\ UNCHANGED <<hist, pos, known, pc, url, lei, chan, reg, sid, snew, nh, ngo, ndrop, fol, gv>>
 
-\* notify in quiver.mjs: n = newestAt(st, seq); skip when n = st.newest; a stream at st.newest goes to n; then sendAt.
+\* notify in quiver.mjs: head = newestAt(st.at, seq); skip when head is the same as st.head; a stream at the newest view
+\* of st.head goes to the newest view of head; then sendAt.
 Notify ==
   /\ pend /\ pend' = FALSE
   /\ IF reg = "none" \/ NW(sid) = snew
