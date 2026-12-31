@@ -11,7 +11,7 @@ export const last = ev => sels(ev).at(-1)
 export function selection({ a, request, events, runOk, newestOf, placeUrl }) {
   const postSel = (url, o) => request(sub(url, 'selection'), { method: 'POST', body: typeof o === 'string' ? o : JSON.stringify(o) })
   const selectionOf = async (path, who = a) => runOk(`return yield cam.selection(${JSON.stringify(path)})`, who)
-  const selectAt = async (path, o, who = a) => runOk(`return yield cam.select(${JSON.stringify(path)}, ${JSON.stringify(o)})`, who)
+  const selectAt = async (path, tab, o, who = a) => runOk(`return yield cam.select(${JSON.stringify(path)}, ${JSON.stringify({ session: `websession-${tab}`, ...o })})`, who)
   const viewUrl = (graph, view) => placeUrl(graph, `:${view}`)
   async function pageAt(url, tab) {
     const ev = events(`${sub(url, 'events')}&s=websession-${tab}`)

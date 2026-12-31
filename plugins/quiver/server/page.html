@@ -714,8 +714,7 @@ function colorOf(label) {
   }
   return palette.get(label)
 }
-// Until the first fit, the human sees no graph: the page sends no viewport, and cam.viewport gives none
-// (or the viewport of another page).
+// Until the first fit, the human sees no graph: the page sends no viewport, and cam.viewport gives none.
 let hasFit = false
 // The camera fits the next view on the first draw, and when the page shows no node, so that the nodes that
 // come are on the screen. A full read and a change in place use the same rule.
@@ -1817,12 +1816,12 @@ function moved() {
   // 300 ms with no move: the camera is at rest, unless a fly of the queue plays (restStale).
   sendTimer = setTimeout(() => { sendViewport(v); dotsAtRest() }, 300)
 }
-// The URL goes with the viewport: the server stores it on the streams at the place of the URL. An at can move the stream while the
-// POST is on its way, and the server answers 409 for the old place: the page then sends its camera of now to its URL of now. Not
-// the refused value: a newer viewport can be at the server already, and the old one would replace it.
+// The URL goes with the viewport: the server stores it on the stream of this web session at the place of the URL. An at can
+// move the stream while the POST is on its way, and the server answers 409 for the old place: the page then sends its camera
+// of now to its URL of now. Not the refused value: a newer viewport can be at the server already, and the old one would replace it.
 function sendViewport(v) {
   const url = api('viewport')
-  fetch(url, { method: 'POST', body: JSON.stringify(v) }).then(r => { if (r.status === 409 && api('viewport') !== url) moved() }).catch(() => {})
+  fetch(url, { method: 'POST', body: JSON.stringify({ session: SESSION, ...v }) }).then(r => { if (r.status === 409 && api('viewport') !== url) moved() }).catch(() => {})
 }
 
 // --- the stream and the hint

@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { end, sleep } from '../harness.mjs'
-import { start, closed } from './harness.mjs'
+import { start, closed, sessionOf } from './harness.mjs'
 import { sel, at, selOf, none, clickAt, shiftClick, panelText } from './sel.mjs'
 
 // The server, the browser and the graphs of this file: before makes them, and each test reads them.
@@ -15,7 +15,7 @@ before(async () => {
 after(end)
 
 test('the panel shows the details of one item as text, a list for more, and Close ends the selection', async () => {
-  const { ctx, page } = await openSel()
+  const { ctx, page } = await openSel(), session = await sessionOf(page)
   assert.equal(await page.locator('#panel').isVisible(), false)
   // The sum of the alpha of the canvas of the names: less while the names of items that are not selected are dim.
   const ink = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -29,7 +29,7 @@ test('the panel shows the details of one item as text, a list for more, and Clos
   await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))
   const some = await ink()
   assert.ok(some < bright, `the names of the other items are dim: ${some} < ${bright}`)
-  await run(`yield cam.select('/g/s/main', { nodes: ['a', 'b', 'c', 'd', 'e'] })`)
+  await run(`yield cam.select('/g/s/main', { session: '${session}', nodes: ['a', 'b', 'c', 'd', 'e'] })`)
   await page.waitForFunction(() => window.__quiver.selection.nodes.length === 5)
   const allNodes = await ink()
   assert.ok(allNodes > some, `a selected item keeps its name: ${allNodes} > ${some}`)
@@ -79,10 +79,10 @@ test('each selected item has a row, and the list scrolls inside the panel; a sho
     yield g.addNodes('/g/many', ${JSON.stringify(ids.map(id => ({ id })))})
     yield view.show('/g/many/main', ${JSON.stringify(ids)})
   })`)
-  const { ctx, page } = await openSel()
-  await run(`yield cam.go('/g/s/main', '/g/many/main')`)
+  const { ctx, page } = await openSel(), session = await sessionOf(page)
+  await run(`yield cam.go('/g/s/main', '/g/many/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 300)
-  await run(`yield cam.select('/g/many/main', { nodes: ${JSON.stringify(ids)} })`)
+  await run(`yield cam.select('/g/many/main', { session: '${session}', nodes: ${JSON.stringify(ids)} })`)
   await page.waitForFunction(() => window.__quiver.selection.nodes.length === 300)
   assert.equal(await page.locator('#panel .row').count(), 300)
   assert.ok(await page.evaluate(() => { const p = document.getElementById('panel'), s = p.querySelector('.scroll'); return s.scrollHeight > s.clientHeight && p.scrollHeight === p.clientHeight && p.getBoundingClientRect().bottom < innerHeight }), 'the list scrolls, the panel does not')
@@ -104,10 +104,10 @@ test('each selected item has a row, and the list scrolls inside the panel; a sho
   assert.ok(await page.evaluate(() => { const b = document.querySelector('#panel h1').getBoundingClientRect(), p = document.getElementById('panel').getBoundingClientRect(); return b.top >= p.top && b.bottom <= p.bottom }), 'the title is inside the panel')
   // A selection event renders the list again: its scroll position stays.
   const scrollTop = () => page.evaluate(() => document.querySelector('#panel .scroll').scrollTop)
-  await run(`yield cam.select('/g/many/main', { nodes: ${JSON.stringify(ids.slice(0, 299))} })`)
+  await run(`yield cam.select('/g/many/main', { session: '${session}', nodes: ${JSON.stringify(ids.slice(0, 299))} })`)
   await page.waitForFunction(() => window.__quiver.selection.nodes.length === 299)
   assert.equal(await scrollTop(), 3000, 'the list keeps its place when the selection changes')
-  await run(`yield cam.select('/g/many/main', { nodes: ${JSON.stringify(ids)} })`)
+  await run(`yield cam.select('/g/many/main', { session: '${session}', nodes: ${JSON.stringify(ids)} })`)
   await page.waitForFunction(() => window.__quiver.selection.nodes.length === 300)
   assert.equal(await scrollTop(), 3000)
   await page.locator('#panel .row').nth(before.first + 3).click()
@@ -134,7 +134,7 @@ test('BACK returns to the place in a list of edges and in the edges of a node, a
     yield g.addNodes('/g/hub2', [{ id: 'h' }, { id: 'x' }])
     yield view.show('/g/hub2/main', ['h', 'x'])
   })`)
-  const { ctx, page } = await openSel()
+  const { ctx, page } = await openSel(), session = await sessionOf(page)
   const title = text => page.waitForFunction(t => document.querySelector('#panel h1')?.textContent === t, text)
   const scroll = top => page.evaluate(top => { document.querySelector('#panel .scroll').scrollTop = top }, top)
   // The first row that shows, by its item: a scroll position alone does not say which row is there.
@@ -143,13 +143,13 @@ test('BACK returns to the place in a list of edges and in the edges of a node, a
     return { top: p.scrollTop, first: [...p.querySelectorAll('.row')].find(r => r.getBoundingClientRect().bottom > top).dataset.item }
   })
   // The second graph has a selection with the same value as the first one will have.
-  await run(`yield cam.go('/g/s/main', '/g/hub2/main')`)
+  await run(`yield cam.go('/g/s/main', '/g/hub2/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
-  await run(`yield cam.select('/g/hub2/main', { nodes: ['h'] })`)
+  await run(`yield cam.select('/g/hub2/main', { session: '${session}', nodes: ['h'] })`)
   await title('h')
-  await run(`yield cam.go('/g/hub2/main', '/g/hub/main')`)
+  await run(`yield cam.go('/g/hub2/main', '/g/hub/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 101)
-  await run(`yield cam.select('/g/hub/main', { edges: ${JSON.stringify(edges)} })`)
+  await run(`yield cam.select('/g/hub/main', { session: '${session}', edges: ${JSON.stringify(edges)} })`)
   await page.waitForFunction(() => window.__quiver.selection.edges.length === 100)
   assert.deepEqual(await page.locator('#panel .row[data-item="edge e000"] .dot').evaluateAll(ds => ds.map(d => d.style.background)), ['rgb(255, 0, 0)', 'rgb(0, 255, 0)'], 'the dots of an edge row have the colors of its source and its target')
   assert.ok(await page.evaluate(() => { const s = document.querySelector('#panel .scroll'); return s.scrollWidth <= s.clientWidth }), 'a row is not wider than the list')
@@ -162,12 +162,12 @@ test('BACK returns to the place in a list of edges and in the edges of a node, a
   await page.getByRole('button', { name: 'BACK' }).click()
   await sleep(200)
   assert.deepEqual(await shows(), inList, 'BACK shows the same rows of a list of edges')
-  await run(`yield cam.select('/g/hub/main', { edges: ${JSON.stringify(edges.slice(0, 99))} })`)
+  await run(`yield cam.select('/g/hub/main', { session: '${session}', edges: ${JSON.stringify(edges.slice(0, 99))} })`)
   await page.waitForFunction(() => window.__quiver.selection.edges.length === 99)
   await sleep(200)
   assert.deepEqual(await shows(), inList, 'a list of edges keeps its rows when the selection changes below them')
   // The details of a node load again at BACK: its edges come back at the place that they had.
-  await run(`yield cam.select('/g/hub/main', { nodes: ['h'] })`)
+  await run(`yield cam.select('/g/hub/main', { session: '${session}', nodes: ['h'] })`)
   await page.waitForFunction(() => document.querySelectorAll('#panel .row').length === 100)
   for (let top = 500; top <= 1500; top += 500) { await scroll(top); await sleep(50) }
   const inNode = await shows()
@@ -184,12 +184,12 @@ test('BACK returns to the place in a list of edges and in the edges of a node, a
   await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
   await page.locator('#panel .row[data-item="node n000"]').click()
   await title('n000')
-  await run(`yield cam.go('/g/hub/main', '/g/hub2/main')`)
+  await run(`yield cam.go('/g/hub/main', '/g/hub2/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
   await title('h')
   assert.equal(await page.getByRole('button', { name: 'BACK' }).count(), 0, 'the items that were open in another graph are gone')
   // And a view that drops the open item does not show it: the panel returns to the last item that the view has.
-  await run(`yield cam.go('/g/hub2/main', '/g/hub/main')`)
+  await run(`yield cam.go('/g/hub2/main', '/g/hub/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 101)
   await page.locator('#panel .row[data-item="edge e001"]').click()
   await page.waitForFunction(() => document.getElementById('panel').innerText.includes('ENDS'))
@@ -212,10 +212,10 @@ test('a long title scrolls with the details of its item, and CLOSE stays', async
     yield view.show('/g/long/main', [{ id: 'n', title: ${JSON.stringify('word '.repeat(200))} }, 'm'])
     yield view.place('/g/long/main', [['n', 0, 0], ['m', 300, 0]])
   })`)
-  const { ctx, page } = await openSel()
-  await run(`yield cam.go('/g/s/main', '/g/long/main')`)
+  const { ctx, page } = await openSel(), session = await sessionOf(page)
+  await run(`yield cam.go('/g/s/main', '/g/long/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 2)
-  await run(`yield cam.select('/g/long/main', { nodes: ['n'] })`)
+  await run(`yield cam.select('/g/long/main', { session: '${session}', nodes: ['n'] })`)
   await page.waitForFunction(() => document.getElementById('panel').innerText.includes('the end'))
   const inPanel = sel => page.evaluate(sel => {
     const p = document.getElementById('panel').getBoundingClientRect(), list = [...document.querySelectorAll(sel)], b = list.at(-1).getBoundingClientRect()
@@ -257,9 +257,9 @@ test('a long title scrolls with the details of its item, and CLOSE stays', async
     yield view.place('/g/long2/main', [['n', 0, 0]])
   })`)
   await page.route('**/g/long2/**/node?*', async r => { await sleep(1500); await r.continue() })
-  await run(`yield cam.go('/g/long/main', '/g/long2/main')`)
+  await run(`yield cam.go('/g/long/main', '/g/long2/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 1)
-  await run(`yield cam.select('/g/long2/main', { nodes: ['n'] })`)
+  await run(`yield cam.select('/g/long2/main', { session: '${session}', nodes: ['n'] })`)
   await page.waitForFunction(() => window.__quiver.selection.nodes.length === 1)
   await sleep(300)
   assert.equal((await panelText(page)).includes('the end'), false, 'no details of the same id in another graph')
@@ -272,10 +272,10 @@ test('a long title scrolls with the details of its item, and CLOSE stays', async
     yield view.show('/g/same/main', ['a', 'b', 'c', 'd'].map(id => ({ id, title: 'same' })))
     yield view.place('/g/same/main', [['a', 0, 0], ['b', 100, 0], ['c', 200, 0], ['d', 300, 0]])
   })`)
-  await run(`yield cam.go('/g/long2/main', '/g/same/main')`)
+  await run(`yield cam.go('/g/long2/main', '/g/same/main', { session: '${session}' })`)
   await page.waitForFunction(() => window.__quiver.G.ids.length === 4)
   for (const [ids, first] of [[['a', 'b'], 'is a'], [['c', 'd'], 'is c']]) {
-    await run(`yield cam.select('/g/same/main', { nodes: ${JSON.stringify(ids)} })`)
+    await run(`yield cam.select('/g/same/main', { session: '${session}', nodes: ${JSON.stringify(ids)} })`)
     await page.waitForFunction(ids => JSON.stringify(window.__quiver.selection.nodes) === JSON.stringify(ids), ids)
     await page.locator('#panel .row').first().click()
     await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))

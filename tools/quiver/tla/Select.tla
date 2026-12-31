@@ -8,10 +8,10 @@
 \*   R3 when a stream of a web session opens or moves, the server cuts the value to the view and keeps the cut value.
 \*   R4 the server sends the value to the stream after each change (Echo for a POST) and after each open and move.
 \*   R5 a page shows a click at once, but each selection event replaces what it shows.
-\*   R6 cam.select sets the value of each web session that has a stream at the place, cut to its view. It also sets the
-\*      value of each web session that is away from the place: no stream, a kept value that is not empty, and the place
-\*      as the view of its last stream. That value is cut to that view. The page gets it when its stream opens again
-\*      (R3, R4).
+\*   R6 cam.select sets the value of the web session that it names, when that web session has a stream at the place, cut
+\*      to its view. It also sets the value when the web session is away from the place: no stream, a kept value that is
+\*      not empty, and the place as the view of its last stream. That value is cut to that view. The page gets it when
+\*      its stream opens again (R3, R4).
 \* The model does not have the time that a kept value stays after the last stream closed.
 \* The model takes as given: the events of one stream arrive in order (SSE), a web session has at most one stream, and
 \* one graph (the values of two graphs do not meet). A POST can pass another: then the earlier click can be the result,
@@ -67,15 +67,13 @@ Deliver(m) ==
 Away(p) == srvView[p] = NoStream /\ val[p] # {}
 
 \* cam.select (R6).
-Agent(w, s) ==
-  LET open == {p \in Pages : srvView[p] = w}
-      away == {p \in Pages : Away(p) /\ last[p] = w}
+Agent(p, w, s) ==
+  LET open == srvView[p] = w
+      away == Away(p) /\ last[p] = w
   IN /\ acts < MaxActs
-     /\ open \cup away # {}
-     /\ val' = [p \in Pages |-> IF p \in open THEN s \cap Has(w)
-                                 ELSE IF p \in away THEN (IF CutAway THEN s \cap Has(w) ELSE s)
-                                 ELSE val[p]]
-     /\ evts' = [p \in Pages |-> IF p \in open THEN Append(evts[p], Sel(w, s \cap Has(w))) ELSE evts[p]]
+     /\ open \/ away
+     /\ val' = [val EXCEPT ![p] = IF open \/ CutAway THEN s \cap Has(w) ELSE s]
+     /\ evts' = IF open THEN [evts EXCEPT ![p] = Append(@, Sel(w, s \cap Has(w)))] ELSE evts
      /\ acts' = acts + 1
      /\ UNCHANGED <<srvView, last, pgView, pgSel, msgs, moves>>
 
@@ -121,7 +119,7 @@ Recv(p) ==
   /\ UNCHANGED <<val, srvView, last, msgs, acts, moves>>
 
 Next == \/ \E p \in Pages : \E s \in SUBSET Has(pgView[p]) : Click(p, s)
-        \/ \E w \in Views : \E s \in SUBSET Has(1) : Agent(w, s)
+        \/ \E p \in Pages : \E w \in Views : \E s \in SUBSET Has(1) : Agent(p, w, s)
         \/ \E m \in msgs : Deliver(m)
         \/ \E p \in Pages : \E v \in Views : Move(p, v) \/ Leave(p, v)
         \/ \E p \in Pages : Open(p) \/ Recv(p)
@@ -139,4 +137,6 @@ Quiet == msgs = {} /\ \A p \in Pages : srvView[p] # NoStream /\ evts[p] = <<>>
 Agree == Quiet => \A p \in Pages : pgView[p] = srvView[p] /\ pgSel[p] = val[p]
 \* A POST sets no value of another web session (R1).
 Own == [][\A m \in msgs : m \notin msgs' => \A q \in Pages : q # m.from => val'[q] = val[q]]_vars
+\* No step sets the values of two web sessions (R1): cam.select sets only the one that it names.
+One == [][\A p, q \in Pages : val'[p] # val[p] /\ val'[q] # val[q] => p = q]_vars
 ====

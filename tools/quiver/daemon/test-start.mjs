@@ -22,7 +22,7 @@ test('the text of the server fits the limits of Claude Code, and the tool refere
   const tools = await a.tools()
   assert.deepEqual(['run', 'reference', 'view'].filter(n => !tools.some(t => t.name === n)), [])
   for (const t of tools) assert.ok(t.description.length <= 4096, `${t.name}: ${t.description.length}`)
-  const paragraphs = { g: ['Paths', 'Graphs', 'Edges', 'Words', 'Homomorphisms', 'Showing a hom', 'Undo', 'Stored data'], view: ['Views', 'Pages of a view', 'Looks', 'Boxes', 'Warnings'], io: ['Files'], cam: ['Pages', 'Places', 'Camera', 'Pictures', 'Picture of the page', 'Picture of a view', 'Results of a picture', 'Selection'] }
+  const paragraphs = { g: ['Paths', 'Graphs', 'Edges', 'Words', 'Homomorphisms', 'Showing a hom', 'Undo', 'Stored data'], view: ['Views', 'Pages of a view', 'Looks', 'Boxes', 'Warnings'], io: ['Files'], cam: ['Pages', 'Places', 'Sessions', 'Camera', 'Pictures', 'Picture of the page', 'Picture of a view', 'Results of a picture', 'Selection'] }
   for (const topic of NAMESPACES) {
     const r = await a.call('reference', { topic })
     assert.ok(!r.isError && r.content[0].text.includes(`declare namespace ${topic}`), topic)
@@ -32,7 +32,7 @@ test('the text of the server fits the limits of Claude Code, and the tool refere
   const camLines = (await a.call('reference', { topic: 'cam' })).content[0].text.split('\n')
   const pictures = camLines.find(line => line.startsWith('Pictures: '))
   assert.match(pictures, /Use cam\.snapshot when the user refers to what the page shows/)
-  assert.match(camLines.find(line => line.startsWith('Picture of the page: ')), /First read cam\.selection\(at\), and take the session of the row of the page/)
+  assert.match(camLines.find(line => line.startsWith('Sessions: ')), /First read cam\.selection\(at\), and take the session of the row of the page/)
   assert.match(pictures, /Use cam\.render to examine a layout, or a part that the user does not look at/)
   assert.match(tools.find(t => t.name === 'run').description, /call the quiver tool reference/)
   const rules = initA.instructions.split('\n- ').slice(1)

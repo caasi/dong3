@@ -52,7 +52,7 @@ let runs = Promise.resolve()  // one run at a time in a session: the store has o
 // The open event streams of the pages (#190, the model NavPage.tla in the design of #190). The URL of a page is the fact:
 // the page shows the view of its URL. The server holds the place of each stream and decides every change of it: a move of
 // a name takes the streams of that name at the view that the new view was made from (placeAfter), a new descendant of a view takes the streams with no
-// name at their newest view to it, and a cam.go takes the streams that it selects. A stream: { at (its place: a place of
+// name at their newest view to it, and a cam.go takes the streams of its web session at its place. A stream: { at (its place: a place of
 // ops.mjs with a view, so its form is 'nameAt' or 'view'), head (the newest view in the last event, see newestAt), seq (the
 // last commit that the server had seen when it placed the stream or looked at its graph), res, vp, vpAt, ping, session
 // (the id of the web session) }. at and head are values that do not change: a move of the stream replaces them.
@@ -67,8 +67,8 @@ let runs = Promise.resolve()  // one run at a time in a session: the store has o
 // each open and move.
 // R5: a page shows a click at once, but each selection event replaces what it shows, and after a POST that fails the
 // page shows the last value of the stream again.
-// R6: cam.select sets the value of each web session that has a stream at the place, or that is away from it, cut to
-// its view.
+// R6: cam.select sets the value of the web session that it names, when that web session has a stream at the place or is
+// away from it, cut to its view.
 // A web session is away from a graph when it has a kept value and no stream for the graph: the page is in the
 // background (a phone browser closes the stream), closed, or at another graph. Its page gets the value when its stream
 // opens again (R3, R4). Its place is that of its last stream.
@@ -381,10 +381,9 @@ async function handle(req, res) {
     const b = j.value
     const bad = ['x', 'y', 'zoom', 'width', 'height'].find(k => typeof b?.[k] !== 'number' || !Number.isFinite(b[k]))
     if (bad) { res.writeHead(400, HEADERS).end(`the field ${bad} of the viewport must be a finite number`); return }
-    // This POST has no web session id, so the viewport goes to each stream at the place of its URL: two tabs of one URL share it
-    // (a known limit). A late POST of a place that the page left goes to the streams that are there now, or to none.
-    const here = streamsOf(graph).filter(isAt(place))
-    if (!here.length) { res.writeHead(409, HEADERS).end('no open page at this place'); return }
+    if (!isWebSession(b.session)) { res.writeHead(400, HEADERS).end(`session ${WEB_SESSION_WANT}`); return }
+    const here = pagesOf(place, b.session)
+    if (!here.length) { res.writeHead(409, HEADERS).end('this web session has no open page at this place'); return }
     const vp = some({ x: b.x, y: b.y, zoom: b.zoom, width: b.width, height: b.height }), n = ++vpSeq
     for (const st of here) { st.vp = vp; st.vpAt = n }
     res.writeHead(204, HEADERS).end()
@@ -641,15 +640,18 @@ const selected = p => {
 }
 // The selection also has the web sessions that are away. The camera ops have open pages only.
 const tabsAt = p => [...selected(p), ...awayOf(p.graph).filter(isAt(p))]
+// The camera and the selection belong to a web session. An op for one page names the web session: the server does not
+// choose a page. A copied tab has the web session of the first tab, so a web session can have two streams at one place.
+const isOf = session => st => st.session === session
+const pagesOf = (p, session) => selected(p).filter(isOf(session))
 
 // The time of a fly when the code gives none. Each fly event has its time, so the page has no default of its own.
 const FLY_MS = 700
-// With {node}, each page looks up the node in its own view: the pages of a place can show different views.
-function fly(p, target = {}) {
-  const hit = selected(p)
+// With {node}, the page looks up the node in its own view, which can be behind.
+function fly(p, target) {
   // The keys of the target are its case in the eDSL (ops.mjs, flyTo): a key that the code did not give is undefined. The
   // event gives the case a tag: { to: 'box', box }, { to: 'node', node, zoom } or { to: 'point', x, y, zoom }.
-  const { node, x, y, zoom, ms = FLY_MS, box } = target
+  const { session, node, x, y, zoom, ms = FLY_MS, box } = target, hit = pagesOf(p, session)
   let to
   if (box !== undefined) to = { to: 'box', box }
   else {
@@ -664,16 +666,16 @@ function fly(p, target = {}) {
   return { pages: hit.length }
 }
 
-function viewport(p) {
-  const best = selected(p).filter(st => st.vp.tag === 'some').sort((a, b) => b.vpAt - a.vpAt)[0]
+function viewport(p, { session }) {
+  const best = pagesOf(p, session).filter(st => st.vp.tag === 'some').sort((a, b) => b.vpAt - a.vpAt)[0]
   return best ? best.vp : none
 }
 
 const rowOf = st => ({ session: st.session, view: st.at.view, page: st.page, ...shown(st) })
 const selection = p => tabsAt(p).map(rowOf)
 // R6.
-function select(p, items) {
-  const hit = tabsAt(p)
+function select(p, { session, items }) {
+  const hit = tabsAt(p).filter(isOf(session))
   for (const st of hit) setSelection(st, items)
   return hit.map(rowOf)
 }
@@ -783,11 +785,10 @@ async function ask(graph, sts, what, until) {
   return { kind, path: file, ...rest }
 }
 // The page of one web session, as it shows its view: each stream of the web session at the place gets the request, for
-// the view that it is at, so a page that is behind answers too. The selection and the camera belong to a web session, and
-// the code names it: the server does not choose a page.
+// the view that it is at, so a page that is behind answers too.
 async function snapshot(p, { session, scale = SHOT_SCALE }, until = Infinity) {
   if (!(Number.isFinite(scale) && scale > 0 && scale <= 1)) throw new Error('cam.snapshot: scale must be a number above 0 and at most 1')
-  const hit = selected(p).filter(st => st.session === session)
+  const hit = pagesOf(p, session)
   if (!hit.length) return { kind: 'noPage', session }
   const got = await ask(p.graph, new Map(hit.map(st => [st, st.at.view])), { shot: 'screen', scale, max: SHOT_MAX }, until)
   return { session, ...got }
@@ -812,8 +813,8 @@ async function render(p, { px = SHOT_PX, box } = {}, until = Infinity) {
 // stream, its graph too, when it sends the event, and does not wait for the page (NavPage.tla, SrvGo). A move of a name then
 // reaches the stream by the graph that it holds, not by the graph of its URL (the spike model of 0.9, NotifyByStream). A stream
 // that is down is not counted. The camera stays: a page fits a view only at its first draw, and when it shows no node.
-function go(from, to) {
-  const hit = selected(from), seq = lastSeq()
+function go(from, to, { session }) {
+  const hit = pagesOf(from, session), seq = lastSeq()
   let at = to
   if (to.form === 'name') {
     const w = viewOfName(to.graph, to.name, { version: seq })
