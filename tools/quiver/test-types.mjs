@@ -120,7 +120,7 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   // @ts-expect-error the keep of 0.17
   yield* view.layout('/g/G/main', { keep: true })
   for (const r of yield* view.pages('/g/G')) {
-    yield* view.get(r.path); yield* cam.viewport(r.path)
+    yield* view.get(r.path); yield* cam.viewport(r.path, { session: 's' })
     // @ts-expect-error the path of a page has a view id: view.of takes a name
     yield* view.of(r.path)
     // @ts-expect-error the same for view.drop
@@ -171,7 +171,7 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   yield* g.removeNodes('/g/G', new Set(['a']))
   // @ts-expect-error undefined in a list
   yield* g.removeNodes('/g/G', ['a', undefined])
-  const vp = yield* cam.viewport('/g/G/main')
+  const vp = yield* cam.viewport('/g/G/main', { session: 's' })
   // @ts-expect-error the value of an Option needs a check of the tag
   vp.value.width
   // @ts-expect-error a plain yield gives unknown
@@ -184,19 +184,19 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   // @ts-expect-error an option that you give is not undefined: leave it out
   yield* g.nodes('/g/G', { label: undefined })
   // @ts-expect-error the same for an option of the camera
-  yield* cam.fly('/g/G/main', { node: 'a', zoom: 1, ms: undefined })
+  yield* cam.fly('/g/G/main', { session: 's', node: 'a', zoom: 1, ms: undefined })
   // @ts-expect-error a fly needs its zoom: the target of a fly is absolute
-  yield* cam.fly('/g/G/main', { node: 'a' })
+  yield* cam.fly('/g/G/main', { session: 's', node: 'a' })
   // @ts-expect-error a node and a point together: the op refuses it, so the type does too
-  yield* cam.fly('/g/G/main', { node: 'a', zoom: 1, x: 1, y: 2 })
+  yield* cam.fly('/g/G/main', { session: 's', node: 'a', zoom: 1, x: 1, y: 2 })
   const bx = yield* view.bounds('/g/G/main', { ids: ['a'] })
-  if (bx.tag === 'some') { yield* cam.fly('/g/G/main', { box: bx.value }); yield* cam.fly('/g/G/main', { box: bx.value, ms: 0 }); yield* cam.render('/g/G/main', { box: bx.value, px: 800 }) }
+  if (bx.tag === 'some') { yield* cam.fly('/g/G/main', { session: 's', box: bx.value }); yield* cam.fly('/g/G/main', { session: 's', box: bx.value, ms: 0 }); yield* cam.render('/g/G/main', { box: bx.value, px: 800 }) }
   // @ts-expect-error view.bounds gives an Option: read the box after a check of the tag
-  yield* cam.fly('/g/G/main', { box: bx })
+  yield* cam.fly('/g/G/main', { session: 's', box: bx })
   // @ts-expect-error a box target has no zoom: each page fits the box in its own window
-  yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 })
+  yield* cam.fly('/g/G/main', { session: 's', box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 })
   // @ts-expect-error a box and a node together
-  yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a', zoom: 1 })
+  yield* cam.fly('/g/G/main', { session: 's', box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a', zoom: 1 })
   const tab = (yield* cam.selection('/g/G/main')).find(r => r.page === 'open')
   if (!tab) return
   const seen = yield* cam.snapshot('/g/G/main', { session: tab.session, scale: 0.5 })
@@ -206,6 +206,18 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   yield* cam.snapshot('/g/G/main')
   // @ts-expect-error the same with other options
   yield* cam.snapshot('/g/G/main', { scale: 0.5 })
+  // @ts-expect-error a viewport is of one web session too
+  yield* cam.viewport('/g/G/main')
+  // @ts-expect-error the same for a go
+  yield* cam.go('/g/G/main', '/g/G/main')
+  // @ts-expect-error the same for a selection
+  yield* cam.select('/g/G/main', { nodes: ['a'] })
+  // @ts-expect-error the same for a fly to a point
+  yield* cam.fly('/g/G/main', { x: 0, y: 0, zoom: 1 })
+  // @ts-expect-error the same for a fly to a node
+  yield* cam.fly('/g/G/main', { node: 'a', zoom: 1 })
+  // @ts-expect-error the same for a fly to a box
+  yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 } })
   // @ts-expect-error a picture has no list of its nodes
   if (seen.kind === 'ok') log(seen.nodes)
   // @ts-expect-error px is of cam.render: the size of a snapshot is a scale of the window
@@ -217,13 +229,13 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   // @ts-expect-error the box of 0.18, with a center
   yield* cam.render('/g/G/main', { box: { x: 0, y: 0, width: 1, height: 1 } })
   // @ts-expect-error a view is a path that starts with /g/
-  yield* cam.go('G', '/g/G/main')
+  yield* cam.go('G', '/g/G/main', { session: 's' })
   const vw: ViewId = yield* view.make('/g/G')
-  yield* cam.go('/g/G/main', \`/g/G/main/:\${vw}\`)
+  yield* cam.go('/g/G/main', \`/g/G/main/:\${vw}\`, { session: 's' })
   const pl = \`/g/G/:\${vw}\` as const
-  yield* cam.fly(pl, { x: 0, y: 0, zoom: 1 })
+  yield* cam.fly(pl, { session: 's', x: 0, y: 0, zoom: 1 })
   // @ts-expect-error + gives a string, not a path
-  yield* cam.go('/g/G/main', '/g/G/main/:' + vw)
+  yield* cam.go('/g/G/main', '/g/G/main/:' + vw, { session: 's' })
   // @ts-expect-error a where value is a string, a number or a boolean
   yield* g.nodes('/g/G', { where: { k: [1] } })
   const sel = yield* cam.selection('/g/G/main')
@@ -255,7 +267,7 @@ test('a run with lang ts: a type error stops the run before any op, with the lin
   const label: string | undefined = undefined
   const named = yield* g.nodes('/g/G', label === undefined ? {} : { label })
   const opt: { ms?: number } = {}
-  yield* cam.fly('/g/G/main', { node: 'a', zoom: 2, ...opt })
+  yield* cam.fly('/g/G/main', { session: 'session-1', node: 'a', zoom: 2, ...opt })
   const w = yield* view.of('/g/G/main')
   if (w.tag === 'none' || named.length !== 1) return 'none'
   const info = yield* view.get(\`/g/G/:\${w.value}\`)

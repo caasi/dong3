@@ -4,7 +4,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { end, sleep, until } from '../harness.mjs'
-import { closed } from './harness.mjs'
+import { closed, sessionOf } from './harness.mjs'
 import { nav, nodesOf, segOf, hintOf, segIs, drawnIs, hintIs } from './nav.mjs'
 
 // The server, the browser and the graphs of this file: before makes them, and each test reads them.
@@ -55,11 +55,11 @@ test('a move of the name: the page at the newest view follows with a new entry; 
 
 test('cam.go sends the page to another name and pushes an entry, so Back returns; a fly after the go acts on the new view', async () => {
   const head = await idOf('a')
-  const { ctx, page } = await open()
+  const { ctx, page } = await open(), session = await sessionOf(page)
   const drawn = await nodesOf(page)
   // The read of the new view is slow, so the fly comes before the draw. The old view has n4 too, at another place.
   await page.route('**/data?*', r => setTimeout(() => r.continue().catch(() => {}), 600))
-  assert.deepEqual(await run(`return [yield cam.go('/g/g/a', '/g/g/b'), yield cam.fly('/g/g/b', { node: 'n4', zoom: 2 })]`), [{ pages: 1 }, { pages: 1 }])
+  assert.deepEqual(await run(`return [yield cam.go('/g/g/a', '/g/g/b', { session: '${session}' }), yield cam.fly('/g/g/b', { session: '${session}', node: 'n4', zoom: 2 })]`), [{ pages: 1 }, { pages: 1 }])
   await segIs(page, `b/:${B}`); await drawnIs(page, ['n2', 'n3', 'n4'])
   await page.waitForFunction(() => Math.abs(window.__quiver.cam.x - 10) < 1.5 && Math.abs(window.__quiver.cam.y) < 1.5, null, { timeout: 5000 })
   await page.unroute('**/data?*')
@@ -77,11 +77,11 @@ test('cam.go sends the page to another graph with no reload: the title, the came
     yield* view.place('/g/h/main', [['m1', 100, 100], ['m2', 105, 100], ['m3', 110, 100]])
   })`)
   const H = (await run(`return (yield* view.of('/g/h/main')).value`)), head = await idOf('a')
-  const { ctx, page } = await open()
+  const { ctx, page } = await open(), session = await sessionOf(page)
   const drawn = await nodesOf(page)
   await page.evaluate(() => { window.__doc = 1 })
   const cam0 = await page.evaluate(() => ({ ...window.__quiver.cam }))
-  assert.deepEqual(await run(`return yield cam.go('/g/g/a', '/g/h/main')`), { pages: 1 })
+  assert.deepEqual(await run(`return yield cam.go('/g/g/a', '/g/h/main', { session: '${session}' })`), { pages: 1 })
   await page.waitForFunction(h => location.pathname.endsWith(`/g/h/main/:${h}`), H, { timeout: 8000 })
   await drawnIs(page, ['m1', 'm2', 'm3'])
   assert.equal(await page.evaluate(() => window.__doc), 1, 'the same document: no reload')
@@ -103,10 +103,10 @@ test('cam.go sends the page to another graph with no reload: the title, the came
 })
 
 test('a node fly that waits for the draw of its view comes before a later fly, not after it', async () => {
-  const { ctx, page } = await open()
+  const { ctx, page } = await open(), session = await sessionOf(page)
   await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
   await page.route(u => u.pathname.endsWith('/data'), r => setTimeout(() => r.continue().catch(() => {}), 600))
-  await run(`yield cam.go('/g/g/a', '/g/g/a/:${B}'); yield cam.fly('/g/g/a', { node: 'n4', zoom: 2 }); yield cam.fly('/g/g/a', { x: 999, y: 999, zoom: 2 })`)
+  await run(`yield cam.go('/g/g/a', '/g/g/a/:${B}', { session: '${session}' }); yield cam.fly('/g/g/a', { session: '${session}', node: 'n4', zoom: 2 }); yield cam.fly('/g/g/a', { session: '${session}', x: 999, y: 999, zoom: 2 })`)
   await page.waitForFunction(() => { const c = window.__quiver.cam; return Math.abs(c.x - 999) < 1e-6 && Math.abs(c.y - 999) < 1e-6 }, null, { timeout: 8000 })
   await sleep(1500)
   const c = await page.evaluate(() => ({ ...window.__quiver.cam }))
@@ -205,10 +205,10 @@ test('a view whose data does not load shows the hint with a reload link', async 
 })
 
 test('a move to a view whose data does not load clears the drawing of the view before it', async () => {
-  const { ctx, page } = await open(withRef('b'))
+  const { ctx, page } = await open(withRef('b')), session = await sessionOf(page)
   await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
   await page.route('**/data?*', r => r.abort())
-  await run(`return yield cam.go('/g/g/b', '/g/g/b/:${A}')`)
+  await run(`return yield cam.go('/g/g/b', '/g/g/b/:${A}', { session: '${session}' })`)
   await segIs(page, `b/:${A}`)
   await hintIs(page, `could not read view ${A}. reload`)
   assert.deepEqual(await nodesOf(page), [], 'the page shows no view: it shows only the view of its URL')
@@ -216,12 +216,12 @@ test('a move to a view whose data does not load clears the drawing of the view b
 })
 
 test('while the view of the URL loads, the page shows the bar at the top; the bar goes when the load ends or fails', async () => {
-  const { ctx, page } = await open(withRef('b'))
+  const { ctx, page } = await open(withRef('b')), session = await sessionOf(page)
   const loading = () => page.evaluate(() => window.__quiver.loading)
   assert.equal(await loading(), false)
   const slow = u => u.pathname.endsWith('/data')
   await page.route(slow, r => setTimeout(() => r.continue().catch(() => {}), 1500))
-  await run(`return yield cam.go('/g/g/b', '/g/g/b/:${A}')`)
+  await run(`return yield cam.go('/g/g/b', '/g/g/b/:${A}', { session: '${session}' })`)
   await segIs(page, `b/:${A}`)
   assert.equal(await loading(), true, 'the URL moved and its view is not drawn yet')
   await until('the bar has a width', () => page.isVisible('#load'))
@@ -230,7 +230,7 @@ test('while the view of the URL loads, the page shows the bar at the top; the ba
   await until('the bar is hidden at last', async () => !(await page.isVisible('#load')))
   await page.unroute(slow)
   await page.route(slow, r => setTimeout(() => r.abort().catch(() => {}), 800))
-  await run(`return yield cam.go('/g/g/b', '/g/g/b/:${C}')`)
+  await run(`return yield cam.go('/g/g/b', '/g/g/b/:${C}', { session: '${session}' })`)
   await segIs(page, `b/:${C}`)
   assert.equal(await loading(), true)
   await hintIs(page, `could not read view ${C}. reload`)
@@ -241,13 +241,13 @@ test('while the view of the URL loads, the page shows the bar at the top; the ba
 
 test('two loads that answer in the other order: the page draws the view of its URL, not the late answer', async () => {
   const [x, y] = await run(`return yield* task('xy', function* () { return [yield view.make('/g/g', { ids: ['n4'] }), yield view.make('/g/g', { ids: ['n5'] })] })`)
-  const { ctx, page } = await open()
+  const { ctx, page } = await open(), session = await sessionOf(page)
   await page.waitForFunction(() => window.__quiver?.G?.ids?.length > 0, null, { timeout: 8000 })
   let slow = null
   await page.route(u => u.pathname.endsWith(`/:${x}/data`), r => { slow = new Promise(done => setTimeout(() => r.continue().catch(() => {}).then(done), 1500)) })
-  await run(`return yield cam.go('/g/g/a', '/g/g/a/:${x}')`)
+  await run(`return yield cam.go('/g/g/a', '/g/g/a/:${x}', { session: '${session}' })`)
   await segIs(page, `a/:${x}`)
-  await run(`return yield cam.go('/g/g/a/:${x}', '/g/g/a/:${y}')`)
+  await run(`return yield cam.go('/g/g/a/:${x}', '/g/g/a/:${y}', { session: '${session}' })`)
   await drawnIs(page, ['n5'])
   await until('the slow load', () => slow !== null)
   await slow

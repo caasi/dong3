@@ -602,14 +602,14 @@ export const isBox = b => isPlain(b) && ['x0', 'y0', 'x1', 'y1'].every(k => Numb
 const corners = obj({ x0: num, y0: num, x1: num, y1: num })
 const box = Object.assign((v, p) => { corners(v, p); if (!isBox(v)) throw new Bad(p, box.want) },
   { want: 'must be a box {x0, y0, x1, y1} of finite numbers with x0 <= x1 and y0 <= y1', fields: corners.fields })
-const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: num, y: num, zoom: num, 'ms?': size }), toBox = obj({ box, 'ms?': size })
-const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'box') ? toBox : Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
-  { ts: unionTs([toNode, toPoint, toBox]) })
-// The id of a web session, for cam.snapshot and for the routes of the page (quiver.mjs). An id of another form is an error
-// of the caller, so noPage says only that no open page has the id.
+// The id of a web session, for the cam ops of one page and for the routes of the page (quiver.mjs). An id of another form is
+// an error of the caller, so noPage, pages: 0 and no row say only that no page with the id is at the place.
 export const isWebSession = v => typeof v === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(v)
 export const WEB_SESSION_WANT = 'must be the id of a web session: 8 to 64 letters, digits, "_" or "-"'
 const webSession = Object.assign(want(WEB_SESSION_WANT, isWebSession), { ts: 'string' })
+const toNode = obj({ session: webSession, node: str, zoom: num, 'ms?': size }), toPoint = obj({ session: webSession, x: num, y: num, zoom: num, 'ms?': size }), toBox = obj({ session: webSession, box, 'ms?': size })
+const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'box') ? toBox : Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
+  { ts: unionTs([toNode, toPoint, toBox]) })
 export const SHAPES = {
   'g.addGraph': [['graph', graphAt]],
   'g.graphs': [],
@@ -652,11 +652,11 @@ export const SHAPES = {
   'view.pages': [['graph', graphAt]],
   'io.readCsv': [['path', str], ['o?', obj({ ...page, 'ragged?': bool })]],
   'io.importCsv': [['graph', graphAt], ['o', obj({ 'nodes?': obj(ends), 'edges?': obj({ path: str, 'src?': str, 'tgt?': str, 'id?': str, 'label?': str, 'undirected?': bool, 'ragged?': bool }) })]],
-  'cam.go': [['from', viewAt], ['to', viewAt]],
+  'cam.go': [['from', viewAt], ['to', viewAt], ['o', obj({ session: webSession })]],
   'cam.fly': [['at', viewAt], ['target', flyTo]],
-  'cam.viewport': [['at', viewAt]],
+  'cam.viewport': [['at', viewAt], ['o', obj({ session: webSession })]],
   'cam.selection': [['at', viewAt]],
-  'cam.select': [['at', viewAt], ['o', obj({ 'nodes?': listOf(str), 'edges?': listOf(str) })]],
+  'cam.select': [['at', viewAt], ['o', obj({ session: webSession, 'nodes?': listOf(str), 'edges?': listOf(str) })]],
   'cam.snapshot': [['at', viewAt], ['o', obj({ session: webSession, 'scale?': num })]],
   'cam.render': [['at', viewAt], ['o?', obj({ 'box?': box, 'px?': num })]],
 }
@@ -911,15 +911,15 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
       }
       return { nodes: n, edges: m }
     },
-    'cam.go': (from, to) => (outside('cam.go'), cam.go(from, to)),
+    'cam.go': (from, to, o) => (outside('cam.go'), cam.go(from, to, o)),
     'cam.fly': (at, target) => (outside('cam.fly'), cam.fly(at, target)),
-    'cam.viewport': at => (outside('cam.viewport'), cam.viewport(at)),
+    'cam.viewport': (at, o) => (outside('cam.viewport'), cam.viewport(at, o)),
     'cam.selection': at => (outside('cam.selection'), cam.selection(at)),
-    'cam.select': (at, { nodes = [], edges = [] }) => {
+    'cam.select': (at, { session, nodes = [], edges = [] }) => {
       outside('cam.select')
       const sel = parseSelection({ nodes, edges })
       if (sel.kind !== 'ok') throw new Error(`cam.select: ${sel.error}`)
-      return cam.select(at, sel.value)
+      return cam.select(at, { session, items: sel.value })
     },
     'cam.snapshot': (at, o) => (outside('cam.snapshot'), cam.snapshot(at, o, until)),
     'cam.render': (at, o) => (outside('cam.render'), cam.render(at, o, until)),

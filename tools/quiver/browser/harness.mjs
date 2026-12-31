@@ -6,6 +6,7 @@ import { chromium } from 'playwright'
 import assert from 'node:assert/strict'
 import { atEnd, live, sleep, world } from '../harness.mjs'
 
+export const sessionOf = page => page.evaluate(() => sessionStorage.getItem('quiver-session'))
 export const closed = async ctx => { await ctx.close(); await sleep(300) }
 
 export async function start() {

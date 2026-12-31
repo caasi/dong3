@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { end, sleep } from '../harness.mjs'
-import { closed } from './harness.mjs'
+import { closed, sessionOf } from './harness.mjs'
 import { nav } from './nav.mjs'
 import { at, none } from './sel.mjs'
 
@@ -61,7 +61,7 @@ test('a directed edge has the head of an arrow at its tgt end, as a line and as 
     yield* view.show('/g/arrows/main', [0, 1, 2, 3].flatMap(i => ['l' + i, 'r' + i]), { edges: [{ id: 'e2', width: 0.1 }, { id: 'e3', width: 0.1 }] })
     yield* view.place('/g/arrows/main', [0, 1, 2, 3].flatMap(i => [['l' + i, 0, 6 * i], ['r' + i, 20, 6 * i]]))
   })`)
-  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/arrows/main?'))
+  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/arrows/main?')), session = await sessionOf(page)
   assert.deepEqual(await page.evaluate(() => { const { lines, curves } = window.__quiver.G; return { lines, curves } }), { lines: 2, curves: 2 })
   // Only the WebGL canvas: the names of the nodes are on another canvas.
   await page.addStyleTag({ content: '#text, #mini, #hud { visibility: hidden }' })
@@ -89,12 +89,12 @@ test('a directed edge has the head of an arrow at its tgt end, as a line and as 
   }
   heads(await widths(), 'no selection')
   // A selected edge keeps its shape: the band goes around a head only where the edge has one.
-  await run(`yield cam.select('/g/arrows/main', { edges: ['e0', 'e1', 'e2', 'e3'] })`)
+  await run(`yield cam.select('/g/arrows/main', { session: '${session}', edges: ['e0', 'e1', 'e2', 'e3'] })`)
   await page.waitForFunction(() => window.__quiver.selection.edges.length === 4)
   heads(await widths(), 'each edge selected')
   // Far out, the two points of e0 lie on each other, and the scene draws no line between them. Only the selected line can
   // give a band there. The four places are 4 or 5 px from the middle of e0, where the band of a short line is.
-  await run(`yield cam.select('/g/arrows/main', { edges: ['e0'] })`)
+  await run(`yield cam.select('/g/arrows/main', { session: '${session}', edges: ['e0'] })`)
   await page.waitForFunction(() => window.__quiver.selection.edges.length === 1)
   // e0 is 20 units long and a point is 2 px wide here: at 0.05 the points lie on each other, at 0.1 they touch, and at
   // 0.101 and 0.1025 the part from rim to rim is under 0.1 px, which the mask does not catch.
@@ -300,7 +300,6 @@ async function openShot(options = {}) {
   await sleep(300)
   return { ctx, page }
 }
-const sessionOf = page => page.evaluate(() => sessionStorage.getItem('quiver-session'))
 const snap = async (page, o = {}) => run(`return yield cam.snapshot('/g/shot/main', ${JSON.stringify({ session: await sessionOf(page), ...o })})`)
 
 test('cam.snapshot: the picture has the size of the window times the scale at each device pixel ratio', async () => {
@@ -416,10 +415,10 @@ test('cam.snapshot: a picture over 2,000 px gets a smaller scale', async () => {
 })
 
 test('cam.snapshot: a picture after a cam.fly with ms: 0 in one run shows the new place of the camera', async () => {
-  const { ctx, page } = await openShot()
+  const { ctx, page } = await openShot(), session = await sessionOf(page)
   const shot = await run(`
-    yield cam.fly('/g/shot/main', { x: -200, y: 0, zoom: 2, ms: 0 })
-    return yield cam.snapshot('/g/shot/main', { session: '${await sessionOf(page)}' })`)
+    yield cam.fly('/g/shot/main', { session: '${session}', x: -200, y: 0, zoom: 2, ms: 0 })
+    return yield cam.snapshot('/g/shot/main', { session: '${session}' })`)
   assert.deepEqual([shot.kind, shot.box, shot.zoom], ['ok', { x0: -520, y0: -180, x1: 120, y1: 180 }, 0.5])
   await closed(ctx)
 })

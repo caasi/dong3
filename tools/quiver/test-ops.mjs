@@ -15,13 +15,14 @@ const ops_module = await import(path.join(REPO, 'plugins/quiver/server/ops.mjs')
 const { makeOps, parseCsv, forceLayout, layoutBeside, some, none, SELECTION_MAX } = ops_module
 const { DatabaseSync } = await import('node:sqlite')
 
+const who = { session: 'session-1' }
 function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
   const cam = { open: 0, pages: () => [], fly: (p, target) => { cam.flew = target; return { pages: 0 } }, go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none,
     snapshot: async (at, { session }) => ({ kind: 'noPage', session }), render: async () => ({ kind: 'noPage' }) }
   cam.selection = () => [{ session: 's', view: 1, nodes: ['a'], edges: [] }]
-  cam.select = (p, sel) => { cam.selected = sel; return [{ session: 's', view: 1, ...sel }] }
+  cam.select = (p, o) => { cam.selected = o; return [{ session: o.session, view: 1, ...o.items }] }
   const ops = makeOps(s, cam)
   return { dir, s, ops, cam, done: () => { s.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
@@ -721,7 +722,7 @@ test('a run uses each graph that a path names, also a path that an op refuses la
   assert.deepEqual(usedBy(() => ops['view.names']()), [])
   assert.deepEqual(usedBy(() => ops['g.undo']('/h/h')), [])
   assert.deepEqual(usedBy(() => ops['g.undo']('/g/B')), ['B'])
-  assert.deepEqual(usedBy(() => ops['cam.go']('/g/A/main', '/g/B/main')), ['A', 'B'])
+  assert.deepEqual(usedBy(() => ops['cam.go']('/g/A/main', '/g/B/main', who)), ['A', 'B'])
   assert.deepEqual(usedBy(() => ops['view.get']('/g/A/nope')), ['A'], 'the op fails, and the run used the graph')
   assert.deepEqual(usedBy(() => ops['view.get']('A', 'main')), [], 'a path that is refused names no graph')
   done()
@@ -819,30 +820,30 @@ test('view.bounds gives the box of the placed nodes of a view, with each disc wh
   const join = (p, q) => p.tag === 'none' ? q : q.tag === 'none' ? p : some({ x0: Math.min(p.value.x0, q.value.x0), y0: Math.min(p.value.y0, q.value.y0), x1: Math.max(p.value.x1, q.value.x1), y1: Math.max(p.value.y1, q.value.y1) })
   const parts = [['a'], ['free'], ['b', 'c'], []].map(ids => ops['view.bounds']('/g/G/main', { ids }))
   assert.deepEqual(parts.reduce(join, none), all, 'the boxes of the parts join to the box of the whole')
-  ops['cam.fly']('/g/G/main', { box: all.value, ms: 0 })
-  assert.deepEqual(cam.flew, { box: all.value, ms: 0 })
-  ops['cam.fly']('/g/G/main', { box: ops['view.bounds']('/g/G/main', { ids: ['b'] }).value })
-  assert.deepEqual(cam.flew, { box: { x0: -5, y0: 40, x1: -5, y1: 40 } }, 'cam.fly takes a box with no area')
+  ops['cam.fly']('/g/G/main', { ...who, box: all.value, ms: 0 })
+  assert.deepEqual(cam.flew, { ...who, box: all.value, ms: 0 })
+  ops['cam.fly']('/g/G/main', { ...who, box: ops['view.bounds']('/g/G/main', { ids: ['b'] }).value })
+  assert.deepEqual(cam.flew, { ...who, box: { x0: -5, y0: 40, x1: -5, y1: 40 } }, 'cam.fly takes a box with no area')
   done()
 })
 
 test('cam.viewport is some viewport, or none when no page shows the graph', () => {
   const { ops, cam, done } = fresh()
-  assert.deepEqual(ops['cam.viewport']('/g/G/main'), none)
+  assert.deepEqual(ops['cam.viewport']('/g/G/main', who), none)
   cam.open = 1
-  assert.deepEqual(ops['cam.viewport']('/g/G/main'), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
+  assert.deepEqual(ops['cam.viewport']('/g/G/main', who), some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }))
   done()
 })
 
 test('cam.select sorts the ids, drops repeats and gives a missing list as empty, and refuses a selection over the limit', () => {
   const { ops, cam, done } = fresh()
   cam.open = 1
-  assert.deepEqual(ops['cam.select']('/g/G/main', { nodes: ['b', 'a', 'b'] }), [{ session: 's', view: 1, nodes: ['a', 'b'], edges: [] }])
-  assert.deepEqual(cam.selected, { nodes: ['a', 'b'], edges: [] })
+  assert.deepEqual(ops['cam.select']('/g/G/main', { ...who, nodes: ['b', 'a', 'b'] }), [{ ...who, view: 1, nodes: ['a', 'b'], edges: [] }])
+  assert.deepEqual(cam.selected, { ...who, items: { nodes: ['a', 'b'], edges: [] } })
   const many = n => Array.from({ length: n }, (_, i) => `n${i}`)
-  ops['cam.select']('/g/G/main', { nodes: many(SELECTION_MAX - 1), edges: ['e'] })
-  assert.throws(() => ops['cam.select']('/g/G/main', { nodes: many(SELECTION_MAX), edges: ['e'] }), /at most 10000 ids/)
-  assert.throws(() => ops['cam.select']('/g/G/main', { nodes: ['x'.repeat(2 << 20)] }), /bytes as JSON/)
+  ops['cam.select']('/g/G/main', { ...who, nodes: many(SELECTION_MAX - 1), edges: ['e'] })
+  assert.throws(() => ops['cam.select']('/g/G/main', { ...who, nodes: many(SELECTION_MAX), edges: ['e'] }), /at most 10000 ids/)
+  assert.throws(() => ops['cam.select']('/g/G/main', { ...who, nodes: ['x'.repeat(2 << 20)] }), /bytes as JSON/)
   done()
 })
 
@@ -870,10 +871,10 @@ test('no op gives a null, at any depth of its result', async () => {
   })
   await atask(s, 'rm', async () => { await call('g.removeEdges', '/g/G', ['x']); await call('g.addNodes', '/g/G', [{ id: 'z' }]); await call('g.removeNodes', '/g/G', ['z']) })
   for (const [op, ...a] of [['g.checkHom', '/h/h'], ['g.graphs'], ['g.homs'], ['g.mapOf', '/h/h'], ['g.count', '/g/G'], ['g.nodes', '/g/G'], ['g.edges', '/g/G'], ['g.neighbors', '/g/G', 'a'], ['g.darts', '/g/G'],
-    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.bounds', '/g/G/main'], ['view.bounds', '/g/G/main', { ids: [] }], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other'], ['cam.selection', '/g/G/main'], ['cam.select', '/g/G/main', { nodes: ['a'] }],
+    ['view.get', '/g/G/:1'], ['view.nodes', '/g/G/main/:1'], ['view.nodeLooks', '/g/G/main'], ['view.edgeLooks', '/g/G/main'], ['view.bounds', '/g/G/main'], ['view.bounds', '/g/G/main', { ids: [] }], ['view.pages', '/g/G'], ['view.names', '/g/G'], ['view.names'], ['view.of', '/g/G/nope'], ['io.readCsv', path.join(dir, 'n.csv')], ['cam.fly', '/g/G/main', { ...who, x: 0, y: 0, zoom: 1 }], ['cam.go', '/g/G/main', '/g/H/other', who], ['cam.selection', '/g/G/main'], ['cam.select', '/g/G/main', { ...who, nodes: ['a'] }],
     ['g.undo', '/g/G'], ['g.history', '/g/G'], ['g.history', '/h/h'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
-  await call('cam.viewport', '/g/G/main')
+  await call('cam.viewport', '/g/G/main', who)
   assert.deepEqual(await call('cam.snapshot', '/g/G/main', { session: 'session-1' }), { kind: 'noPage', session: 'session-1' })
   assert.deepEqual(await call('cam.render', '/g/G/main'), { kind: 'noPage' })
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
@@ -1085,19 +1086,22 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['g.addNodes']('/g/G', [{ labels: [] }]), /^Error: argument 2 of g\.addNodes at \[0\]\.id is missing: it must be a string$/],
     [() => ops['g.addNodes']('/g/G', [{ id: 'c', labels: 'P' }]), /at \[0\]\.labels must be a list$/],
     [() => ops['g.setNodeProps']('/g/G', [['a', { set: { k: 2 } }, 'x']]), /at \[0\] must be a list of 2$/],
-    [() => ops['cam.fly']('/g/G/main', { node: 'a', zoom: 1, x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use node, zoom or ms$/],
-    [() => ops['cam.fly']('/g/G/main', { x: 1, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
-    [() => ops['cam.fly']('/g/G/main', { node: 'a' }), /^Error: argument 2 of cam\.fly at \.zoom is missing: it must be a number$/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.zoom is not a key of it: use box or ms$/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a' }), /^Error: argument 2 of cam\.fly at \.node is not a key of it: use box or ms$/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: 0, x1: 1 } }), /^Error: argument 2 of cam\.fly at \.box\.y1 is missing: it must be a number$/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: 2, y0: 0, x1: 1, y1: 1 } }), /^Error: argument 2 of cam\.fly at \.box must be a box \{x0, y0, x1, y1\} of finite numbers with x0 <= x1 and y0 <= y1$/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: NaN, x1: 1, y1: 1 } }), /at \.box must be a box/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: -1e308, y0: 0, x1: 1e308, y1: 1 } }), /at \.box must be a box/],
-    [() => ops['cam.fly']('/g/G/main', { box: { x0: 1e308, y0: 0, x1: 1.1e308, y1: 1 } }), /at \.box must be a box/],
-    [() => ops['cam.snapshot']('/g/G/main'), /^Error: argument 2 of cam\.snapshot is missing: it must be an object$/],
-    [() => ops['cam.snapshot']('/g/G/main', { scale: 1 }), /^Error: argument 2 of cam\.snapshot at \.session is missing: it must be the id of a web session: 8 to 64 letters, digits, "_" or "-"$/],
-    ...['', 'short-1', 'x'.repeat(65), 'has space', 'session-1\n', 12345678].map(session => [() => ops['cam.snapshot']('/g/G/main', { session }), /^Error: argument 2 of cam\.snapshot at \.session must be the id of a web session: 8 to 64 letters, digits, "_" or "-"$/]),
+    [() => ops['cam.fly']('/g/G/main', { ...who, node: 'a', zoom: 1, x: 1 }), /^Error: argument 2 of cam\.fly at \.x is not a key of it: use session, node, zoom or ms$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, x: 1, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.y is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, node: 'a' }), /^Error: argument 2 of cam\.fly at \.zoom is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 }), /^Error: argument 2 of cam\.fly at \.zoom is not a key of it: use session, box or ms$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a' }), /^Error: argument 2 of cam\.fly at \.node is not a key of it: use session, box or ms$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: 0, y0: 0, x1: 1 } }), /^Error: argument 2 of cam\.fly at \.box\.y1 is missing: it must be a number$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: 2, y0: 0, x1: 1, y1: 1 } }), /^Error: argument 2 of cam\.fly at \.box must be a box \{x0, y0, x1, y1\} of finite numbers with x0 <= x1 and y0 <= y1$/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: 0, y0: NaN, x1: 1, y1: 1 } }), /at \.box must be a box/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: -1e308, y0: 0, x1: 1e308, y1: 1 } }), /at \.box must be a box/],
+    [() => ops['cam.fly']('/g/G/main', { ...who, box: { x0: 1e308, y0: 0, x1: 1.1e308, y1: 1 } }), /at \.box must be a box/],
+    ...[['cam.fly', 2, { x: 0, y: 0, zoom: 1 }], ['cam.fly', 2, { node: 'a', zoom: 1 }], ['cam.fly', 2, { box: { x0: 0, y0: 0, x1: 1, y1: 1 } }], ['cam.viewport', 2, {}], ['cam.select', 2, { nodes: ['a'] }], ['cam.go', 3, {}], ['cam.snapshot', 2, { scale: 1 }]].flatMap(([op, n, o]) => {
+      const call = (...last) => () => ops[op]('/g/G/main', ...n === 3 ? ['/g/G/main'] : [], ...last)
+      const error = text => ({ message: `argument ${n} of ${op} ${text}` }), want = 'must be the id of a web session: 8 to 64 letters, digits, "_" or "-"'
+      return [[call(), error('is missing: it must be an object')], [call(o), error(`at .session is missing: it ${want}`)],
+        ...['', 'short-1', 'x'.repeat(65), 'has space', 'session-1\n', 12345678].map(session => [call({ ...o, session }), error(`at .session ${want}`)])]
+    }),
     [() => ops['cam.snapshot']('/g/G/main', { session: 'session-1', px: 600 }), /^Error: argument 2 of cam\.snapshot at \.px is not a key of it: use session or scale$/],
     [() => ops['cam.snapshot']('/g/G/main', { session: 'session-1', box: { x0: 0, y0: 0, x1: 1, y1: 1 } }), /^Error: argument 2 of cam\.snapshot at \.box is not a key of it: use session or scale$/],
     [() => ops['cam.render']('/g/G/main', { scale: 0.5 }), /^Error: argument 2 of cam\.render at \.scale is not a key of it: use box or px$/],
@@ -1107,8 +1111,8 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['cam.go'](true, '/g/G/main'), /^Error: argument 1 of cam\.go must be the path of a view: a string such as \/g\/<graph>\/<name>$/],
     [() => ops['cam.go']('G', '/g/G/main'), /^Error: G is not the path of a view: give \/g\/<graph>\/<name>, \/g\/<graph>\/<name>\/:<id> or \/g\/<graph>\/:<id>$/],
     [() => ops['cam.go']('/g/G/main/:3?t=abc', '/g/G/main'), /is not the path of a view: .* \(the path without the token, \?t=\.\.\.\)$/],
-    [() => ops['cam.viewport']('/g/G'), /^Error: \/g\/G is not the path of a view/],
-    [() => ops['cam.viewport']('/g/G/v/:3'), /^Error: \/g\/G\/v\/:3 is not the path of a view/],
+    [() => ops['cam.viewport']('/g/G', who), /^Error: \/g\/G is not the path of a view/],
+    [() => ops['cam.viewport']('/g/G/v/:3', who), /^Error: \/g\/G\/v\/:3 is not the path of a view/],
     // A call of 0.13 gets the form of the path, not the error of its argument count or of a later argument.
     [() => ops['view.show']('G', 'main', ['a']), /^Error: G is not the path of a view: give /],
     [() => ops['view.get']('G', 'main'), /^Error: G is not the path of a view: give /],

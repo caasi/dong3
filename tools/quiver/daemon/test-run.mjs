@@ -39,9 +39,9 @@ test('run builds a graph from CSV and a view named main; the bare name answers 3
   assert.deepEqual(data.edges.map(e => e.slice(0, 2)), [[0, 1], [0, 1], [1, 2]])
   assert.deepEqual(data.edgeLabels, [], 'no edge has a label')
   assert.ok(data.edges.every(e => typeof e[2] === 'string'), 'each edge has its id')
-  const ev = events(sub(mainA, 'events'))
+  const ev = events(`${sub(mainA, 'events')}&s=session-1`)
   await until('the first at', () => ev.ats().length)
-  const fly = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { node: 'c', zoom: 2 })` })
+  const fly = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { session: 'session-1', node: 'c', zoom: 2 })` })
   assert.deepEqual(JSON.parse(fly.content[0].text).result, { pages: 1 })
   await until('the fly', () => ev.all().some(e => e.kind === 'fly'))
   assert.deepEqual(ev.all().filter(e => e.kind !== 'selection'), [
@@ -66,22 +66,24 @@ test('run builds a graph from CSV and a view named main; the bare name answers 3
 
 test('the agent reads the viewport that a page sent, for each selector, and none for a graph with no page', async () => {
   const post = (url, o) => request(sub(url, 'viewport'), { method: 'POST', body: JSON.stringify(o) })
-  const vpOf = async sel => JSON.parse((await a.call('run', { code: `return yield cam.viewport(${JSON.stringify(`/g/g1/${sel}`)})` })).content[0].text).result
-  const box = { x: 1, y: 2, zoom: 3, width: 4, height: 5 }
+  const vpOf = async sel => JSON.parse((await a.call('run', { code: `return yield cam.viewport(${JSON.stringify(`/g/g1/${sel}`)}, { session: 'session-1' })` })).content[0].text).result
+  const box = { x: 1, y: 2, zoom: 3, width: 4, height: 5 }, body = { session: 'session-1', ...box }
   const id = Number(mainA.split('/:').at(-1).split('?')[0])
-  assert.equal((await post(mainA, box)).status, 409, 'no page is open at this place')
+  assert.equal((await post(mainA, body)).status, 409, 'no page is open at this place')
   assert.deepEqual(await vpOf('main'), { tag: 'none' }, 'no page: no viewport')
-  const ev = events(sub(mainA, 'events'))
+  const ev = events(`${sub(mainA, 'events')}&s=session-1`)
   await until('the first at', () => ev.ats().length)
   assert.deepEqual(await vpOf('main'), { tag: 'none' }, 'an open page that sent no viewport yet')
-  const part = await post(mainA, { x: 1, y: 2, zoom: 3, width: 4 })
+  const part = await post(mainA, { session: 'session-1', x: 1, y: 2, zoom: 3, width: 4 })
   assert.deepEqual([part.status, part.body], [400, 'the field height of the viewport must be a finite number'], 'a viewport with a missing field is refused, not kept with a null')
-  assert.equal((await post(mainA, { ...box, evil: '<x>' })).status, 204)
+  for (const session of [undefined, 'a b']) assert.equal((await post(mainA, { ...box, session })).status, 400, `the web session ${session}`)
+  assert.equal((await post(mainA, { ...body, session: 'session-2' })).status, 409, 'the open page has another web session')
+  assert.equal((await post(mainA, { ...body, evil: '<x>' })).status, 204)
   for (const sel of ['main', `main/:${id}`]) assert.deepEqual(await vpOf(sel), { tag: 'some', value: box }, sel)
   assert.deepEqual(await vpOf(`:${id}`), { tag: 'none' }, 'a page of the name is not a page with no name')
-  const ev2 = events(sub(placeUrl('g1', `:${id}`), 'events'))
+  const ev2 = events(`${sub(placeUrl('g1', `:${id}`), 'events')}&s=session-1`)
   await until('the first at', () => ev2.ats().length)
-  assert.equal((await post(placeUrl('g1', `:${id}`), { ...box, width: 9 })).status, 204)
+  assert.equal((await post(placeUrl('g1', `:${id}`), { ...body, width: 9 })).status, 204)
   assert.equal((await vpOf(`:${id}`)).value.width, 9)
   assert.equal((await vpOf('main')).value.width, 4, 'the viewport of a place with no name is not a viewport of the name')
   ev2.req.destroy()
@@ -327,17 +329,17 @@ test('a run error comes back as a tool error, and the graph does not change', as
 
 test('cam.fly refuses a zoom that is not a positive number, and an ms below 0', async () => {
   for (const z of [0, -1]) {
-    const r = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { x: 0, y: 0, zoom: ${z} })` })
+    const r = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { session: 'session-1', x: 0, y: 0, zoom: ${z} })` })
     assert.ok(r.isError, `zoom ${z}`)
     assert.match(r.content[0].text, /zoom must be a number above 0/)
   }
   for (const [ms, why] of [[-1, /ms must be a finite number of 0 or more/], ['Infinity', /ms is Infinity, which JSON cannot carry/]]) {
-    const r = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { x: 0, y: 0, zoom: 1, ms: ${ms} })` })
+    const r = await a.call('run', { code: `return yield cam.fly('/g/g1/main', { session: 'session-1', x: 0, y: 0, zoom: 1, ms: ${ms} })` })
     assert.ok(r.isError, `ms ${ms}`)
     assert.match(r.content[0].text, why)
   }
   // The result has the same keys with or without a page (edsl/).
-  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('/g/no-page/main', { x: 0, y: 0, zoom: 1 })` })).content[0].text).result, { pages: 0 })
+  assert.deepEqual(JSON.parse((await a.call('run', { code: `return yield* cam.fly('/g/no-page/main', { session: 'session-1', x: 0, y: 0, zoom: 1 })` })).content[0].text).result, { pages: 0 })
 })
 
 test('another session cannot write the graph of this session', async () => {
