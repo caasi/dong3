@@ -73,7 +73,7 @@ must_break NavParentGraphMax.cfg NavParent.tla HintOK
 # NavBatch.tla: the newest child is not enough, and with a fork two pages can end at different views.
 must_break NavBatchChild.cfg NavBatch.tla BatchAtNewest
 must_break NavBatchSame.cfg NavBatch.tla SamePlace
-# Ask.tla. Each rule that is turned off here is a rule of cam.snapshot in quiver.mjs. tla-ts prints "was violated" for a
+# Ask.tla. Each rule that is turned off here is a rule of a request for a picture (ask) in quiver.mjs. tla-ts prints "was violated" for a
 # temporal property.
 must_break AskNoCheckId.cfg Ask.tla Match
 must_break AskNoLimit.cfg Ask.tla Ends

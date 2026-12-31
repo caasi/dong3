@@ -1,9 +1,11 @@
 ---- MODULE Ask ----
-\* A request of the server to one page, and its answer (cam.snapshot, #193).
+\* A request of the server to one page, and its answer (cam.snapshot and cam.render, #193, #230: the two ops use this one
+\* protocol). They differ in what the page draws, and in the pages that get the request: cam.snapshot asks only the
+\* streams of the one web session that the code names, and cam.render asks each page of the place that is at the view.
 \* Question: does each request get one result, and is an "ok" result always the answer to that request? The page can
 \* answer late, the stream can close and open again, and a request or an answer can be lost.
-\* The model has one page and no picture: an answer is the id of the request that it answers. The server asks each
-\* page of the place and takes the first answer: the answer of a second page is a late answer here (Receive with
+\* The model has one page and no picture: an answer is the id of the request that it answers. The server takes
+\* the first answer of the pages that it asks: the answer of a second page is a late answer here (Receive with
 \* wait = 0). The place of a page is in NavPage.tla.
 EXTENDS Naturals
 
