@@ -1,4 +1,5 @@
-// Browser tests of the quiver page: the arrow of a directed edge, a loop, and the picture of cam.snapshot.
+// Browser tests of the quiver page: the arrow of a directed edge, a loop, and the pictures of cam.snapshot and
+// cam.render.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,9 +9,9 @@ import { nav } from './nav.mjs'
 import { at, none } from './sel.mjs'
 
 // The server, the browser and the graphs of this file: before makes them, and each test reads them.
-let run, url, open
+let run, url, open, newPage
 before(async () => {
-  ;({ run, url, open } = await nav())
+  ;({ run, url, open, newPage } = await nav())
   // Graph loops: two tests read it.
   await run(`yield* task('loops', function* () {
     yield* g.addGraph('/g/loops')
@@ -40,7 +41,7 @@ test('an edge whose look has only a color stays a plain line in that color: it h
   const at = await page.evaluate(([x, y]) => [-1, 0, 1].map(d => window.__quiver.pixel(x, y + d)), mid)
   assert.ok(at.some(red), `the line of e1 is red: ${JSON.stringify(at)}`)
   // At a zoom where each edge is shorter than 6 px, only the two curves hide and get a mark.
-  const far = await run(`return yield cam.snapshot('/g/colors/main', { box: { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }, px: 400 })`)
+  const far = await run(`return yield cam.render('/g/colors/main', { box: { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }, px: 400 })`)
   assert.equal(far.marks, 2, `a mark for e2 and for e3, none for e1: ${JSON.stringify(far)}`)
   // A click on the line of e1 selects it, and its lit part keeps the color of the look.
   await page.mouse.click(mid[0], mid[1])
@@ -135,12 +136,12 @@ test('a directed loop has a head and keeps its stroke, also with a wide stroke o
   await closed(ctx)
 })
 
-test('cam.snapshot: the page draws a picture of a box for its own camera, and the window of the human does not change', async () => {
+test('cam.render: the page draws a picture of a box for its own camera, and the window of the human does not change', async () => {
   const { ctx, page } = await open(url.replace('/g/g/a?', '/g/loops/main?'))
   await sleep(500)
   const before = await page.screenshot()
   // The four nodes of loops are at x = 0, 10, 20, 30 and y = 0: a box of 60 by 30 around them, 400 px wide.
-  const shot = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: -15, y0: -15, x1: 45, y1: 15 }, px: 400 })`)
+  const shot = await run(`return yield cam.render('/g/loops/main', { box: { x0: -15, y0: -15, x1: 45, y1: 15 }, px: 400 })`)
   const { path: file, view, ...rest } = shot
   // The names do not show: at this zoom the nodes are 67 px apart, and a name needs 100 px (NAME_ROOM).
   assert.deepEqual(rest, { kind: 'ok', width: 400, height: 200, box: { x0: -15, y0: -15, x1: 45, y1: 15 }, zoom: 400 / 60, names: { kind: 'tooMany' }, marks: 0 })
@@ -163,14 +164,16 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   assert.ok(seen.nodes.every(n => n > 20), `each node and its loop is in the picture: ${seen.nodes}`)
   await sleep(300)
   assert.ok(before.equals(await page.screenshot()), 'the window of the human shows the same pixels after the snapshot')
-  // With no box, the picture is the viewport of the page: the same shape as the window, with px on its longer side.
-  const whole = await run(`return yield cam.snapshot('/g/loops/main')`)
-  const win = await page.evaluate(() => [innerWidth, innerHeight, window.__quiver.cam.x, window.__quiver.cam.y, window.__quiver.cam.k])
-  assert.ok(whole.kind === 'ok' && whole.width === 600 && Math.abs(whole.height - 600 * win[1] / win[0]) <= 0.5, `the picture of the viewport: ${JSON.stringify(whole)} in the window ${win}`)
-  assert.deepEqual(whole.box, { x0: win[2] - win[0] / win[4] / 2, y0: win[3] - win[1] / win[4] / 2, x1: win[2] + win[0] / win[4] / 2, y1: win[3] + win[1] / win[4] / 2 }, `the box of the viewport: ${JSON.stringify(whole.box)} in the window ${win}`)
+  // With no box, the picture is the whole view, also when the window shows no node. The longer side has the margin of the
+  // Home key: 1 / 0.9 of it. The nodes are on a horizontal line, so the shorter side is two thirds of the longer side.
+  await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 5000, y: 5000, k: 3 }); dispatchEvent(new Event('resize')) })
+  const whole = await run(`return yield cam.render('/g/loops/main')`)
+  const { x0, y0, x1, y1 } = whole.box, same = (a, b) => Math.abs(a - b) < 1e-9
+  assert.deepEqual([whole.kind, whole.width, whole.height], ['ok', 600, 400])
+  assert.ok(same(x1 - x0, 30 / 0.9) && same(y1 - y0, 2 / 3 * 30 / 0.9) && same(x0 + x1, 30) && same(y0 + y1, 0), `the bounds with a margin, about their center: ${JSON.stringify(whole.box)}`)
   // A write and a picture in one run: the page gets the at of the commit before the request, and answers after it has drawn the new view.
   // So the picture is the one that a later run gets, and not the picture of the view before the write.
-  const far = `cam.snapshot('/g/loops/main', { box: { x0: -20, y0: -20, x1: 20, y1: 80 }, px: 400 })`
+  const far = `cam.render('/g/loops/main', { box: { x0: -20, y0: -20, x1: 20, y1: 80 }, px: 400 })`
   const old = await run(`return yield ${far}`)
   const wrote = await run(`const id = yield* task('move', function* () { return yield view.place('/g/loops/main', [['n0', 0, 60]]) }); return { id, shot: yield ${far} }`)
   assert.equal(wrote.shot.view, wrote.id, `the picture is of the view that the run made: ${JSON.stringify(wrote)}`)
@@ -193,8 +196,8 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   await run(`yield* task('edge', function* () { yield g.addEdges('/g/loops', [{ id: 'e12', src: 'n1', tgt: 'n2' }, { id: 'e21', src: 'n2', tgt: 'n1' }]); yield view.refresh('/g/loops/main') })`)
   await sleep(800)
   const marksBefore = await page.screenshot()
-  const small = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }, px: 400 })`)
-  const near = await run(`return yield cam.snapshot('/g/loops/main', { box: { x0: 5, y0: -10, x1: 25, y1: 10 }, px: 400 })`)
+  const small = await run(`return yield cam.render('/g/loops/main', { box: { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }, px: 400 })`)
+  const near = await run(`return yield cam.render('/g/loops/main', { box: { x0: 5, y0: -10, x1: 25, y1: 10 }, px: 400 })`)
   assert.deepEqual([small.marks, near.marks], [1, 0], `a mark at zoom 0.05 and none at zoom 20: ${JSON.stringify([small, near])}`)
   await sleep(300)
   assert.ok(marksBefore.equals(await page.screenshot()), 'the window shows the same pixels after a picture that has a mark')
@@ -202,4 +205,259 @@ test('cam.snapshot: the page draws a picture of a box for its own camera, and th
   await page.evaluate(() => document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext())
   assert.deepEqual(await run(`return yield ${far}`), { kind: 'timeout' })
   await closed(ctx)
+})
+
+test('cam.render: with no box, the shorter side of the picture is at least two thirds of its longer side', async () => {
+  // row and column: 5 nodes with a radius of 8, 200 units apart. block: 2 of them, with bounds of 316 by 256 units. one: a
+  // node with a radius of 1, whose sides show as 20 units.
+  await run(`yield* task('sides', function* () {
+    yield g.addGraph('/g/sides')
+    yield g.addNodes('/g/sides', [0, 1, 2, 3, 4].map(i => ({ id: 'node' + i })))
+    const all = [0, 1, 2, 3, 4].map(i => ({ id: 'node' + i, radius: 8 }))
+    for (const [name, nodes, places] of [
+      ['row', all, all.map((n, i) => [n.id, 200 * i, 0])],
+      ['column', all, all.map((n, i) => [n.id, 0, 200 * i])],
+      ['block', all.slice(0, 2), [['node0', 0, 0], ['node1', 300, 240]]],
+      ['one', [{ id: 'node0', radius: 1 }], [['node0', 50, 70]]],
+    ]) { yield view.show('/g/sides/' + name, nodes); yield view.place('/g/sides/' + name, places) }
+  })`)
+  const near = (got, want) => ['x0', 'y0', 'x1', 'y1'].every((side, i) => Math.abs(got[side] - want[i]) < 1e-6)
+  // The box around the center (x, y) with sides of w and h.
+  const around = (x, y, w, h) => [x - w / 2, y - h / 2, x + w / 2, y + h / 2]
+  const long = 816 / 0.9
+  for (const [name, size, box] of [
+    ['column', [667, 1000], around(0, 400, 2 / 3 * long, long)],
+    ['block', [1000, Math.round(1000 * 256 / 316)], around(150, 120, 316 / 0.9, 256 / 0.9)],
+    ['one', [1000, 1000], around(50, 70, 20 / 0.9, 20 / 0.9)],
+    ['row', [1000, 667], around(400, 0, long, 2 / 3 * long)],
+  ]) {
+    const { ctx, page } = await newPage()
+    await page.goto(url.replace('/g/g/a?', `/g/sides/${name}?`))
+    await page.waitForFunction(() => window.__quiver?.head.head === 'view' && window.__quiver.G.ids.length > 0, null, { timeout: 15000 })
+    const got = await run(`return yield cam.render('/g/sides/${name}', { px: 1000 })`)
+    assert.deepEqual([got.kind, got.width, got.height], ['ok', ...size], `the size of ${name}: ${JSON.stringify(got)}`)
+    assert.ok(near(got.box, box), `the box of ${name}: ${JSON.stringify(got.box)}, not ${box}`)
+    if (name === 'row') {
+      assert.deepEqual(got.names, { kind: 'drawn' })
+      // The disc of a node ends 9 px below its center. The name is below it: look 14 to 30 px below the center, for each node.
+      for (let i = 0; i < 5; i++) {
+        const x = Math.round(500 + (200 * i - 400) * got.zoom), y = Math.round(got.height / 2)
+        const points = Array.from({ length: 41 * 17 }, (_, j) => [x - 20 + j % 41, y + 14 + Math.floor(j / 41)])
+        const light = (await colorsIn(page, got.path, points)).at.filter(c => !isColor(c, BACKGROUND, 60)).length
+        assert.ok(light > 20, `the name of node${i} has ${light} px`)
+      }
+    }
+    await closed(ctx)
+  }
+})
+
+test('cam.render: a loop of a node with a large radius goes outside the picture of the whole view, and a larger box shows it', async () => {
+  await run(`yield* task('big', function* () {
+    yield g.addGraph('/g/big')
+    yield g.addNodes('/g/big', [{ id: 'n' }])
+    yield g.addEdges('/g/big', [{ id: 'l', src: 'n', tgt: 'n' }])
+    yield view.show('/g/big/main', [{ id: 'n', radius: 60 }], { edges: [{ id: 'l', color: '#ff0000', width: 4 }] })
+    yield view.place('/g/big/main', [['n', 0, 0]])
+  })`)
+  const { ctx, page } = await open(url.replace('/g/g/a?', '/g/big/main?'))
+  const { box: whole } = await run(`return yield cam.render('/g/big/main')`)
+  // One px of this picture is one world unit.
+  const large = await run(`return yield cam.render('/g/big/main', { box: { x0: -200, y0: -200, x1: 200, y1: 200 }, px: 400 })`)
+  const points = Array.from({ length: 400 * 400 }, (_, i) => [i % 400, Math.floor(i / 400)])
+  const red = (await colorsIn(page, large.path, points)).at.flatMap((c, i) => isColor(c, [255, 0, 0]) ? [[points[i][0] + 0.5 - 200, 200 - points[i][1] - 0.5]] : [])
+  const outside = red.filter(([x, y]) => x < whole.x0 || x > whole.x1 || y < whole.y0 || y > whole.y1)
+  assert.ok(outside.length > 20, `${outside.length} of the ${red.length} px of the loop are outside ${JSON.stringify(whole)}`)
+  await closed(ctx)
+})
+
+// The colors of a PNG file at points in its px, each [r, g, b, a], and its size.
+const colorsIn = (page, file, points) => page.evaluate(async ([b64, points]) => {
+  const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode()
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height
+  const g2 = c.getContext('2d'); g2.drawImage(img, 0, 0)
+  return { size: [img.width, img.height], at: points.map(([x, y]) => [...g2.getImageData(x, y, 1, 1).data]) }
+}, [fs.readFileSync(file).toString('base64'), points])
+const isColor = (got, want, by = 2) => want.every((v, i) => Math.abs(got[i] - v) <= by)
+const BACKGROUND = [14, 15, 18]
+// Graph shot, for the pictures of the screen. The camera is at (0, 0) with zoom 1, so a window of 1280 by 720 px shows
+// x from -640 to 640 and y from -360 to 360, with a and b in it.
+let shotUrl
+async function openShot(options = {}) {
+  shotUrl ??= await (async () => {
+    await run(`yield* task('shot', function* () {
+      yield g.addGraph('/g/shot')
+      yield g.addNodes('/g/shot', [{ id: 'a' }, { id: 'b' }])
+      yield g.addEdges('/g/shot', [{ id: 'ab', src: 'a', tgt: 'b' }])
+      yield view.show('/g/shot/main', [{ id: 'a', radius: 40, color: '#ff0000' }, { id: 'b', radius: 40, color: '#00ff00' }])
+      yield view.place('/g/shot/main', [['a', -200, 0], ['b', 200, 0]])
+    })`)
+    return url.replace('/g/g/a?', '/g/shot/main?')
+  })()
+  const { ctx, page } = await newPage({ viewport: { width: 1280, height: 720 }, ...options })
+  await page.goto(shotUrl)
+  await page.waitForFunction(() => window.__quiver?.head.head === 'view' && window.__quiver.G.ids.length === 2, null, { timeout: 15000 })
+  await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k: 1 }); dispatchEvent(new Event('resize')) })
+  await sleep(300)
+  return { ctx, page }
+}
+const sessionOf = page => page.evaluate(() => sessionStorage.getItem('quiver-session'))
+const snap = async (page, o = {}) => run(`return yield cam.snapshot('/g/shot/main', ${JSON.stringify({ session: await sessionOf(page), ...o })})`)
+
+test('cam.snapshot: the picture has the size of the window times the scale at each device pixel ratio', async () => {
+  for (const deviceScaleFactor of [1, 2]) {
+    const { ctx, page } = await openShot({ deviceScaleFactor })
+    const { path: file, session, view, ...rest } = await snap(page)
+    assert.deepEqual(rest, {
+      kind: 'ok', width: 320, height: 180, scale: 0.25, zoom: 0.25, box: { x0: -640, y0: -360, x1: 640, y1: 360 }, names: { kind: 'drawn' }, marks: 0,
+    }, `at a device pixel ratio of ${deviceScaleFactor}`)
+    assert.equal(session, await sessionOf(page), 'the session of the tab')
+    const seen = await colorsIn(page, file, [[110, 90], [210, 90], [160, 20]])
+    assert.deepEqual(seen.size, [320, 180])
+    assert.ok(isColor(seen.at[0], [255, 0, 0]) && isColor(seen.at[1], [0, 255, 0]) && isColor(seen.at[2], BACKGROUND), `a, b and nothing: ${JSON.stringify(seen.at)}`)
+    // At 0.3, one side of each window goes down and the other goes up: 384.3 by 216.9 px, and 384.9 by 216.3 px.
+    for (const [width, height, size] of [[1281, 723, [384, 217]], [1283, 721, [385, 216]]]) {
+      await page.setViewportSize({ width, height })
+      const odd = await snap(page, { scale: 0.3 })
+      assert.deepEqual([odd.width, odd.height, odd.scale], [...size, 0.3], `each side is rounded: ${JSON.stringify(odd)}`)
+    }
+    await closed(ctx)
+  }
+})
+
+// A page has the fault of a late picture or does not have it, so the test needs many pages. With canvas.toBlob in page.html,
+// 10 of 28 pages gave a timeout in 10 calls.
+test('each picture directly after a change of the window size comes in time', async () => {
+  for (let i = 0; i < 6; i++) {
+    const { ctx, page } = await openShot()
+    for (let j = 0; j < 12; j++) {
+      await page.setViewportSize(j % 2 ? { width: 1280, height: 720 } : { width: 1279, height: 721 })
+      const got = j % 4 < 2 ? await snap(page, { scale: 0.5 }) : await run(`return yield cam.render('/g/shot/main')`)
+      assert.equal(got.kind, 'ok', `page ${i}, call ${j}: ${JSON.stringify(got)}`)
+    }
+    await closed(ctx)
+  }
+})
+
+test('cam.snapshot: the picture has the selection of the page, and not the panel, the header or the minimap', async () => {
+  for (const deviceScaleFactor of [1, 2]) {
+    const { ctx, page } = await openShot({ deviceScaleFactor })
+    const plain = await snap(page, { scale: 1 })
+    const render = `cam.render('/g/shot/main', { box: { x0: -640, y0: -360, x1: 640, y1: 360 }, px: 1280 })`
+    const drawn = await run(`return yield ${render}`)
+    if (deviceScaleFactor === 1) assert.ok(fs.readFileSync(plain.path).equals(fs.readFileSync(drawn.path)), 'with no selection, the picture of the window is the drawing of its box')
+    await page.mouse.click(...at(-200, 0))
+    await page.waitForFunction(() => window.__quiver.selection.nodes.length === 1 && document.getElementById('panel').innerText.includes('PROPERTIES'))
+    const places = await page.evaluate(() => ['panel', 'mini', 'hud'].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return [Math.round(r.left + 3), Math.round(r.top + r.height / 2)] }))
+    const picked = await snap(page, { scale: 1 })
+    // a, b, the band 4 px outside the disc of a, and the places of the three elements.
+    const seen = (await colorsIn(page, picked.path, [[440, 360], [840, 360], [396, 360], ...places])).at
+    assert.ok(isColor(seen[0], [255, 0, 0]), `the selected node has its color: ${seen[0]}`)
+    assert.ok(seen[1][1] < 150, `the other node is dim: ${seen[1]}`)
+    assert.ok(isColor(seen[2], [0x84, 0xb9, 0xcb], 30), `the band: ${seen[2]}`)
+    for (const c of seen.slice(3)) assert.ok(isColor(c, BACKGROUND), `the background in place of the panel, the minimap and the header: ${JSON.stringify(seen.slice(3))}`)
+    const small = (await colorsIn(page, (await snap(page)).path, [[110, 90], [210, 90]])).at
+    assert.ok(isColor(small[0], [255, 0, 0]) && small[1][1] < 150, `the selection at the default scale: ${JSON.stringify(small)}`)
+    const again = await run(`return yield ${render}`)
+    assert.ok(fs.readFileSync(again.path).equals(fs.readFileSync(drawn.path)), 'cam.render has no selection')
+    await closed(ctx)
+  }
+})
+
+test('cam.snapshot: names and marks are those of the zoom of the window at each scale, and those of cam.render are of the zoom of its picture', async () => {
+  const { ctx, page } = await openShot()
+  const zoomTo = async k => { await page.evaluate(k => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k }); dispatchEvent(new Event('resize')) }, k); await sleep(300) }
+  // The render has the box and the size of the small snapshot, so its zoom is the zoom of that result.
+  const read = async () => {
+    const small = await snap(page), whole = await snap(page, { scale: 1 })
+    const render = await run(`return yield cam.render('/g/shot/main', { box: ${JSON.stringify(small.box)}, px: ${small.width} })`)
+    assert.ok(Math.abs(render.zoom - small.zoom) < 1e-9 && Math.abs(whole.zoom - small.zoom / small.scale) < 1e-9, `the zooms: ${JSON.stringify([small, whole, render])}`)
+    return [small, whole, render]
+  }
+  await zoomTo(0.6)
+  assert.deepEqual((await read()).map(r => r.names.kind), ['drawn', 'drawn', 'tooMany'])
+  // The edge between the discs of a and b is 16 px long in the window, and 4 px at a quarter of that zoom.
+  await zoomTo(0.05)
+  assert.deepEqual((await read()).map(r => r.marks), [0, 0, 1])
+  await closed(ctx)
+})
+
+test('cam.snapshot: a thin sloped edge has no holes in a small picture', async () => {
+  await run(`yield* task('thin', function* () {
+    yield g.addGraph('/g/thin')
+    yield g.addNodes('/g/thin', [{ id: 'a' }, { id: 'b' }])
+    yield g.addEdges('/g/thin', [{ id: 'ab', src: 'a', tgt: 'b' }])
+    yield view.show('/g/thin/main', ['a', 'b'])
+    yield view.place('/g/thin/main', [['a', -600, -150], ['b', 600, 150]])
+  })`)
+  const { ctx, page } = await newPage({ viewport: { width: 1280, height: 720 } })
+  await page.goto(url.replace('/g/g/a?', '/g/thin/main?'))
+  await page.waitForFunction(() => window.__quiver?.G.ids.length === 2, null, { timeout: 15000 })
+  await page.evaluate(() => { Object.assign(window.__quiver.cam, { x: 0, y: 0, k: 1 }); dispatchEvent(new Event('resize')) })
+  await sleep(300)
+  const shot = await run(`return yield cam.snapshot('/g/thin/main', { session: '${await sessionOf(page)}' })`)
+  assert.deepEqual([shot.kind, shot.scale], ['ok', 0.25])
+  // The line goes through the center of the picture, (160, 90), and goes up 1 px for each 4 px to the right. In each
+  // column of its middle part, the brightest of the 3 px around the line must not be the background.
+  const columns = Array.from({ length: 200 }, (_, i) => 60 + i)
+  const points = columns.flatMap(x => [-1, 0, 1].map(d => [x, Math.floor(90 - (x + 0.5 - 160) / 4) + d]))
+  const { at } = await colorsIn(page, shot.path, points)
+  const light = columns.map((_, i) => Math.max(...at.slice(3 * i, 3 * i + 3).map(c => Math.max(...BACKGROUND.map((v, j) => c[j] - v)))))
+  assert.ok(light.every(v => v > 4), `the line in each column, above the background: ${light}`)
+  await closed(ctx)
+})
+
+test('cam.snapshot: a picture over 2,000 px gets a smaller scale', async () => {
+  for (const deviceScaleFactor of [1, 2]) {
+    const { ctx, page } = await openShot({ viewport: { width: 2400, height: 900 }, deviceScaleFactor })
+    const large = await snap(page, { scale: 1 })
+    assert.deepEqual([large.kind, large.width, large.height, large.scale, large.zoom], ['ok', 2000, 750, 2000 / 2400, 2000 / 2400])
+    await closed(ctx)
+  }
+})
+
+test('cam.snapshot: a picture after a cam.fly with ms: 0 in one run shows the new place of the camera', async () => {
+  const { ctx, page } = await openShot()
+  const shot = await run(`
+    yield cam.fly('/g/shot/main', { x: -200, y: 0, zoom: 2, ms: 0 })
+    return yield cam.snapshot('/g/shot/main', { session: '${await sessionOf(page)}' })`)
+  assert.deepEqual([shot.kind, shot.box, shot.zoom], ['ok', { x0: -520, y0: -180, x1: 120, y1: 180 }, 0.5])
+  await closed(ctx)
+})
+
+test('cam.snapshot: a picture in the run of a write shows the write', async () => {
+  const { ctx, page } = await openShot(), before = await snap(page)
+  // a moves 100 units up, from (-200, 0) to (-200, 100): from (110, 90) to (110, 65) in the picture.
+  const { id, shot } = await run(`
+    const id = yield* task('up', function* () { return yield view.place('/g/shot/main', [['a', -200, 100]]) })
+    return { id, shot: yield cam.snapshot('/g/shot/main', { session: '${await sessionOf(page)}' }) }`)
+  assert.deepEqual([shot.kind, shot.view, before.view === id], ['ok', id, false])
+  assert.deepEqual(shot.box, before.box, 'the camera does not move')
+  const seen = (await colorsIn(page, shot.path, [[110, 65], [110, 95]])).at
+  assert.ok(isColor(seen[0], [255, 0, 0]) && isColor(seen[1], BACKGROUND), `a at its new place, and nothing at the old one: ${JSON.stringify(seen)}`)
+  await run(`yield* task('down', function* () { yield view.place('/g/shot/main', [['a', -200, 0]]) })`)
+  await closed(ctx)
+})
+
+test('cam.snapshot: a page that is behind gives the view that it shows, and cam.selection gives the session of each open tab', async () => {
+  const one = await openShot(), old = (await snap(one.page)).view
+  const next = await run(`return yield* task('less', function* () { return yield view.remove('/g/shot/main', ['b']) })`)
+  await one.page.waitForFunction(() => window.__quiver.G.ids.length === 1)
+  await one.page.goBack()
+  await one.page.waitForFunction(() => window.__quiver.G.ids.length === 2)
+  await sleep(300)
+  const behind = await snap(one.page)
+  assert.deepEqual([behind.kind, behind.view], ['ok', old])
+  assert.ok(isColor((await colorsIn(one.page, behind.path, [[210, 90]])).at[0], [0, 255, 0]), 'the picture has b, which the newest view does not have')
+  assert.deepEqual(await run(`return yield cam.render('/g/shot/main')`), { kind: 'noPage' }, 'cam.render asks only a page at the newest view')
+  const two = await newPage({ viewport: { width: 800, height: 600 } })
+  await two.page.goto(shotUrl)
+  await two.page.waitForFunction(() => window.__quiver?.G.ids.length === 1, null, { timeout: 15000 })
+  // Nothing is selected in the two tabs, and each has a row. The server can still hold the stream of a tab that is closed.
+  const sessions = [await sessionOf(one.page), await sessionOf(two.page)]
+  const rows = (await run(`return yield cam.selection('/g/shot/main')`)).filter(r => sessions.includes(r.session)).sort((p, q) => p.view - q.view)
+  assert.deepEqual(rows, [old, next].map((view, i) => ({ session: sessions[i], view, page: 'open', nodes: [], edges: [] })))
+  const shots = await run(`const got = []; for (const session of ${JSON.stringify(rows.map(r => r.session))}) got.push(yield cam.snapshot('/g/shot/main', { session })); return got`)
+  assert.deepEqual(shots.map(s => [s.kind, s.session, s.view, s.width, s.height]), [['ok', sessions[0], old, 320, 180], ['ok', sessions[1], next, 200, 150]])
+  await closed(two.ctx)
+  await closed(one.ctx)
 })

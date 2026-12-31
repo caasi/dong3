@@ -190,15 +190,32 @@ test('the types refuse the misuse of options, null, sets and the old shapes', as
   // @ts-expect-error a node and a point together: the op refuses it, so the type does too
   yield* cam.fly('/g/G/main', { node: 'a', zoom: 1, x: 1, y: 2 })
   const bx = yield* view.bounds('/g/G/main', { ids: ['a'] })
-  if (bx.tag === 'some') { yield* cam.fly('/g/G/main', { box: bx.value }); yield* cam.fly('/g/G/main', { box: bx.value, ms: 0 }); yield* cam.snapshot('/g/G/main', { box: bx.value }) }
+  if (bx.tag === 'some') { yield* cam.fly('/g/G/main', { box: bx.value }); yield* cam.fly('/g/G/main', { box: bx.value, ms: 0 }); yield* cam.render('/g/G/main', { box: bx.value, px: 800 }) }
   // @ts-expect-error view.bounds gives an Option: read the box after a check of the tag
   yield* cam.fly('/g/G/main', { box: bx })
   // @ts-expect-error a box target has no zoom: each page fits the box in its own window
   yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, zoom: 1 })
   // @ts-expect-error a box and a node together
   yield* cam.fly('/g/G/main', { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, node: 'a', zoom: 1 })
+  const tab = (yield* cam.selection('/g/G/main')).find(r => r.page === 'open')
+  if (!tab) return
+  const seen = yield* cam.snapshot('/g/G/main', { session: tab.session, scale: 0.5 })
+  const of: string = seen.session
+  if (seen.kind === 'ok') { log(of, seen.scale) }
+  // @ts-expect-error a snapshot is of one web session, which the code names
+  yield* cam.snapshot('/g/G/main')
+  // @ts-expect-error the same with other options
+  yield* cam.snapshot('/g/G/main', { scale: 0.5 })
+  // @ts-expect-error a picture has no list of its nodes
+  if (seen.kind === 'ok') log(seen.nodes)
+  // @ts-expect-error px is of cam.render: the size of a snapshot is a scale of the window
+  yield* cam.snapshot('/g/G/main', { session: 's', px: 600 })
+  // @ts-expect-error a render is of a view, not of the page of a browser tab
+  yield* cam.render('/g/G/main', { session: 's' })
+  // @ts-expect-error box is of cam.render: a snapshot shows the whole window
+  yield* cam.snapshot('/g/G/main', { session: 's', box: { x0: 0, y0: 0, x1: 1, y1: 1 } })
   // @ts-expect-error the box of 0.18, with a center
-  yield* cam.snapshot('/g/G/main', { box: { x: 0, y: 0, width: 1, height: 1 } })
+  yield* cam.render('/g/G/main', { box: { x: 0, y: 0, width: 1, height: 1 } })
   // @ts-expect-error a view is a path that starts with /g/
   yield* cam.go('G', '/g/G/main')
   const vw: ViewId = yield* view.make('/g/G')

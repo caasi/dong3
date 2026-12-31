@@ -117,7 +117,7 @@ test('cam.select reaches each page at the place, the run result carries the rows
   await closeAll(x, y, other)
 })
 
-test('a page that is away: its row, cam.select on it, the run result, and the value that a new stream gets', async () => {
+test('a page that is away: its row, cam.select on it, the run result, no picture of it, and the value that a new stream gets', async () => {
   const v = await chain('away'), main = `/g/away/main/:${v.again}`, url = placeUrl('away', `main/:${v.again}`)
   const row = (nodes, edges) => ({ session: 'websession-away', view: v.again, page: 'away', ...picked(nodes, edges) })
   const ev = await pageAt(url, 'away'), empty = await pageAt(url, 'empty')
@@ -134,10 +134,15 @@ test('a page that is away: its row, cam.select on it, the run result, and the va
   assert.deepEqual((await runAll(`return yield g.count('/g/away')`)).selection, [{ path: main, ...row(['a', 'c'], ['bc']), nodes: 2, edges: 1 }], 'counts, not ids')
   assert.deepEqual(await selectAt('/g/away/main', { nodes: ['b', 'gone'] }), [row(['b'])], 'cut to the last view')
   assert.deepEqual(await selectionOf(main), [row(['b'])])
+  const shot = () => runOk(`return yield cam.snapshot('/g/away/main', { session: 'websession-away' })`)
+  assert.deepEqual(await shot(), { kind: 'noPage', session: 'websession-away' }, 'the session of an away row has no page for a picture')
   const back = await pageAt(url, 'away')
   assert.deepEqual(sels(back), [picked(['b'])])
   assert.deepEqual(await selectionOf(main), [{ ...row(['b']), page: 'open' }], 'one row, and it is open')
+  const asks = shot()
+  await until('the request for a picture', () => back.all().some(e => e.kind === 'snapshot'))
   await closed('/g/away/main', back)
+  assert.deepEqual(await asks, { kind: 'closed', session: 'websession-away' }, 'the page that came back got the request')
   // An empty value ends the away row.
   assert.deepEqual(await selectAt(main, {}), [row()])
   assert.deepEqual(await selectionOf(main), [])

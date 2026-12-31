@@ -7,13 +7,13 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import zlib from 'node:zlib'
 import { end, sleep, until, urlOf } from '../harness.mjs'
-import { sub, nodesOfData } from './harness.mjs'
+import { closeAll, sub, nodesOfData } from './harness.mjs'
 import { g1 } from './g1.mjs'
 
 // The world of this file: before makes it, and each test reads it.
-let tmp, DATA, CA, session, request, events, status, a, b, urlA, placeUrl, main, mainA
+let tmp, DATA, CA, session, request, events, status, a, b, urlA, placeUrl, runOk, newestOf, main, mainA
 before(async () => {
-  ;({ tmp, DATA, CA, session, request, events, status, a, b, urlA, placeUrl, main, mainA } = await g1())
+  ;({ tmp, DATA, CA, session, request, events, status, a, b, urlA, placeUrl, runOk, newestOf, main, mainA } = await g1())
 })
 after(end)
 
@@ -135,19 +135,20 @@ test('a POST body with no end does not hold the session: the connection ends aft
   assert.equal((await request(sub(mainA, 'viewport'), { method: 'POST', body: '{}' })).status, 400)
 })
 
-test('cam.snapshot: each page of the place gets the request, and only the first answer for that request gives the picture', async () => {
-  // A gray PNG of w by h px, in base64: the test page draws nothing.
-  const chunk = (type, data) => { const body = Buffer.concat([Buffer.from(type, 'latin1'), data]), b = Buffer.alloc(8 + body.length); b.writeUInt32BE(data.length, 0); body.copy(b, 4); b.writeUInt32BE(zlib.crc32(body), 4 + body.length); return b }
-  const pngOf = (w, h) => { const head = Buffer.alloc(13); head.writeUInt32BE(w, 0); head.writeUInt32BE(h, 4); head[8] = 8; return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', head), chunk('IDAT', zlib.deflateSync(Buffer.alloc(h * (w + 1)))), chunk('IEND', Buffer.alloc(0))]).toString('base64') }
+// A gray PNG of w by h px, in base64: the test pages of this file draw nothing.
+const chunk = (type, data) => { const body = Buffer.concat([Buffer.from(type, 'latin1'), data]), b = Buffer.alloc(8 + body.length); b.writeUInt32BE(data.length, 0); body.copy(b, 4); b.writeUInt32BE(zlib.crc32(body), 4 + body.length); return b }
+const pngOf = (w, h) => { const head = Buffer.alloc(13); head.writeUInt32BE(w, 0); head.writeUInt32BE(h, 4); head[8] = 8; return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', head), chunk('IDAT', zlib.deflateSync(Buffer.alloc(h * (w + 1)))), chunk('IEND', Buffer.alloc(0))]).toString('base64') }
+
+test('cam.render: each page of the place gets the request, and only the first answer for that request gives the picture', async () => {
   const PNG = pngOf(64, 64)
-  const shotOf = (o = '') => a.call('run', { code: `return yield cam.snapshot('/g/g1/main'${o})` }).then(r => JSON.parse(r.content[0].text))
+  const shotOf = (o = '') => a.call('run', { code: `return yield cam.render('/g/g1/main'${o})` }).then(r => JSON.parse(r.content[0].text))
   const post = o => request(sub(mainA, 'answer'), { method: 'POST', body: JSON.stringify(o) })
   const id = Number(mainA.split('/:').at(-1).split('?')[0])
-  const good = (rid, png = PNG) => ({ id: rid, png, width: 99, height: 99, box: { x0: -1, y0: -1, x1: 1, y1: 1 }, zoom: 0.5, view: 99999, names: { kind: 'tooMany', count: 901 }, marks: 2, evil: '<x>' })
+  const good = (rid, png = PNG) => ({ kind: 'ok', id: rid, view: id, png, width: 99, height: 99, box: { x0: -1, y0: -1, x1: 1, y1: 1 }, zoom: 0.5, names: { kind: 'tooMany', count: 901 }, marks: 2, evil: '<x>' })
   assert.deepEqual((await shotOf()).result, { kind: 'noPage' }, 'no page is open at the place')
   assert.match(JSON.stringify(await shotOf(', { px: 5000 }')), /px must be an integer from 16 to 2000/)
-  assert.match(JSON.stringify(await shotOf(', { box: { x0: 0, y0: 0, x1: 0, y1: 1 } }')), /cam\.snapshot: box must be \{x0, y0, x1, y1\} with x0 < x1 and y0 < y1/, 'a box with no area has no picture')
-  assert.match(JSON.stringify(await shotOf(', { box: { x0: 0, y0: 0, x1: 5e-324, y1: 5e-324 } }')), /cam\.snapshot: box must be/, 'a box whose zoom is not a finite number')
+  assert.match(JSON.stringify(await shotOf(', { box: { x0: 0, y0: 0, x1: 0, y1: 1 } }')), /cam\.render: box must be \{x0, y0, x1, y1\} with x0 < x1 and y0 < y1/, 'a box with no area has no picture')
+  assert.match(JSON.stringify(await shotOf(', { box: { x0: 0, y0: 0, x1: 5e-324, y1: 5e-324 } }')), /cam\.render: box must be/, 'a box whose zoom is not a finite number')
   assert.match(JSON.stringify(await shotOf(', { box: { x: 0, y: 0, width: 2, height: 2 } }')), /at \.box\.x is not a key of it: use x0, y0, x1 or y1/, 'the box of 0.18, with a center')
   assert.equal((await post(good('nope'))).status, 409, 'no request waits')
   const ev = events(sub(mainA, 'events'))
@@ -166,17 +167,18 @@ test('cam.snapshot: each page of the place gets the request, and only the first 
   const noEnd = await post({ ...good(ask.id), png: Buffer.from(PNG, 'base64').subarray(0, 40).toString('base64') })
   assert.equal(noEnd.status, 400, 'a PNG with no IEND chunk at its end is refused')
   assert.equal((await post({ ...good(ask.id), names: { kind: 'some' } })).status, 400, 'a names record of no known kind is refused')
+  assert.equal((await post({ ...good(ask.id), view: 99999 })).status, 400, 'an answer for another view is refused')
   const small = await post(good(ask.id, pngOf(64, 32)))
   assert.deepEqual([small.status, small.body], [400, 'the picture must be 64 by 64 px'], 'the zoom of the result is true only for a picture of the px of the request')
   assert.equal((await post(good(ask.id))).status, 204)
   const { path: file, ...rest } = (await run).result
-  assert.deepEqual(rest, { kind: 'ok', width: 64, height: 64, box: { x0: -1, y0: -1, x1: 1, y1: 1 }, zoom: 32, view: id, names: { kind: 'tooMany' }, marks: 2 }, 'the size of the PNG itself, and the view and the zoom of the request, not of the page')
+  assert.deepEqual(rest, { kind: 'ok', width: 64, height: 64, box: { x0: -1, y0: -1, x1: 1, y1: 1 }, zoom: 32, view: id, names: { kind: 'tooMany' }, marks: 2 }, 'the size of the PNG itself, the zoom of the request, and only the known keys')
   assert.deepEqual(fs.readFileSync(file), Buffer.from(PNG, 'base64'), 'the file is the PNG of the answer')
   assert.equal((await post(good(ask.id))).status, 409, 'a second answer to the same request')
   // No answer: the request ends at its time limit, and the late answer is dropped.
   const slow = shotOf()
   await until('the second request', () => asks().length === 2)
-  assert.deepEqual([asks()[1].area, 'box' in asks()[1]], ['viewport', false], 'no box: the page uses its viewport')
+  assert.deepEqual([asks()[1].area, 'box' in asks()[1]], ['whole', false], 'no box: the page draws the whole view')
   assert.deepEqual((await slow).result, { kind: 'timeout' })
   assert.equal((await post(good(asks()[1].id))).status, 409, 'an answer after the time limit')
   // Two pages at the place: each gets the request, the first answer is the picture, and the request waits until the
@@ -198,6 +200,60 @@ test('cam.snapshot: each page of the place gets the request, and only the first 
   ev2.req.destroy()
   assert.deepEqual((await gone).result, { kind: 'closed' })
   assert.equal((await request(`${sub(mainA, 'answer').split('?')[0]}`, { method: 'POST', body: '{}' })).status, 403, 'no token')
+})
+
+test('cam.snapshot: the page of one browser tab gets the request, at its own view, and the code names the tab', async () => {
+  await runOk(`yield* task('make', function* () { yield g.addGraph('/g/tabs'); yield g.addNodes('/g/tabs', [{ id: 'n' }]); yield view.show('/g/tabs/main', ['n']) })`)
+  const [one, two] = ['tab-one-1', 'tab-two-2'], older = await newestOf('tabs', 'main')
+  // The page of the second tab is behind: the name moves on, and the page of the first tab opens at the new view.
+  await runOk(`yield* task('move', function* () { yield view.refresh('/g/tabs/main') })`)
+  const now = await newestOf('tabs', 'main')
+  const [url1, url2] = [now, older].map(v => placeUrl('tabs', `main/:${v}`))
+  const shotOf = (session, o = {}) => runOk(`return yield cam.snapshot('/g/tabs/main', ${JSON.stringify({ session, ...o })})`)
+  const answer = (ask, o = {}) => request(sub(url1, 'answer'), { method: 'POST', body: JSON.stringify({ kind: 'ok', id: ask.id, view: ask.view, png: pngOf(100, 50), box: { x0: 0, y0: 0, x1: 20, y1: 10 }, zoom: 5, scale: 0.25, names: { kind: 'drawn' }, marks: 0, ...o }) })
+  const asksOf = ev => ev.all().filter(e => e.kind === 'snapshot')
+  for (const bad of ['0', '1.01', '-1']) assert.match((await a.call('run', { code: `return yield cam.snapshot('/g/tabs/main', { session: '${one}', scale: ${bad} })` })).content[0].text, /cam\.snapshot: scale must be a number above 0 and at most 1/)
+  assert.deepEqual(await shotOf(one), { kind: 'noPage', session: one })
+  const ev1 = events(`${sub(url1, 'events')}&s=${one}`)
+  await until('the first at', () => ev1.ats().length)
+  const run = shotOf(one)
+  await until('the request', () => asksOf(ev1).length === 1)
+  const ask = asksOf(ev1)[0]
+  assert.deepEqual([ask.scale, ask.view], [0.25, now], 'the default scale, and the view of the page')
+  for (const [why, o] of [['a larger scale than that of the call', { scale: 0.5 }], ['no scale', { scale: undefined }], ['a zoom that is a string', { zoom: '5' }], ['a height that is not that of the box at the zoom', { png: pngOf(100, 60) }], ['a width that is not that of the box at the zoom', { png: pngOf(110, 50) }], ['a scale of 0', { scale: 0 }], ['marks that is not an integer', { marks: 1.5 }], ['a png that is not a string', { png: 5 }], ['a scale that is a string', { scale: '0.2' }], ['a height over 2,000 px', { png: pngOf(50, 2001), box: { x0: 0, y0: 0, x1: 10, y1: 400.2 } }], ['a zoom of 0', { zoom: 0, png: pngOf(1, 1) }], ['a box with no area', { png: pngOf(1, 50), box: { x0: 0, y0: 0, x1: 0, y1: 10 } }], ['a side over 2,000 px', { png: pngOf(2001, 50), box: { x0: 0, y0: 0, x1: 400.2, y1: 10 } }], ['a view that no page of the request is at', { view: older }], ['a kind that is not of an answer', { kind: 'other' }]]) assert.equal((await answer(ask, o)).status, 400, why)
+  assert.equal((await answer(ask, { scale: 0.2 })).status, 204)
+  const { path: file, ...rest } = await run
+  assert.deepEqual(rest, { kind: 'ok', session: one, scale: 0.2, width: 100, height: 50, box: { x0: 0, y0: 0, x1: 20, y1: 10 }, zoom: 5, view: now, names: { kind: 'drawn' }, marks: 0 })
+  assert.ok(fs.existsSync(file))
+  assert.deepEqual(await shotOf(one), { kind: 'timeout', session: one })
+  // A copied tab has the web session of the first one: each of the two gets the request for its own view.
+  const copy = events(`${sub(url2, 'events')}&s=${one}`)
+  await until('the first at of the copied tab', () => copy.ats().length)
+  const either = shotOf(one)
+  await until('the request of each', () => asksOf(ev1).length === 3 && asksOf(copy).length === 1)
+  assert.deepEqual([asksOf(ev1)[2].view, asksOf(copy)[0].view], [now, older])
+  assert.equal((await answer(asksOf(copy)[0])).status, 204)
+  assert.equal((await either).view, older, 'the view of the page that answered')
+  await closeAll(copy)
+  const ev2 = events(`${sub(url2, 'events')}&s=${two}`)
+  await until('the first at of the second tab', () => ev2.ats().length)
+  const none = await a.call('run', { code: `return yield cam.snapshot('/g/tabs/main')` })
+  assert.ok(none.isError)
+  assert.match(JSON.parse(none.content[0].text).error, /argument 2 of cam\.snapshot is missing/)
+  assert.deepEqual(await shotOf('another-tab'), { kind: 'noPage', session: 'another-tab' }, 'the pages of other web sessions are open')
+  await runOk(`yield* task('side', function* () { yield view.show('/g/tabs/side', ['n']) })`)
+  assert.deepEqual(await runOk(`return yield cam.snapshot('/g/tabs/side', ${JSON.stringify({ session: one })})`), { kind: 'noPage', session: one }, 'the page of the session is open at another place of the graph')
+  const behind = shotOf(two)
+  await until('the request of the second tab', () => asksOf(ev2).length === 1)
+  assert.equal((await answer(asksOf(ev2)[0])).status, 204)
+  const shot = await behind
+  assert.deepEqual([shot.kind, shot.session, shot.view], ['ok', two, older], 'a page that is behind answers with its view')
+  assert.equal(asksOf(ev1).length, 3, 'the first tab got no request of the second tab, and none of a call with no session')
+  const gone = shotOf(two)
+  await until('the last request', () => asksOf(ev2).length === 2)
+  ev2.req.destroy()
+  assert.deepEqual(await gone, { kind: 'closed', session: two })
+  await closeAll(ev1)
 })
 
 test('a run with lang ts checks the types first: a type error writes nothing', async () => {

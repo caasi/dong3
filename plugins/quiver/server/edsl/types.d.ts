@@ -48,8 +48,22 @@ type NodeLook = { id: string; radius?: number | None; color?: Color | None; titl
 type EdgeLook = { id: string; width?: number | None; color?: Color | None; title?: string | None }  // width: in the units of the view
 type SelectionRow = { session: string; view: number; page: 'open' | 'away'; nodes: string[]; edges: string[] }  // one browser tab: session is its id; each list of ids is sorted. away: the page has no open stream for the graph (in the background, closed, or at another graph), and view is its last view
 type Box = { x0: number; y0: number; x1: number; y1: number }  // a part of the plane of a view: two corners in world units, with x0 <= x1 and y0 <= y1. The union of two boxes is the min of each x0 and y0 and the max of each x1 and y1
-type Snapshot =
-  | { kind: 'ok'; path: string; width: number; height: number; box: Box; zoom: number; view: number; names: { kind: 'drawn' } | { kind: 'tooMany' } | { kind: 'tooLarge' }; marks: number }  // path: a PNG file, kept until the session stops; zoom: px for each world unit in the picture; view: the view that the picture shows, the view of the place or the newest view of its name; names: whether the names of the nodes, the titles of the edges and the texts of the marks show (tooMany: the zoom is too far for them, or the box, or the 200 px of the picture beside it, holds too many nodes for the size of the picture); marks: the pairs of nodes whose edges show as a mark at this zoom, in the whole view
+type Picture = {
+  path: string  // a PNG file, kept until the session stops
+  width: number; height: number
+  box: Box      // the part of the plane that the picture shows
+  zoom: number  // px of the picture for each world unit
+  view: number  // the view that the picture shows
+  names: { kind: 'drawn' } | { kind: 'tooMany' } | { kind: 'tooLarge' }  // whether the names of the nodes, the titles of the edges and the texts of the marks are drawn: for a render, at zoom; for a snapshot, as the window shows them at that moment (the zoom of the window is zoom / scale). tooMany: the zoom of the drawing is too far for them, or the drawing, or the 200 px beside it, holds too many nodes for its size
+  marks: number   // the pairs of nodes whose edges show as a mark, in the whole view: for a render, at zoom; for a snapshot, as the window shows them at that moment
+}
+type Snapshot =  // session: the web session of the call
+  | ({ kind: 'ok'; session: string; scale: number } & Picture)  // scale: the scale of the picture, smaller than the scale of the call when the longer side would be above 2000 px
+  | { kind: 'noPage'; session: string }    // this web session has no open page at the place
+  | { kind: 'timeout'; session: string }   // the page did not answer in 5 s: a page in a background tab, or on a phone whose screen is off, can be slow or stopped. Ask the user to bring the page to the front, then try one more time
+  | { kind: 'closed'; session: string }    // the stream of the page ended before an answer: the page closed, Back or Forward, or a network fault. Try one more time
+type Render =
+  | ({ kind: 'ok' } & Picture)
   | { kind: 'noPage' }   // no open page of the place is at the view
-  | { kind: 'timeout' }  // no page answered in 5 s: a page in a background tab, or on a phone whose screen is off, can be slow or stopped. Ask the user to bring the page to the front, then try one more time
+  | { kind: 'timeout' }  // as timeout of Snapshot: no page answered
   | { kind: 'closed' }   // the stream of each page ended before an answer: the page closed, Back or Forward, or a network fault. Try one more time

@@ -1101,7 +1101,7 @@ test('only marks() decides whether an edge hides, and a slow pass waits until th
   m.cam.k = 12; m.marks(); assert.equal(env.timers, 2, 'a new zoom does')
   env.timer(); assert.equal(env.dirty, 1, 'the end of the rest asks for a frame')
   assert.equal(m.marks(), 0); assert.deepEqual(m.hide, [0, 0], 'and that frame runs the pass')
-  // A snapshot asks for a fresh pass: it must not draw the marks of another zoom.
+  // cam.render asks for a fresh pass: it must not draw the marks of another zoom.
   m.cam.k = 2; assert.equal(m.marks(), 0, 'the last pass was slow: the zoom keeps its result')
   assert.equal(m.marks(true), 1); assert.deepEqual(m.hide, [1, 0], 'a fresh pass runs at once')
 })
