@@ -619,7 +619,7 @@ cv.addEventListener('webglcontextlost', e => e.preventDefault())
 cv.addEventListener('webglcontextrestored', () => { setupGL(); drawnAt = null; show() })
 
 // --- the graph
-let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], labels: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], centers: [0, 0, 0, 0], placed: 0 }
+let G = { hit: { ends: [], x: [], y: [], radius: [], ci: [], id: [], title: [] }, ids: [], names: [], radius: new Float32Array(0), colors: [], titles: [], pairs: [], x: new Float32Array(0), y: new Float32Array(0), edges: 0, lines: 0, points: 0, discs: 0, curves: 0, bounds: [-1, -1, 1, 1], centers: [0, 0, 0, 0], placed: 0 }
 // The shape of each edge, from its two ends and its width in world units [[a, b, width]] (node indexes, below
 // nodes): [slot, room of the widths before it in world units, the number of edges that share its two ends]. The
 // edges between two nodes, in both directions, are one group, side by side: each takes its width and one step
@@ -904,7 +904,7 @@ function human() { stopFlies(); moved() }
 // --- drawing
 // A draw is for a camera and a screen, the record v: { x, y, k, w, h, dpr }. x, y: the world point at the center.
 // k: CSS px per world unit. w, h: the size of the screen in CSS px. dpr: device px per CSS px. The page draws for the
-// camera of the human on the window (live), and a snapshot draws for its own record (snapshot), so the functions of
+// camera of the human on the window (live), and cam.render draws for its own record (renderShot), so the functions of
 // a draw read v and not cam or the window.
 const live = () => ({ x: cam.x, y: cam.y, k: cam.k, w: innerWidth, h: innerHeight, dpr: devicePixelRatio })
 const screenOf = (v, wx, wy) => [v.w / 2 + (wx - v.x) * v.k, v.h / 2 - (wy - v.y) * v.k]
@@ -980,12 +980,10 @@ function paint(v, fresh, picked) {
   return { names: drawLabels(v, picked), marks: ticks }
 }
 
-// A picture for the agent (snapshot) has no
-// selection, so that each page of a view gives the same picture.
 function paintWindow() {
-  const v = live()
-  paint(v, false, sel)
+  const v = live(), drew = paint(v, false, sel)
   drawSelection(v)
+  return drew
 }
 
 // A scene is G.hit: the edges of
@@ -1573,34 +1571,72 @@ function drawLabels(v, picked) {
   return { kind: 'drawn' }
 }
 
-// --- cam.snapshot: a picture of a box of the view, for the agent (#193). px: the longer side of the
-// picture. The picture is a draw for its own camera and screen: the zoom is that of a window of px that shows the
-// box, so the names, the marks and the sizes in px are those of that zoom, not of the window of the human.
-// The draw of the picture, the copy of the two canvases and the draw of the window again are in one task, so the
-// browser shows no frame between them and the human sees no change.
-// ev: a snapshot event. Its area is 'box', with the box of the agent, or 'viewport': what this page shows.
-function snapshot(ev) {
-  const { px } = ev
+// --- cam.snapshot and cam.render: a picture for the agent (#193, #230). shot says which one: 'screen' is the window as
+// the human sees it, and 'render' is a drawing for a camera of its own, with no selection, so that each page of a view
+// gives the same picture. Each draws and copies the two canvases in one task: the browser clears the GL canvas after
+// each frame.
+// The result is { shot, ... }: shot is a canvas, and the other fields go to the server.
+function picture(ev) {
+  switch (ev.shot) {
+    case 'screen': return screenShot(ev)
+    case 'render': return renderShot(ev)
+    default: throw new Error(`quiver: a request for an unknown picture: ${JSON.stringify(ev.shot)}`)
+  }
+}
+// The window at the scale ev.scale. The scale is of CSS px, so the picture of a window has the same size at each device
+// pixel ratio.
+function screenShot(ev) {
+  const v = live(), box = { x0: v.x - v.w / v.k / 2, y0: v.y - v.h / v.k / 2, x1: v.x + v.w / v.k / 2, y1: v.y + v.h / v.k / 2 }
+  const scale = Math.min(ev.scale, ev.max / Math.max(v.w, v.h))
+  const drew = paintWindow()
+  const shot = copyOf(Math.max(1, Math.round(v.w * scale)), Math.max(1, Math.round(v.h * scale)))
+  return { shot, box, zoom: v.k * scale, scale, ...drew }
+}
+// The smallest shorter side of a whole view, as a part of its longer side. The margin is a part of each side,
+// so with the margin alone, the picture of a row of nodes is a strip with no room for the names below the nodes.
+const WHOLE_SIDES = 2 / 3
+// A picture of ev.box, or of the whole view, with ev.px on its longer side: the zoom is that of a window of that size
+// that shows the box, so the names, the marks and the sizes in px are those of that zoom, not of the window of the
+// human. The draw of the picture, its copy and the draw of the window again are in one task, so the browser shows no
+// frame between them and the human sees no change.
+function renderShot(ev) {
   let b
   switch (ev.area) {
     case 'box': b = ev.box; break
-    case 'viewport': b = { x0: cam.x - innerWidth / cam.k / 2, y0: cam.y - innerHeight / cam.k / 2, x1: cam.x + innerWidth / cam.k / 2, y1: cam.y + innerHeight / cam.k / 2 }; break
-    default: throw new Error(`quiver: a snapshot of an unknown area: ${JSON.stringify(ev.area)}`)
+    case 'whole': {
+      // A side under MIN_SPAN is MIN_SPAN, as in a fit: the bounds of one point, or of points on one line, have no area.
+      // Then the margin of the Home key (homeCam): with no margin, the picture cuts each point on the border in half.
+      // Then the shorter side grows to WHOLE_SIDES of the longer one. All of this is about the center of the bounds.
+      const [x0, y0, x1, y1] = G.bounds, wide = side => Math.max(MIN_SPAN, side) / (1 - FIT_MARGIN), w = wide(x1 - x0), h = wide(y1 - y0)
+      const x = (x0 + x1) / 2, y = (y0 + y1) / 2, dx = Math.max(w, WHOLE_SIDES * h) / 2, dy = Math.max(h, WHOLE_SIDES * w) / 2
+      b = { x0: x - dx, y0: y - dy, x1: x + dx, y1: y + dy }
+      break
+    }
+    default: throw new Error(`quiver: a picture of an unknown area of the view: ${JSON.stringify(ev.area)}`)
   }
   // The server computes the same size (quiver.mjs, shotSize), and refuses a picture of another size.
-  const bw = b.x1 - b.x0, bh = b.y1 - b.y0, k = px / Math.max(bw, bh), w = Math.max(1, Math.round(bw * k)), h = Math.max(1, Math.round(bh * k))
-  const drew = paint({ x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, k, w, h, dpr: 1 }, true, { nodes: [], edges: [] })
-  const shot = document.createElement('canvas'), s = shot.getContext('2d')
-  shot.width = w; shot.height = h
-  // A stroke with alpha leaves alpha in the GL canvas: the background goes under it, as the page has it.
-  s.fillStyle = BG; s.fillRect(0, 0, w, h); s.drawImage(cv, 0, 0); s.drawImage(tc, 0, 0)
+  const bw = b.x1 - b.x0, bh = b.y1 - b.y0, k = ev.px / Math.max(bw, bh), w = Math.max(1, Math.round(bw * k)), h = Math.max(1, Math.round(bh * k))
+  const v = { x: (b.x0 + b.x1) / 2, y: (b.y0 + b.y1) / 2, k, w, h, dpr: 1 }
+  const drew = paint(v, true, { nodes: [], edges: [] })
+  const shot = copyOf(w, h)
   // The marks of the picture are not those of the window: the next draw makes them again.
   marked = null
   paintWindow()
-  return { shot, width: w, height: h, box: b, zoom: k, ...drew }
+  return { shot, box: b, ...drew }
 }
-// A request names its view (ev.view). A view does not change, so a picture of that view is the same at any time: the
-// page answers only when that view is the one that it has drawn. held: the request that waits for that draw, or null.
+// A canvas of w by h px with the drawing.
+function copyOf(w, h) {
+  const shot = document.createElement('canvas'), s = shot.getContext('2d')
+  shot.width = w; shot.height = h
+  // A stroke with alpha leaves alpha in the GL canvas: the background goes under it, as the page has it.
+  s.fillStyle = BG; s.fillRect(0, 0, w, h)
+  // With the default quality, a line of 1 px has holes at a scale of 0.25, and looks dashed.
+  s.imageSmoothingQuality = 'high'
+  for (const c of [cv, tc]) s.drawImage(c, 0, 0, w, h)
+  return shot
+}
+// A request names a view (ev.view), and the page answers only when that view is the one that it has drawn. held: the
+// request that waits for that draw, or null.
 // After an at, the URL is at the view while its data loads, and show() answers at its end. A page that is at
 // another view (it is behind, or the human pressed Back) drops the request. No answer goes out for a view that did
 // not load, or while the GL context is lost (the canvas is empty then). A failure here also sends no answer. The
@@ -1610,13 +1646,10 @@ async function answer(ev) {
   const drawn = drawnAt !== null && drawnAt.view === ev.view && segOf(drawnAt) === segOf(here())
   held = !drawn && here().view === ev.view ? ev : null
   if (!drawn || unread !== null || gl.isContextLost()) return
-  const { id } = ev
-  const { shot, width, height, zoom, ...rest } = snapshot(ev)
-  const blob = await new Promise(done => shot.toBlob(done, 'image/png'))
-  const bytes = new Uint8Array(await blob.arrayBuffer())
-  let text = ''
-  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  await fetch(api('answer'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, png: btoa(text), ...rest }) })
+  const { id, view } = ev, { shot, ...rest } = picture(ev)
+  // Not toBlob: after a change of the window size, its callback can come after the time limit of the server.
+  const png = shot.toDataURL('image/png').slice('data:image/png;base64,'.length)
+  await fetch(api('answer'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'ok', id, view, ...rest, png }) })
 }
 
 // --- minimap: at each draw of the page, the frame of the minimap, the dots of the whole graph and the viewport. In this

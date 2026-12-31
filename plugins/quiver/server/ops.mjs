@@ -605,6 +605,11 @@ const box = Object.assign((v, p) => { corners(v, p); if (!isBox(v)) throw new Ba
 const toNode = obj({ node: str, zoom: num, 'ms?': size }), toPoint = obj({ x: num, y: num, zoom: num, 'ms?': size }), toBox = obj({ box, 'ms?': size })
 const flyTo = Object.assign(want('must be an object', (v, p) => isPlain(v) && (Object.hasOwn(v, 'box') ? toBox : Object.hasOwn(v, 'node') ? toNode : toPoint)(v, p) === undefined),
   { ts: unionTs([toNode, toPoint, toBox]) })
+// The id of a web session, for cam.snapshot and for the routes of the page (quiver.mjs). An id of another form is an error
+// of the caller, so noPage says only that no open page has the id.
+export const isWebSession = v => typeof v === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(v)
+export const WEB_SESSION_WANT = 'must be the id of a web session: 8 to 64 letters, digits, "_" or "-"'
+const webSession = Object.assign(want(WEB_SESSION_WANT, isWebSession), { ts: 'string' })
 export const SHAPES = {
   'g.addGraph': [['graph', graphAt]],
   'g.graphs': [],
@@ -652,7 +657,8 @@ export const SHAPES = {
   'cam.viewport': [['at', viewAt]],
   'cam.selection': [['at', viewAt]],
   'cam.select': [['at', viewAt], ['o', obj({ 'nodes?': listOf(str), 'edges?': listOf(str) })]],
-  'cam.snapshot': [['at', viewAt], ['o?', obj({ 'box?': box, 'px?': num })]],
+  'cam.snapshot': [['at', viewAt], ['o', obj({ session: webSession, 'scale?': num })]],
+  'cam.render': [['at', viewAt], ['o?', obj({ 'box?': box, 'px?': num })]],
 }
 const placeOf = path => path.map(k => typeof k === 'number' ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join('')
 function checkArg(op, i, check, value) {
@@ -698,7 +704,7 @@ const split = items => ({ ids: items.map(i => typeof i === 'string' ? i : i.id),
 // write takes (nodeLook, edgeLook), not an Option, so the code can write back a look that it read.
 const lookOut = (fields, pairs) => { const m = new Map(pairs); return Object.fromEntries(fields.map(f => [f, m.has(f) ? m.get(f) : none])) }
 
-// store: from openStore. cam: { pages, go, fly, viewport, snapshot, selection, select } from the page server (quiver.mjs); each row of pages has
+// store: from openStore. cam: { pages, go, fly, viewport, snapshot, render, selection, select } from the page server (quiver.mjs); each row of pages has
 // its graph, for the path of the row.
 // until: the deadline of the run, for the ops that loop on the host. warn: gets each warning of the run (a view
 // that does not match its graph), once for each view: makeOps is called once for each run. used: gets each graph
@@ -916,6 +922,7 @@ export function makeOps(store, cam, { until = Infinity, warn = () => {}, used = 
       return cam.select(at, sel.value)
     },
     'cam.snapshot': (at, o) => (outside('cam.snapshot'), cam.snapshot(at, o, until)),
+    'cam.render': (at, o) => (outside('cam.render'), cam.render(at, o, until)),
   }
   for (const [op, params] of Object.entries(SHAPES)) {
     const fn = ops[op]

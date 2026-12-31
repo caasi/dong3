@@ -180,7 +180,7 @@ test('a drawn shape wins over a minimum area: a click inside a large disc takes 
   await closed(ctx)
 })
 
-test('a large disc takes a click in its whole size, a snapshot has no selection, the panel stays above the minimap, and a failed read says so and is read again', async () => {
+test('a large disc takes a click in its whole size, a drawing of cam.render has no selection, the panel stays above the minimap, and a failed read says so and is read again', async () => {
   await run(`yield* task('big', function* () {
     yield g.addGraph('/g/big')
     yield g.addNodes('/g/big', [{ id: 'n', props: Object.fromEntries(Array.from({ length: 60 }, (_, i) => ['p' + i, i])) }, { id: 'm' }])
@@ -198,7 +198,7 @@ test('a large disc takes a click in its whole size, a snapshot has no selection,
   await clickAt(page, 0, -64)
   assert.deepEqual(await selOf(page), none, '4 px outside the disc')
   await page.unroute('**/node?*')
-  const shot = async () => fs.readFileSync((await run(`return yield cam.snapshot('/g/big/main', { box: { x0: -200, y0: -150, x1: 200, y1: 150 }, px: 400 })`)).path)
+  const shot = async () => fs.readFileSync((await run(`return yield cam.render('/g/big/main', { box: { x0: -200, y0: -150, x1: 200, y1: 150 }, px: 400 })`)).path)
   const plain = await shot()
   await clickAt(page, 0, 0)
   await page.waitForFunction(() => document.getElementById('panel').innerText.includes('PROPERTIES'))

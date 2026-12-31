@@ -344,7 +344,7 @@ test('cam.go sends the pages of a selector to a place, keeps their viewport, and
   assert.ok((await a.call('run', { code: `return yield cam.fly('/g/g1/:999999', { x: 0, y: 0, zoom: 1 })` })).isError, 'cam.fly refuses it too')
   // A page reads only committed views, so each cam op refuses to run inside a task: with a view id of the task, and also with a
   // name, whose pages would get the camera of the committed view.
-  for (const op of [`cam.go('/g/g1/main', '/g/g1/:' + (yield view.make('/g/g1')))`, `cam.go('/g/g1/main', '/g/g1/main')`, `cam.fly('/g/g1/main', { x: 0, y: 0, zoom: 1 })`, `cam.viewport('/g/g1/main')`]) {
+  for (const op of [`cam.go('/g/g1/main', '/g/g1/:' + (yield view.make('/g/g1')))`, `cam.go('/g/g1/main', '/g/g1/main')`, `cam.fly('/g/g1/main', { x: 0, y: 0, zoom: 1 })`, `cam.viewport('/g/g1/main')`, `cam.render('/g/g1/main')`, `cam.snapshot('/g/g1/main', { session: 'session-1' })`]) {
     const open = await a.call('run', { code: `return yield* task('t', function* () { return yield ${op} })` })
     assert.ok(open.isError, op)
     assert.match(JSON.parse(open.content[0].text).error, /^Error: cam\.\w+ cannot run inside a task: a page reads only committed views, so call the cam op after the task ends$/, op)

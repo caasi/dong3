@@ -19,7 +19,7 @@ function fresh() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quiver-ops-'))
   const s = openStore(path.join(dir, 'quiver.db'))
   const cam = { open: 0, pages: () => [], fly: (p, target) => { cam.flew = target; return { pages: 0 } }, go: () => ({ pages: 0 }), viewport: () => cam.open ? some({ x: 1, y: 2, zoom: 3, width: 4, height: 5 }) : none,
-    snapshot: async (p, o = {}) => cam.open ? { kind: 'ok', path: '/tmp/x.png', width: o.px ?? 600, height: 300, box: o.box ?? { x0: -1, y0: -0.5, x1: 1, y1: 0.5 }, zoom: 300, view: 1, names: { kind: 'drawn' }, marks: 0 } : { kind: 'noPage' } }
+    snapshot: async (at, { session }) => ({ kind: 'noPage', session }), render: async () => ({ kind: 'noPage' }) }
   cam.selection = () => [{ session: 's', view: 1, nodes: ['a'], edges: [] }]
   cam.select = (p, sel) => { cam.selected = sel; return [{ session: 's', view: 1, ...sel }] }
   const ops = makeOps(s, cam)
@@ -874,7 +874,8 @@ test('no op gives a null, at any depth of its result', async () => {
     ['g.undo', '/g/G'], ['g.history', '/g/G'], ['g.history', '/h/h'], ['g.history'], ['g.undo'], ['g.undo'], ['g.undo'], ['g.undo']]) await call(op, ...a)
   cam.open = 0
   await call('cam.viewport', '/g/G/main')
-  assert.deepEqual(await call('cam.snapshot', '/g/G/main'), { kind: 'noPage' })
+  assert.deepEqual(await call('cam.snapshot', '/g/G/main', { session: 'session-1' }), { kind: 'noPage', session: 'session-1' })
+  assert.deepEqual(await call('cam.render', '/g/G/main'), { kind: 'noPage' })
   assert.deepEqual(Object.keys(ops).filter(k => k.includes('.') && !called.has(k)), [], 'each op is called')
   done()
 })
@@ -1094,8 +1095,12 @@ test('an op refuses an unknown key, a wrong shape, an extra argument and a missi
     [() => ops['cam.fly']('/g/G/main', { box: { x0: 0, y0: NaN, x1: 1, y1: 1 } }), /at \.box must be a box/],
     [() => ops['cam.fly']('/g/G/main', { box: { x0: -1e308, y0: 0, x1: 1e308, y1: 1 } }), /at \.box must be a box/],
     [() => ops['cam.fly']('/g/G/main', { box: { x0: 1e308, y0: 0, x1: 1.1e308, y1: 1 } }), /at \.box must be a box/],
-    [() => ops['cam.snapshot']('/g/G/main', { box: { x0: 0, y0: -1.1e308, x1: 1, y1: -1e308 } }), /at \.box must be a box/],
-    [() => ops['cam.snapshot']('/g/G/main', { box: { x: 0, y: 0, width: 1, height: 1 } }), /^Error: argument 2 of cam\.snapshot at \.box\.x is not a key of it: use x0, y0, x1 or y1$/],
+    [() => ops['cam.snapshot']('/g/G/main'), /^Error: argument 2 of cam\.snapshot is missing: it must be an object$/],
+    [() => ops['cam.snapshot']('/g/G/main', { scale: 1 }), /^Error: argument 2 of cam\.snapshot at \.session is missing: it must be the id of a web session: 8 to 64 letters, digits, "_" or "-"$/],
+    ...['', 'short-1', 'x'.repeat(65), 'has space', 'session-1\n', 12345678].map(session => [() => ops['cam.snapshot']('/g/G/main', { session }), /^Error: argument 2 of cam\.snapshot at \.session must be the id of a web session: 8 to 64 letters, digits, "_" or "-"$/]),
+    [() => ops['cam.snapshot']('/g/G/main', { session: 'session-1', px: 600 }), /^Error: argument 2 of cam\.snapshot at \.px is not a key of it: use session or scale$/],
+    [() => ops['cam.snapshot']('/g/G/main', { session: 'session-1', box: { x0: 0, y0: 0, x1: 1, y1: 1 } }), /^Error: argument 2 of cam\.snapshot at \.box is not a key of it: use session or scale$/],
+    [() => ops['cam.render']('/g/G/main', { scale: 0.5 }), /^Error: argument 2 of cam\.render at \.scale is not a key of it: use box or px$/],
     [() => ops['view.bounds']('/g/G/main', { ids: 'a' }), /^Error: argument 2 of view\.bounds at \.ids must be a list$/],
     [() => ops['view.place']('/g/G/:1', [['a', 1]]), /at \[0\] must be a list of 3$/],
     [() => ops['cam.go']('/g/G/main'), /^Error: argument 2 of cam\.go is missing: it must be the path of a view: a string such as \/g\/<graph>\/<name>$/],
