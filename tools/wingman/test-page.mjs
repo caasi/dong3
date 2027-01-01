@@ -34,7 +34,7 @@ src = src.replace('{{STREAM}}', '{"tag":"on","pieceMs":100}')
 // The server also puts the ready state of the backends in the page (#176). Here both are up.
 assert.match(src, /const READY=\{\{READY\}\};/, 'page.html takes the ready state from the server')
 src = src.replace('{{READY}}', '{"asr":{"tag":"up"},"tts":{"tag":"up"}}')
-for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80], ['PIECE_WAIT_MS', 150], ['SID_MS', 120], ['SCROLL_MS', 30]]) {
+for (const [name, ms] of [['LOST_MS', 600], ['RETRY_MS', 30], ['WATCHDOG_MS', 200], ['HOLD_MS', 150], ['TAP_MS', 60], ['RESUME_WAIT_MS', 80], ['PIECE_WAIT_MS', 150], ['SID_MS', 120], ['SCROLL_MS', 30], ['EMPTY_MS', 100]]) {
   const re = new RegExp(`\\b${name}=\\d+`)
   assert.match(src, re, `page.html defines ${name}`)
   src = src.replace(re, `${name}=${ms}`)
@@ -269,6 +269,18 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   assert.deepEqual(cues, ['ALERT'], 'the page line plays ALERT')
   cues.length = 0
   console.log('ok: a failed utterance with no server line gets one page line')
+
+  // Here for the same reason. No words (#258): nothing went to the session, so no ACK and no failure sound. A line shows for EMPTY_MS, then goes.
+  uttStatus = 200; uttBody = 'empty'
+  const cuesBefore = cues.length, empties = () => items.filter(i => i.className === 'dbg' && i.textContent === '(no words heard)')
+  await ctx.send(new Array(8000).fill(0))
+  assert.equal(cues.length, cuesBefore, 'an utterance with no words plays no sound')
+  assert.equal(empties().length, 1, 'and shows one small line, as the other lines about what happened to your words')
+  assert.equal(ctx.st.textContent, '', 'the status clears')
+  await sleep(200)
+  assert.equal(empties().length, 0, 'the line goes after EMPTY_MS')
+  uttStatus = 204; uttBody = ''
+  console.log('ok: an utterance with no words plays no sound, and its line goes')
 
   // /events: EventSource retries by itself; the page reports the loss once and the recovery once.
   es.onerror(); es.onerror(); es.onerror()
@@ -876,6 +888,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
 
   // The session stops while the lock request waits, and while the button is held in the mode.
   await tap(); assert.ok(on())
+  // It also stops while the line of an utterance with no words shows (#258): the line must still go. Nothing waits
+  // between this line and the stop below, so the line cannot reach EMPTY_MS before the stop.
+  uttStatus = 200; uttBody = 'empty'
+  await ctx.send(new Array(8000).fill(0))
+  uttStatus = 204; uttBody = ''
   wake.delay = 100
   down()
   doc.visibilityState = 'hidden'; wake.requests.at(-1).lose(); doc.fire('visibilitychange')
@@ -883,9 +900,11 @@ const send = m => es.onmessage({ data: JSON.stringify(m) })
   ctx.asleep(true)  // the browser still holds the sound when the session stops
   log.scrollTop = 0  // the user scrolled up
   send({ kind: 'partial', id: 'bb', text: 'half a sent' })  // the user speaks when the session stops
+  assert.equal(dbgOf('no words heard').length, 1, 'the line of the empty utterance still shows at the stop')
   es.readyState = 2; es.onerror()
   assert.equal(partialLines().length, 0, 'the stop removes the partial line: the utterance never ends')
   await sleep(150)
+  assert.equal(dbgOf('no words heard').length, 0, 'the line of the empty utterance goes after EMPTY_MS, also on a stopped page')
   assert.equal(log.scrollTop, log.scrollHeight - log.clientHeight, 'the stop scrolls to the stop line, also from above')
   assert.ok(ctx.sid.classes.includes('off'), 'the stop turns the id off')
   assert.equal(ctx.sid.attrs['aria-label'], 'session stopped', 'a screen reader gets the stop from the id')

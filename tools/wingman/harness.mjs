@@ -54,7 +54,7 @@ export async function freePort() {
   }
 }
 
-// The fake backends: ASR answers every POST with "hello"; TTS records each /say and /audio, and holds /audio open.
+// The fake backends: ASR answers every POST with "hello" (the body EMPTY: with no text; FAIL: with HTTP 500); TTS records each /say and /audio, and holds /audio open.
 // POST /mode?s=<id>&audio=die makes the next /audio of that session send a little, then break; audio=500 makes it fail.
 // The arguments: the mode, the port, a delay of the listen (a model that loads), and a label. The label makes a different
 // command line. The label stop-<ms> also makes the process end that long after SIGTERM (a backend that takes time to stop).
@@ -65,7 +65,7 @@ let cut = 0  // the /say answers with a body that does not end, whose connection
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x')
   // The streaming contract (#169): a stream id that ends in eeee fails each /stream; one that ends in dddd loses a piece;
-  // one that ends in cccc takes back its guess at the second piece (empty text); one that ends in ffff answers /stream with 204.
+  // one that ends in cccc takes back its guess at the second piece (empty text); one that ends in ffff answers /stream with 204; one that ends in 9999 has no words in its final text.
   if (mode === 'asr') { const chunks = []; req.on('data', c => chunks.push(c)).on('end', () => {
     const b = Buffer.concat(chunks), id = u.searchParams.get('id') || ''
     if (u.pathname === '/calls') { res.end(JSON.stringify(calls)); return }
@@ -73,9 +73,10 @@ const server = http.createServer((req, res) => {
     glossaries.push([u.pathname, req.headers['x-wingman-glossary'] ?? null])
     if (u.pathname !== '/') calls.push([u.pathname.slice(1), id, b.length])
     if (u.pathname === '/stream') { if (id.endsWith('eeee')) { res.writeHead(500).end(); return } if (id.endsWith('ffff')) { res.writeHead(204).end(); return } const s = streams[id] ??= { n: 0 }; s.n++; res.end(id.endsWith('cccc') && s.n === 2 ? '' : ' part' + s.n + ' '); return }
-    if (u.pathname === '/finish') { const n = streams[id]?.n ?? 0; delete streams[id]; res.end(JSON.stringify({ text: ' streamed ', pieces: id.endsWith('dddd') ? n - 1 : n })); return }
+    if (u.pathname === '/finish') { const n = streams[id]?.n ?? 0; delete streams[id]; res.end(JSON.stringify({ text: id.endsWith('9999') ? ' ' : ' streamed ', pieces: id.endsWith('dddd') ? n - 1 : n })); return }
     if (u.pathname === '/cancel') { delete streams[id]; res.writeHead(204).end(); return }
-    b.toString() === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' ? 'hello' : '') }); return }
+    const body = b.toString()
+    body === 'FAIL' ? res.writeHead(500).end() : res.end(req.method === 'POST' && body !== 'EMPTY' ? 'hello' : '') }); return }
   if (u.pathname === '/say') { let b = ''; req.on('data', c => b += c).on('end', () => { if (b === 'SAY-500') { res.writeHead(500); const t = setInterval(() => res.write('x'), 100); res.on('close', () => { clearInterval(t); cut++ }); return } said.push({ s: u.searchParams.get('s'), text: b }); res.writeHead(204).end() }); return }
   if (u.pathname === '/log') { res.end(JSON.stringify({ said, audio, cut })); return }
   if (u.pathname === '/voices') { res.end(JSON.stringify({ voices: [{ name: 'fake', languages: ['English'] }] })); return }

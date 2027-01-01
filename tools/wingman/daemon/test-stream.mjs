@@ -105,6 +105,18 @@ test('an empty guess reaches the page as empty text', async () => {
     'an empty guess is sent as empty text')
 })
 
+// The final text of a stream can have no words (#258): the answer of the last piece says so, as /utt does.
+test('a stream with no words in its final text stays out of the session, and the page learns of it', async () => {
+  const silent = 'aaaa0000aaaa9999', before = b.channel.length, lines = timingLines().length
+  for (const seq of [0, 1]) assert.equal((await piece(silent, seq, 9600)).status, 204)
+  const last = await piece(silent, 2, 1000, '&last=1')
+  assert.deepEqual([last.status, last.body], [200, 'empty'], 'not the 204 of a delivered utterance: the page plays no ACK')
+  await until('the partial line of the silent stream goes', () => events().some(e => e.id === silent && e.kind === 'partial-end'))
+  await until('the silent stream has its timing line', () => timingLines().length === lines + 1)
+  assert.deepEqual([timingLines().at(-1).stream, timingLines().at(-1).chars], [{ tag: 'streamed', pieces: 2 }, 0], 'the stream ran to /finish: no fallback to the whole WAV')
+  assert.equal(b.channel.length, before, 'no channel message')
+})
+
 // A stream whose page went away: its own timer drops it, with no other request (WINGMAN_STREAM_IDLE_MS is 2 s here).
 test('an idle stream is dropped by its own timer', async () => {
   const idle = 'aaaa0000aaaa1111'
