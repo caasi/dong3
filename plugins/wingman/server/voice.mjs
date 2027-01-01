@@ -48,7 +48,7 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.17.2' },
+  { name: 'wingman', version: '0.17.3' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
@@ -412,6 +412,8 @@ async function utterance(res, url, wav, ms, text, more) {
   logTiming(wav.length, end === null ? undefined : Number(end), said.length, ms, error, check, mic, more)
   // A drop answers 200 "dropped": the page plays its own sound, so a wrong drop is heard with the screen off.
   if (error === undefined && dropped) { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('dropped'); return }
+  // No words: nothing went to the session, so the answer must differ from the 204 of a delivered utterance (#258).
+  if (error === undefined && !said) { res.writeHead(200, { 'Content-Type': 'text/plain' }).end('empty'); return }
   if (error === undefined) { res.writeHead(204).end(); return }
   broadcast({ kind: 'error', text: `ASR: ${error}` })
   res.writeHead(502).end()

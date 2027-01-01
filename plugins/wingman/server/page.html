@@ -346,6 +346,8 @@ const add=(cls,text,{at=Date.now(),quiet=false,level,from,parts=[]}={})=>{ if(ov
 // A stream that breaks (the TTS or the daemon restarts) connects again by itself. The loss and the recovery are one small
 // line each; only a loss that lasts LOST_MS is an error, because then the user must act.
 const LOST_MS=60000;
+// How long the line of an utterance with no words stays.
+const EMPTY_MS=2500;
 const watchLoss=(what,hint)=>{ let lost=false, timer; return {
   lost(why){ if(lost) return; lost=true; dbg(`(${what} lost${why?': '+why:''}, reconnecting)`); timer=later(()=>add('error',`${what} still lost after 60 s: ${hint}`),LOST_MS) },
   back(){ if(!lost) return; lost=false; cancel(timer); dbg(`(${what} reconnected)`) } } };
@@ -736,7 +738,7 @@ async function listen(){
   };
 }
 // Five cues inspired by the cockpit of a fighter jet, synthesized here (no sound files).
-// ACK: three low beeps when the speech is recognized. DROP: two low buzzes when the speaker check dropped it. ALERT: an alternating two-tone, four low-high pairs without a gap, for a reply with level attention or error. REPLY: one soft beep for an ordinary or a progress reply. DONE: REPLY twice, for level done.
+// ACK: three low beeps when the speech is recognized (an utterance with no words plays no cue). DROP: two low buzzes when the speaker check dropped it. ALERT: an alternating two-tone, four low-high pairs without a gap, for a reply with level attention or error. REPLY: one soft beep for an ordinary or a progress reply. DONE: REPLY twice, for level done.
 // Each cue is [wave, [Hz, seconds]...]; 0 Hz is a gap. ACK and ALERT: beep 105 ms, gap 95 ms.
 const CUES={
   ACK:['triangle',[[240,.105],[0,.095],[240,.105],[0,.095],[240,.105]]],
@@ -776,8 +778,13 @@ async function send(samples,endMs,byKey){  // byKey: push-to-talk
   // repeat it, with a second ALERT. Any other failure has no server line.
   // Limit: while /events reconnects, the server line comes later as a replay, which plays no ALERT.
   if(!r.ok){ status(''); if(r.status!==502) add('error',`ASR failed with HTTP ${r.status}: the utterance is lost`); return }
-  const dropped=r.status===200&&await r.text()==='dropped';  // the speaker check: not your voice
-  playCue(dropped?'DROP':'ACK'); status('');
+  // A 200 says why nothing went to the session: 'dropped' (the speaker check: not your voice) or 'empty' (no words).
+  const answer=r.status===200?await r.text():'';
+  status('');
+  // No words: ACK would say that the words arrived, and it is not a failure either. One line for EMPTY_MS, no sound (#258).
+  // setTimeout, not later(): the stop of the session clears the later() timers, and the line must still go.
+  if(answer==='empty'){ const line=add('dbg','(no words heard)'); setTimeout(()=>line?.remove(),EMPTY_MS); return }
+  playCue(answer==='dropped'?'DROP':'ACK');
 }
 // Push-to-talk: hold the space key or the button. The pre-roll buffer keeps the first word that starts with the key press.
 let utt=null, pre=[], voiced=0;

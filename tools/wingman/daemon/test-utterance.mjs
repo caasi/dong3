@@ -123,3 +123,17 @@ test('LOCK: each message gives the state of the page that sent it, and a change 
   await until('the next line reaches the page', () => evB.text.includes('after the notices'))
   assert.ok(!evB.text.includes('LOCK is'), 'a notice is not a message of the user: the page shows no line for it')
 })
+
+test('an utterance with no words stays out of the session, and the page learns of it (#258)', async () => {
+  const n = b.channel.length, lines = timingLines().length, users = evB.text.split('"kind":"user"').length
+  const empty = await request(`${base}/${idB}/utt?t=${tokB}&end=0`, { method: 'POST', body: 'EMPTY' })
+  assert.deepEqual([empty.status, empty.body], [200, 'empty'], 'not the 204 of a delivered utterance: the page plays no ACK')
+  await until('the empty utterance has its timing line', () => timingLines().length === lines + 1)
+  const line = timingLines().at(-1)
+  assert.deepEqual([line.chars, line.error, 'speaker' in line], [0, undefined, false], 'no text, no error, and no speaker check')
+  assert.equal((await say(1)).status, 204)
+  await until('the next utterance reaches B', () => b.channel.length === n + 1)
+  assert.equal(b.channel[n].content, 'hello', 'the empty utterance sent no channel message')
+  await until('the next utterance reaches the page', () => evB.text.split('"kind":"user"').length > users)
+  assert.equal(evB.text.split('"kind":"user"').length, users + 1, 'and the page got no line for the empty one')
+})
