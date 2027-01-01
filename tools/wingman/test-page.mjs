@@ -28,6 +28,8 @@ import { fileURLToPath } from 'node:url'
 
 const PAGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugins/wingman/server/page.html')
 let src = /<script>\n([\s\S]*)<\/script>/.exec(fs.readFileSync(PAGE, 'utf8'))[1]
+// The page loads KaTeX and the formula extension after marked (#257). The stubs below stand in for the three files.
+assert.match(fs.readFileSync(PAGE, 'utf8'), /<script src=lib\/marked\.js><\/script>[\s\S]*<link rel=stylesheet href=lib\/katex\.css><script src=lib\/katex\.js><\/script><script src=lib\/math\.js><\/script>\n<style>/, 'page.html loads KaTeX, its style sheet and math.js')
 // The server puts the stream setting in the page (#169). Pieces of 100 ms keep the test short.
 assert.match(src, /const STREAM=\{\{STREAM\}\};/, 'page.html takes the stream setting from the server')
 src = src.replace('{{STREAM}}', '{"tag":"on","pieceMs":100}')
@@ -127,7 +129,7 @@ const win = {}  // the handlers that the page adds to the window
 // (pointer:coarse): the test sets matches and calls the change listeners. keyRow is the row of keys that holds PTT.
 const coarse = { matches: false, change: [], addEventListener(type, f) { if (type === 'change') this.change.push(f) } }
 const keyRow = { first: null, prepend(x) { this.first = x } }, beforeMeter = []
-const audioContexts = []
+const audioContexts = [], markedUses = []
 let es
 const ctx = {
   log, st: { textContent: '' }, paste: target(), dropped: el(), thr: target(), thrv: el(),
@@ -137,7 +139,7 @@ const ctx = {
   document: Object.assign(doc, { createElement: tag => Object.assign(el(), { tagName: tag.toUpperCase() }), visibilityState: 'visible', body: target() }),
   location: { search: '?t=x&debug', pathname: '/c04eed29b95d/' }, URLSearchParams, localStorage: {}, matchMedia: () => coarse,
   navigator: { wakeLock: wake, mediaDevices: { getUserMedia: () => Promise.reject(new Error('no mic in the test')), getSupportedConstraints: () => ({ autoGainControl: true }) } },
-  DOMPurify: { sanitize: s => s }, marked: { parse: s => s },
+  DOMPurify: { sanitize: s => s }, marked: { parse: s => s, use: x => markedUses.push(x) }, katex: { name: 'katex' }, wingmanMath: k => ({ mathOf: k }),
   EventSource: class { static CLOSED = 2; readyState = 0; constructor() { es = this } close() {} },
   AudioContext: class { sampleRate = 48000; state = 'running'; currentTime = 0; destination = {}; resumes = 0
     constructor() { audioContexts.push(this) }
@@ -157,6 +159,11 @@ vm.runInContext(src.replace(/function playCue\(name\)\{/, 'function playCue(name
 
 const lines = cls => items.filter(d => d.className === cls).map(d => d.textContent)
 const dbgOf = what => lines('dbg').filter(t => t.includes(what))
+
+// Formulas (#257). The page gives KaTeX to the extension of math.js, and gives the result to marked.
+assert.deepEqual(markedUses, [{ mathOf: { name: 'katex' } }], 'the page gives the formula extension to marked')
+assert.equal(dbgOf('formulas').length, 0, 'no line about formulas when KaTeX loaded')
+console.log('ok: the page gives formulas to KaTeX')
 const send = m => es.onmessage({ data: JSON.stringify(m) })
 
 {
@@ -971,6 +978,20 @@ globalThis.__api={pump,bargeIn,unmute(){muted=false}};`, A)
   assert.match(burstLines()[3], /dropped while muted 1\.00 s, gaps 0 \[\]/, 'audio in flight after a barge-in gives no false gap')
   console.log('ok: the &debug burst line reports a stall and a barge-in, and nothing for a burst that plays to its end')
 
+  // A file of KaTeX that did not load must not stop the page: the voice controls and the replies do not need formulas
+  // (#257). The whole script runs again here, not a part of it: a line that uses a name before its declaration throws
+  // only then. These pages use the elements of the page above, so this is the last test.
+  for (const missing of [['katex'], ['wingmanMath'], ['katex', 'wingmanMath']]) {
+    const before = es, from = items.length, used = []
+    const bare = { ...ctx, marked: { parse: s => s, use: x => used.push(x) } }
+    for (const k of missing) delete bare[k]
+    vm.createContext(bare)
+    vm.runInContext(src, bare)
+    assert.notEqual(es, before, `without ${missing.join(' and ')}, the page opens its event stream`)
+    assert.deepEqual(used, [], 'and gives nothing to marked')
+    assert.deepEqual(items.slice(from).filter(d => d.textContent.includes('formulas')).map(d => [d.className, d.textContent]), [['dbg', '(formulas show as source: KaTeX did not load)']], 'and says so one time')
+  }
+  console.log('ok: the page starts without KaTeX, and says that formulas show as source')
 }
 process.exit(0)  // the page tries to connect forever
 
