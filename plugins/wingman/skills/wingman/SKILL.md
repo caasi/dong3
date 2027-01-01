@@ -38,6 +38,11 @@ The user waits for the voice. A long silence is worse than a short answer that s
 ## `text` and `speech`
 
 - `text` is the full answer. The page shows it. Markdown is correct here. Put all details here: paths, URLs, code, tables.
+  - Write a formula as LaTeX: `$...$` in a line of text, and `$$...$$` for a formula on its own lines. The page shows it as mathematics.
+  - Put an empty line before and after a `$$...$$` formula that is on its own lines.
+  - Outside code, write a dollar sign that is not part of a formula as `\$`: money, for example. Do this in every reply, also in one with no formula. In a URL, leave the dollar sign as it is: a backslash there becomes a part of the link. The page has few rules and does not know the shell: put all shell text with a dollar sign, such as `$HOME`, `${name}` or `$$`, in code. In code, write the dollar sign as it is.
+  - Do not put a formula that has `|` in a table: the `|` ends the cell. Use `\vert` or `\mid`.
+  - `speech` gets no LaTeX: say the formula in words, or say that the page shows it.
 - `speech` is the spoken version. Write a few short, plain sentences for the ear, in the spoken language. The `start` tool gives the spoken language.
   - Keep each sentence of `speech` under about 40 words. A TTS engine can make the end of a longer sentence unclear.
 - In `text` and in `speech`, refer to yourself as the `start` tool says (`Refer to yourself as:`). It is the plain first person ("I"), your model name (for example Opus or Sonnet), or a name that the user chose.
