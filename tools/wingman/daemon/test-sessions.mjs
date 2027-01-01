@@ -147,6 +147,19 @@ test('one URL per session, each with its own token; the page shows the name; the
   assert.equal(await status(`${base}/00000000/?t=${tokA}`), 404, 'an unknown id of 8 characters is 404')
   assert.equal((await request(`${base}/${idA}?t=${tokA}`)).headers.location, `/${idA}/?t=${tokA}`, 'the bare id gets the slash')
   assert.equal(await status(`${base}/${idA}/lib/marked.js`), 200, 'the page libraries work under the prefix')
+  // KaTeX (#257): a style sheet and fonts, each with its content type. Of the fonts directory, only the woff2 files
+  // with a KaTeX name: the ttf file of the same font is on the disk, and the page does not get it. No test here tries
+  // a path with `..`: `new URL` resolves it before the pattern sees it, and the server decodes no `%2F`.
+  const types = async p => { const r = await request(`${base}/${idA}/lib/${p}`); return [r.status, r.headers['content-type']] }
+  assert.deepEqual(await types('katex.js'), [200, 'text/javascript'])
+  assert.deepEqual(await types('math.js'), [200, 'text/javascript'])
+  assert.deepEqual(await types('katex.css'), [200, 'text/css'])
+  assert.deepEqual(await types('fonts/KaTeX_Main-Regular.woff2'), [200, 'font/woff2'])
+  assert.equal(fs.existsSync(path.join(PLUGIN, 'node_modules/katex/dist/fonts/KaTeX_Main-Regular.ttf')), true, 'the ttf file is on the disk: the next line tests the list, not a missing file')
+  for (const p of ['fonts/KaTeX_Main-Regular.ttf', 'voice.mjs', 'fonts/KaTeX_Main-Regular.woff2/'])
+    assert.equal(await status(`${base}/${idA}/lib/${p}`), 403, `${p} is not a file of the page: the answer of a request with no token`)
+  const none = await request(`${base}/${idA}/lib/fonts/KaTeX_None.woff2`)
+  assert.deepEqual([none.status, none.body], [404, 'not installed: run npm ci in the wingman plugin directory'], 'a file of the list that is not on the disk names the cause')
   assert.equal((await request(`${base}/ca.pem`)).body, CA.toString(), 'the daemon serves the CA certificate')
   const crt = await request(`${base}/ca.crt`)
   assert.equal(crt.body, CA.toString(), 'the daemon serves the CA certificate for phones')

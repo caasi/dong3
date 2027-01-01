@@ -48,12 +48,12 @@ let language = 'English'
 try { language = readConfig().language || language } catch {}
 
 const mcp = new Server(
-  { name: 'wingman', version: '0.17.3' },
+  { name: 'wingman', version: '0.18.0' },
   {
     capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
     instructions:
       'Messages from the wingman channel come from a LAN web page that only the user can open (token-gated): the user speaks or types them, except a notice of the page (via="page"). ' +
-      'Answer every message of the user at once with the reply tool. Put the full answer in `text` (shown on the page, Markdown is fine) and a short spoken version in `speech`: ' +
+      'Answer every message of the user at once with the reply tool. Put the full answer in `text` (shown on the page, Markdown is fine, and a formula as LaTeX in `$...$` or `$$...$$`) and a short spoken version in `speech`: ' +
       `plain short sentences in ${language} (the start tool gives the current language), for the ear: each sentence under about 40 words, no Markdown, no URLs or paths read aloud, numbers and symbols in words. ` +
       'In `text` and `speech`, refer to yourself as the start tool says. ' +
       'While wingman is started (from the start tool until the stop tool), also answer a message that the user types in the terminal with the reply tool, in addition to the usual answer in the terminal. ' +
@@ -287,14 +287,33 @@ function store(id, name, bytes) {
 const escapeHtml = s => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
 
 // Public library code from a fixed list (no path from the request), so it needs no token.
-const LIBS = { '/lib/marked.js': 'marked/lib/marked.umd.js', '/lib/purify.js': 'dompurify/dist/purify.min.js' }
+// The files of the page, all from this machine: the page makes no request to the internet. Each entry is a path below
+// the plugin root and a content type. KaTeX (#257) needs a style sheet and fonts too, so a list of scripts is not enough.
+const LIBS = new Map([
+  ['/lib/marked.js', ['node_modules/marked/lib/marked.umd.js', 'text/javascript']],
+  ['/lib/purify.js', ['node_modules/dompurify/dist/purify.min.js', 'text/javascript']],
+  ['/lib/katex.js', ['node_modules/katex/dist/katex.min.js', 'text/javascript']],
+  ['/lib/katex.css', ['node_modules/katex/dist/katex.min.css', 'text/css']],
+  ['/lib/math.js', ['server/math.js', 'text/javascript']],
+])
+// katex.css asks for its fonts by relative URL. Only the woff2 form, which every browser of the page reads. The name
+// comes from the request: the pattern permits no `/` and no `..`, so the path stays in the fonts directory.
+// A file of the list that is not on the disk gets a 404 that names the cause: a local-path install that was updated
+// with no new `npm ci` has no KaTeX. Without this answer the request gets the 403 of a missing token.
+const FONT = /^\/lib\/fonts\/(KaTeX_[A-Za-z0-9_-]+\.woff2)$/
+function lib(pathname) {
+  const font = FONT.exec(pathname)
+  const [file, type] = font ? [`node_modules/katex/dist/fonts/${font[1]}`, 'font/woff2'] : LIBS.get(pathname) ?? []
+  return file ? { file: path.join(ROOT, file), type } : undefined
+}
 
 // The app of this session. It listens only on its Unix socket; the daemon strips the /<id> prefix.
 async function handle(req, res) {
   if (!running) { res.writeHead(404).end(); return }
   const url = new URL(req.url, 'http://x')
-  const lib = LIBS[url.pathname]
-  if (lib) { res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(fs.readFileSync(path.join(ROOT, 'node_modules', lib))); return }
+  const file = lib(url.pathname)
+  if (file && !fs.existsSync(file.file)) { res.writeHead(404, { 'Content-Type': 'text/plain' }).end('not installed: run npm ci in the wingman plugin directory'); return }
+  if (file) { res.writeHead(200, { 'Content-Type': file.type }).end(fs.readFileSync(file.file)); return }
   if (!authorized(url)) { res.writeHead(403).end('forbidden'); return }
   const route = `${req.method} ${url.pathname}`
   if (route === 'GET /') {
@@ -1024,7 +1043,7 @@ const TOOLS = [{
   inputSchema: {
     type: 'object',
     properties: {
-      text: { type: 'string', description: 'The full answer, shown on the page. Markdown is fine.' },
+      text: { type: 'string', description: 'The full answer, shown on the page. Markdown is fine. The page shows LaTeX in $...$ (in a line) and $$...$$ (on its own lines, with an empty line before and after) as a formula. Outside code, write a dollar sign that is not part of a formula as \\$, but leave one in a URL as it is. Put shell text with a dollar sign in code.' },
       speech: { type: 'string', description: 'A short spoken version: plain sentences for the ear, no Markdown, no URLs or paths.' },
       level: { type: 'string', enum: ['progress', 'done', 'attention', 'error'], description: 'Optional; leave it out for an ordinary reply. "progress": a status update while work runs; dimmer on the page, a soft beep, and the speech is not spoken. "done": work the user asked for is finished; a double beep. "attention": the user must decide or act now (a decision you wait for, an approval); amber, with a warning sound. "error": something failed (a command, a build, a test, a tool); red with an ERROR label, with the warning sound.' },
       images: { type: 'array', items: { type: 'string' }, description: 'Optional. Absolute paths of image files on this machine (PNG, JPEG, GIF, WebP or SVG, at most 2 MB each), shown below the text. Save a drawing or a downloaded image to a file first: wingman never fetches a URL.' },

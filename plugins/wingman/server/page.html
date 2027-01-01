@@ -2,6 +2,7 @@
 <title>{{NAME}} - wingman</title>
 <!-- every URL is relative: the wingman daemon serves this session under /<id>/ -->
 <script src=lib/marked.js></script><script src=lib/purify.js></script>
+<link rel=stylesheet href=lib/katex.css><script src=lib/katex.js></script><script src=lib/math.js></script>
 <style>
 /* A minimal look inspired by the codec screen of Metal Gear Solid: one phosphor green on a dark field, amber only for what
    needs the user. The call strip (#codec): plates told apart by their fill, not by frames, and a level meter of bars on a curve. */
@@ -218,7 +219,8 @@ body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
 /* the words of an utterance that is spoken now (#169): dim, because the text can still change */
 .user.partial{opacity:.55}
 /* a reply: left side, a solid bar and a frame line */
-#log .reply{white-space:normal;color:var(--text);background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--hud);padding:.7rem 1rem}
+/* overflow-x: a wide formula in a line of text scrolls the reply, not the whole log */
+#log .reply{overflow-x:auto;white-space:normal;color:var(--text);background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--hud);padding:.7rem 1rem}
 .dbg{color:var(--muted);font-size:.8em;padding:0 .2rem;text-shadow:none}
 .reply>:first-child,.reply>.t+*{margin-top:0}.reply>:last-child{margin-bottom:0}
 /* the time of a message: first child, floated to the top right, so the text flows around it.
@@ -229,6 +231,8 @@ body:has(#awake[aria-pressed=true]) .reply a{pointer-events:none}
 .reply :is(ul,ol){margin:.4em 0;padding-left:1.6em}
 .reply ul{list-style:square}
 .reply a{color:var(--hud)}
+/* a display formula that is wider than the reply scrolls in its own box, and the reply keeps its width */
+.reply .katex-display{overflow-x:auto;overflow-y:hidden;padding:.2em 0}
 /* an image of a reply, below its text; a light field, so a drawing with dark lines on a clear background stays visible */
 .reply img.shown{display:block;max-width:100%;height:auto;margin-top:.6rem;border:1px solid var(--line);background:#eef2ef}
 .reply blockquote{margin:.5em 0;padding:.1em .9em;border-left:1px solid var(--hud);color:var(--muted)}
@@ -311,6 +315,10 @@ const DEBUG=new URLSearchParams(location.search).has('debug'), dbg=t=>{ if(DEBUG
 // Only the visible tab listens, so the user picks the session by its tab. Focus is not needed: the user can look at the terminal.
 const visible=()=>document.visibilityState==='visible';
 // The reply can quote untrusted text: DOMPurify removes any HTML that could run.
+// Formulas are an extra (#257): a formula of a reply (`$...$`, `$$...$$`) goes to KaTeX before marked reads it (math.js).
+// The page must start without them: when a file of KaTeX did not load, a reply shows its formulas as source.
+const MATH=typeof katex!=='undefined'&&typeof wingmanMath!=='undefined';
+if(MATH) marked.use(wingmanMath(katex));
 const md=s=>DOMPurify.sanitize(marked.parse(s));
 // at: the time the server sent the message; the page's own lines use the time of the page.
 // An error needs the user as much as an attention reply does: it plays ALERT, except in the replayed history (quiet).
@@ -359,6 +367,8 @@ const es=new EventSource(q('events'));
 // After the stop, add(), status() and playCue() write nothing: work that finishes late (a request, a timer, a
 // reconnect) cannot bury the stop line. Guards elsewhere only stop work: requests, the mic, the reconnect loop.
 let over=false, mic;
+// The page says one time that formulas are off. The README gives the causes. Here and not at the check: add() reads `over`.
+if(!MATH) add('dbg','(formulas show as source: KaTeX did not load)');
 const status=t=>{ if(over) return; st.textContent=t
   const k=t.startsWith('Listening')?'listen':t.startsWith('Recognizing')?'recog':''
   if(k) meter.dataset.st=k; else delete meter.dataset.st };
